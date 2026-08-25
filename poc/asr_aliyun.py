@@ -29,15 +29,22 @@ class _Callback(RecognitionCallback):
         self._debug = debug
 
     def on_open(self):
+        was_reconnect = bool(self._owner._needs_reconnect or self._owner._was_reconnecting)
         self._owner._connected = True
         self._owner._needs_reconnect = False
+        self._owner._was_reconnecting = False
         print("[阿里云] 连接已建立")
+        if was_reconnect:
+            self._owner._notify_state("reconnected", "阿里云 ASR 连接已恢复")
+        else:
+            self._owner._notify_state("connected", "阿里云 ASR 连接已建立")
 
     def on_close(self):
         self._owner._connected = False
         if self._owner._running:
             self._owner._needs_reconnect = True
             print("[阿里云] 连接已断开（将自动平滑重连）")
+            self._owner._notify_state("disconnected", "阿里云 ASR 连接断开，准备重连")
         else:
             print("[阿里云] 连接已关闭")
 
@@ -115,11 +122,24 @@ class AliyunASR(ASRBase):
         self.debug = debug
         self._recognition = None
         self._on_result = None
+        self._on_state = None
         self._running = False
         self._connected = False
         self._needs_reconnect = False
+        self._was_reconnecting = False
         self._session_start_time = 0.0
         self._lock = threading.Lock()
+
+    def set_state_callback(self, callback):
+        """注册连接状态回调，用于向用户展示转写连接状态并重置时钟。"""
+        self._on_state = callback
+
+    def _notify_state(self, state, message=""):
+        if self._on_state:
+            try:
+                self._on_state(state, message)
+            except Exception:
+                pass
 
     def _build_recognition(self):
         kw = dict(
@@ -142,6 +162,7 @@ class AliyunASR(ASRBase):
             self._on_result = on_result
             self._running = True
             self._needs_reconnect = False
+            self._was_reconnecting = False
             self._recognition = self._build_recognition()
             self._session_start_time = time.time()
             self._recognition.start()
@@ -149,6 +170,8 @@ class AliyunASR(ASRBase):
     def _reconnect(self):
         old_rec = self._recognition
         self._recognition = None
+        self._was_reconnecting = True
+        self._notify_state("reconnecting", "正在重建阿里云 ASR 流式会话…")
         if old_rec:
             try:
                 old_rec.stop()
@@ -165,6 +188,7 @@ class AliyunASR(ASRBase):
         except Exception as exc:
             print(f"[阿里云] 重建连接失败: {exc}")
             self._needs_reconnect = True
+            self._notify_state("failed", f"重建连接失败: {exc}")
 
     def send(self, pcm_bytes):
         with self._lock:

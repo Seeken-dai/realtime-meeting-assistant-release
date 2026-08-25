@@ -477,10 +477,37 @@ const libDocsAfter = listLibraryDocuments(dbPath);
 const preservedDoc = libDocsAfter.find((d) => d.name === "项目业务规则.md");
 assert.ok(preservedDoc);
 assert.equal(preservedDoc.path, sampleDocPath);
-// 清理测试文档
-removeDocument(dbPath, preservedDoc.id);
-assert.equal(listLibraryDocuments(dbPath).some((d) => d.name === "项目业务规则.md"), false);
+// ── 防御测试：重复 ID 与冲突数据不会导致 saveMeetingRecord 崩溃 ──
+const duplicateRecordId = "meeting-duplicate-id-test";
+const duplicateSave = saveMeetingRecord(dbPath, {
+  id: duplicateRecordId,
+  title: "duplicate id test",
+  startedAt,
+  status: "active",
+  transcript: [
+    { id: "live-1", speaker: "我", text: "第一句话", isFinal: true, at: startedAt },
+    { id: "live-1", speaker: "对方", text: "重复 ID 的第二句话", isFinal: true, at: startedAt + 1000 },
+  ],
+  batches: [
+    { id: "batch-1", suggestions: [], hits: [], elapsed: 1, at: startedAt },
+    { id: "batch-1", suggestions: [], hits: [], elapsed: 2, at: startedAt + 1000 },
+  ],
+  speakers: [
+    { id: "sp-1", name: "张三", isMe: true },
+    { id: "sp-1", name: "张三重复", isMe: true },
+  ],
+  memoryItems: [
+    { id: "mem-invalid", content: "" }, // 空内容不应导致整场崩溃
+  ],
+});
+assert.ok(duplicateSave);
+const loadedDuplicate = loadMeetingRecord(dbPath, duplicateRecordId);
+assert.equal(loadedDuplicate.transcript.length, 2);
+assert.notEqual(loadedDuplicate.transcript[0].id, loadedDuplicate.transcript[1].id);
+assert.equal(loadedDuplicate.batches.length, 2);
+assert.notEqual(loadedDuplicate.batches[0].id, loadedDuplicate.batches[1].id);
+assert.equal(loadedDuplicate.speakers.length, 1);
 
 console.log(
-  "ok: meeting store migration + transcript versions + suggestion context + evidence + cascade delete + glossary",
+  "ok: meeting store migration + transcript versions + suggestion context + evidence + cascade delete + glossary + conflict resilience",
 );

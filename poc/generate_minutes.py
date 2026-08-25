@@ -150,6 +150,17 @@ def ensure_minutes_sections(content):
         text = re.sub(r"^会议纪要\s*\n", "# 会议纪要\n", text, count=1)
     elif not text.startswith("# 会议纪要"):
         text = "# 会议纪要\n\n" + text
+    missing = [heading for heading in REQUIRED_HEADINGS if heading not in text]
+    if missing:
+        text = text.rstrip() + "\n\n" + "\n\n".join(
+            f"{heading}\n- 未明确，待确认。" for heading in missing
+        )
+    return text
+
+
+def chunk_lines(lines, limit=12000):
+    chunks = []
+    current = []
     size = 0
     for line in lines:
         if current and size + len(line) + 1 > limit:

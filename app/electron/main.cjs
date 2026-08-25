@@ -709,10 +709,19 @@ function isBenignAsrShutdownMessage(stage, message) {
   const normalized = String(message || "")
     .replace(/\s+/g, " ")
     .trim();
-  return (
+  if (
     (stage === "bridge" || stage === "asr_stop") &&
     /^\[(?:阿里云|讯飞|火山引擎|腾讯云)\]\s*连接已关闭[。.]?$/.test(normalized)
-  );
+  ) {
+    return true;
+  }
+  if (
+    stage === "bridge" &&
+    /^\[(?:mic|system|sounddevice)\]\s*状态告警:/.test(normalized)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function persistBridgeError(payload) {
@@ -2025,16 +2034,17 @@ app.whenReady().then(() => {
           ...(failedRecord ? { record: failedRecord } : {}),
         };
       }
+      const databasePath = meetingDatabasePath();
+      const latestRecord = loadMeetingRecord(databasePath, meetingId) || record;
       const updated = {
-        ...record,
+        ...latestRecord,
         minutes: {
           content: String(result.payload.content),
           generatedAt: Date.now(),
           sourceVersion:
-            record.transcriptVersion === "offline" ? "offline" : "realtime",
+            latestRecord.transcriptVersion === "offline" ? "offline" : "realtime",
         },
       };
-      const databasePath = meetingDatabasePath();
       saveMeetingRecord(databasePath, updated);
       // 成功生成纪要后清掉本次纪要链路留下的旧超时诊断；其它阶段的
       // ASR/录音错误仍保留，避免“有内容但页面一直显示旧失败”。
@@ -2453,14 +2463,16 @@ app.whenReady().then(() => {
         console.warn("会后转写整理失败，保留原始离线转写：", cleanupError);
       }
 
+      const databasePath = meetingDatabasePath();
+      const latestRecord = loadMeetingRecord(databasePath, meetingId) || record;
       const updated = {
-        ...record,
+        ...latestRecord,
         transcript: readableTranscript,
         speakers,
         // realtime 保留为原始基线；会后默认展示分离 + 可读性校对版本。
         transcriptVersion: "offline",
         transcriptVersions: {
-          ...(record.transcriptVersions || {}),
+          ...(latestRecord.transcriptVersions || record.transcriptVersions || {}),
           realtime: realtimeVersion,
           offline: {
             transcript: readableTranscript,
@@ -2479,7 +2491,7 @@ app.whenReady().then(() => {
           },
         },
       };
-      const saved = saveMeetingRecord(meetingDatabasePath(), updated);
+      const saved = saveMeetingRecord(databasePath, updated);
       return {
         ok: true,
         record: saved,

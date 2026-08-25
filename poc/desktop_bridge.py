@@ -374,6 +374,7 @@ class BridgeSession:
         self.voiceprint_mode = bool(voiceprint_mode)
         self._announced_cut = False   # 自适应门槛只提示一次
         self.transcript = []
+        self._transcript_seq = 0
         self._lock = threading.Lock()
         self._pending_timer = None
         self._busy = False
@@ -595,58 +596,57 @@ class BridgeSession:
             )
         ]
         now_wall = time.time()
-        emitted = []
-        for piece_text, piece_speaker, piece_start_ms, piece_end_ms in parts:
-            piece_text = (piece_text or "").strip()
-            if not piece_text:
-                continue
-            piece_name = self.speaker_name(piece_speaker)
-            # 片段的 at 按它在音频里的结束时刻回推，界面时间戳才对得上
-            piece_at = now_wall
-            if is_final and end_ms and piece_end_ms:
-                piece_at = now_wall - max(0.0, (end_ms - piece_end_ms) / 1000.0)
-            emit(
-                "transcript",
-                id=f"live-{len(self.transcript) + len(emitted) + 1}",
-                text=piece_text,
-                speaker=piece_name,
-                speakerId=piece_speaker,
-                isFinal=bool(is_final),
-                audioStartMs=piece_start_ms,
-                audioEndMs=piece_end_ms,
-                endMs=piece_end_ms,
-                at=piece_at,
-            )
-            emitted.append(
-                (
-                    piece_text,
-                    piece_speaker,
-                    piece_name,
-                    piece_at,
-                    piece_start_ms,
-                    piece_end_ms,
-                )
-            )
         if not is_final:
+            for piece_text, piece_speaker, piece_start_ms, piece_end_ms in parts:
+                piece_text = (piece_text or "").strip()
+                if not piece_text:
+                    continue
+                piece_name = self.speaker_name(piece_speaker)
+                piece_at = now_wall
+                emit(
+                    "transcript",
+                    id=f"interim-{piece_speaker or 'live'}",
+                    text=piece_text,
+                    speaker=piece_name,
+                    speakerId=piece_speaker,
+                    isFinal=False,
+                    audioStartMs=piece_start_ms,
+                    audioEndMs=piece_end_ms,
+                    endMs=piece_end_ms,
+                    at=piece_at,
+                )
             return
+
         with self._lock:
             new_chars = 0
-            for (
-                piece_text,
-                piece_speaker,
-                piece_name,
-                piece_at,
-                piece_start_ms,
-                piece_end_ms,
-            ) in emitted:
-                # 保留原始 speakerId：改变"我"之后要据此重算历史归属
+            for piece_text, piece_speaker, piece_start_ms, piece_end_ms in parts:
+                piece_text = (piece_text or "").strip()
+                if not piece_text:
+                    continue
+                self._transcript_seq += 1
+                item_id = f"live-{self._transcript_seq}"
+                piece_name = self.speaker_name(piece_speaker)
+                piece_at = now_wall
+                if end_ms and piece_end_ms:
+                    piece_at = now_wall - max(0.0, (end_ms - piece_end_ms) / 1000.0)
+
+                emit(
+                    "transcript",
+                    id=item_id,
+                    text=piece_text,
+                    speaker=piece_name,
+                    speakerId=piece_speaker,
+                    isFinal=True,
+                    audioStartMs=piece_start_ms,
+                    audioEndMs=piece_end_ms,
+                    endMs=piece_end_ms,
+                    at=piece_at,
+                )
                 self.transcript.append({
-                    "id": f"live-{len(self.transcript) + 1}",
+                    "id": item_id,
                     "speaker": piece_name,
                     "text": piece_text,
                     "speakerId": piece_speaker,
-                    # 建议上下文除了正文，还要保留墙上时间和录音轴，
-                    # 这样桌面端可以把一批建议准确定位回左侧转写。
                     "at": piece_at,
                     "audioStartMs": piece_start_ms,
                     "audioEndMs": piece_end_ms,

@@ -1229,6 +1229,48 @@ function normalizeRecord(record) {
       approximate: Boolean(context.approximate),
     };
   };
+  const seenTranscriptIds = new Set();
+  const dedupedTranscript = [];
+  for (const item of Array.isArray(record.transcript) ? record.transcript : []) {
+    if (!item) continue;
+    let itemId = String(item.id || `tr-${dedupedTranscript.length + 1}`);
+    if (seenTranscriptIds.has(itemId)) {
+      itemId = `${itemId}-${dedupedTranscript.length + 1}`;
+    }
+    seenTranscriptIds.add(itemId);
+    dedupedTranscript.push({ ...item, id: itemId });
+  }
+
+  const seenBatchIds = new Set();
+  const dedupedBatches = [];
+  for (const batch of Array.isArray(record.batches) ? record.batches : []) {
+    if (!batch) continue;
+    let batchId = String(batch.id || `batch-${dedupedBatches.length + 1}`);
+    if (seenBatchIds.has(batchId)) {
+      batchId = `${batchId}-${dedupedBatches.length + 1}`;
+    }
+    seenBatchIds.add(batchId);
+    dedupedBatches.push({
+      ...batch,
+      id: batchId,
+      context: normalizeContext(batch?.context),
+      runtime:
+        batch?.runtime && typeof batch.runtime === "object"
+          ? batch.runtime
+          : undefined,
+    });
+  }
+
+  const seenSpeakerIds = new Set();
+  const dedupedSpeakers = [];
+  for (const sp of Array.isArray(record.speakers) ? record.speakers : []) {
+    if (!sp || sp.id == null) continue;
+    const spId = String(sp.id);
+    if (seenSpeakerIds.has(spId)) continue;
+    seenSpeakerIds.add(spId);
+    dedupedSpeakers.push(sp);
+  }
+
   return {
     id: record.id,
     title: String(record.title || "未命名会议"),
@@ -1249,19 +1291,10 @@ function normalizeRecord(record) {
     systemAudioSeconds: positiveAudioSeconds(record.systemAudioSeconds),
     hotwords,
     lastError,
-    transcript: Array.isArray(record.transcript) ? record.transcript : [],
-    batches: Array.isArray(record.batches)
-      ? record.batches.map((batch) => ({
-          ...batch,
-          context: normalizeContext(batch?.context),
-          runtime:
-            batch?.runtime && typeof batch.runtime === "object"
-              ? batch.runtime
-              : undefined,
-        }))
-      : [],
+    transcript: dedupedTranscript,
+    batches: dedupedBatches,
     documents: Array.isArray(record.documents) ? record.documents : [],
-    speakers: Array.isArray(record.speakers) ? record.speakers : [],
+    speakers: dedupedSpeakers,
     scene,
     runtimeConfig,
     memoryItems: Array.isArray(record.memoryItems) ? record.memoryItems : [],
@@ -1400,7 +1433,7 @@ function saveMeetingRecord(databasePath, record) {
     );
 
     const insertTranscript = db.prepare(`
-      INSERT INTO transcripts
+      INSERT OR REPLACE INTO transcripts
         (meeting_id, id, speaker, speaker_id, text, is_final, at,
          audio_start_ms, audio_end_ms)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1424,12 +1457,12 @@ function saveMeetingRecord(databasePath, record) {
     }
 
     const insertBatch = db.prepare(`
-      INSERT INTO suggestion_batches
+      INSERT OR REPLACE INTO suggestion_batches
         (meeting_id, id, elapsed, at, hits_json, error_json, context_json, runtime_json)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const insertSuggestion = db.prepare(`
-      INSERT INTO suggestions
+      INSERT OR REPLACE INTO suggestions
         (meeting_id, batch_id, position, intent, script, grounded, level,
          references_json, evidence_json, adopted, notice, sensitive, category)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1479,7 +1512,7 @@ function saveMeetingRecord(databasePath, record) {
     );
     if (normalized.speakers.length) {
       const insertSpeaker = db.prepare(`
-        INSERT INTO meeting_speakers (meeting_id, speaker_id, name, is_me)
+        INSERT OR REPLACE INTO meeting_speakers (meeting_id, speaker_id, name, is_me)
         VALUES (?, ?, ?, ?)
       `);
       for (const sp of normalized.speakers) {
@@ -1495,11 +1528,19 @@ function saveMeetingRecord(databasePath, record) {
     // 会后复盘数据按增量 upsert：会中频繁保存会议快照时不能把已确认的记忆清空。
     if (normalized.memoryItems.length) {
       for (const item of normalized.memoryItems) {
-        saveMeetingMemoryItem(databasePath, normalized.id, item);
+        try {
+          saveMeetingMemoryItem(databasePath, normalized.id, item);
+        } catch {
+          // 单条脏数据不阻止整场会议主记录落盘
+        }
       }
     }
     if (normalized.glossaryCandidates.length) {
-      saveGlossaryCandidates(databasePath, normalized.id, normalized.glossaryCandidates);
+      try {
+        saveGlossaryCandidates(databasePath, normalized.id, normalized.glossaryCandidates);
+      } catch {
+        // 候选词异常不阻止整场会议主记录落盘
+      }
     }
     db.exec("COMMIT");
     // SQL 的 COALESCE 会保留数据库里已有的纪要、录音和复盘字段；

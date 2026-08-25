@@ -1777,6 +1777,8 @@ function MainApp() {
   const [records, setRecords] = useState<MeetingRecord[]>([]);
   const [activeMeetingId, setActiveMeetingId] = useState<string | null>(null);
   const activeMeetingIdRef = useRef<string | null>(null);
+  const [activeMeetingTitle, setActiveMeetingTitle] = useState<string>("");
+  const activeMeetingTitleRef = useRef<string>("");
   const [meetingStartedAt, setMeetingStartedAt] = useState<number | null>(null);
   const [meetingEndedAt, setMeetingEndedAt] = useState<number | undefined>();
   const [selectedRecordId, setSelectedRecordId] = useState<string | null>(null);
@@ -1831,6 +1833,10 @@ function MainApp() {
   useEffect(() => {
     activeMeetingIdRef.current = activeMeetingId;
   }, [activeMeetingId]);
+
+  useEffect(() => {
+    activeMeetingTitleRef.current = activeMeetingTitle;
+  }, [activeMeetingTitle]);
 
   /** 顺着合并链找到最终归属的说话人（合并可能是链式的） */
   function resolveSpeakerId(
@@ -2170,7 +2176,14 @@ function MainApp() {
           (await window.meetingCopilot!.loadMeetingRecord(runningId));
         if (currentRecord && active) {
           setActiveMeetingId(runningId);
+          const runningTitle = currentRecord.title || "";
+          setActiveMeetingTitle(runningTitle);
+          activeMeetingTitleRef.current = runningTitle;
           setMeetingStartedAt(currentRecord.startedAt);
+          setPersisted((cur) => ({
+            ...cur,
+            meetingTitle: runningTitle || cur.meetingTitle,
+          }));
           setMeetingStatus("live");
           setTranscript(currentRecord.transcript || []);
           setBatches(currentRecord.batches || []);
@@ -2307,9 +2320,14 @@ function MainApp() {
 
   useEffect(() => {
     if (!activeMeetingId || !meetingStartedAt) return;
+    if (meetingStatus === "idle") return;
+    const meetingTitleToSave =
+      activeMeetingTitle.trim() ||
+      persisted.meetingTitle.trim() ||
+      "未命名会议";
     const record: MeetingRecord = {
       id: activeMeetingId,
-      title: persisted.meetingTitle.trim() || "未命名会议",
+      title: meetingTitleToSave,
       startedAt: meetingStartedAt,
       endedAt: meetingEndedAt,
       status:
@@ -2331,19 +2349,52 @@ function MainApp() {
       meetingMode: persisted.meetingMode || "in_person",
       projectId: activeProjectId,
       // 落库时固化合并链：speakerId 改写到最终归属，名字与会中显示一致。
-      // 只存 soft mergedInto 会在重载时丢失，历史「实时转写」会和会中对不上。
-      transcript: transcript
-        .filter((item) => item.isFinal)
-        .map((item) => {
+      // 落库时固化合并链：speakerId 改写到最终归属，名字与会中显示一致；并确保 ID 唯一防冲突
+      transcript: (() => {
+        const seenIds = new Set<string>();
+        const result: TranscriptItem[] = [];
+        for (const item of transcript) {
+          if (!item.isFinal) continue;
           const resolvedId = resolveSpeakerId(item.speakerId);
-          return {
+          let itemId = item.id;
+          if (seenIds.has(itemId)) {
+            itemId = `${itemId}-${result.length + 1}`;
+          }
+          seenIds.add(itemId);
+          result.push({
             ...item,
+            id: itemId,
             speakerId: resolvedId,
             speaker: displaySpeaker({ ...item, speakerId: resolvedId }),
-          };
-        }),
-      batches,
-      speakers: Object.values(speakers).filter((profile) => !profile.mergedInto),
+          });
+        }
+        return result;
+      })(),
+      batches: (() => {
+        const seenIds = new Set<string>();
+        const result: SuggestionBatch[] = [];
+        for (const b of batches) {
+          let bId = b.id;
+          if (seenIds.has(bId)) {
+            bId = `${bId}-${result.length + 1}`;
+          }
+          seenIds.add(bId);
+          result.push({ ...b, id: bId });
+        }
+        return result;
+      })(),
+      speakers: (() => {
+        const seenIds = new Set<string>();
+        const list = Object.values(speakers).filter((profile) => !profile.mergedInto);
+        const result: typeof list = [];
+        for (const sp of list) {
+          const spId = String(sp.id);
+          if (seenIds.has(spId)) continue;
+          seenIds.add(spId);
+          result.push(sp);
+        }
+        return result;
+      })(),
       audioPath: recordedAudio?.path ?? null,
       audioSeconds: recordedAudio?.seconds ?? null,
       micAudioPath: recordedAudio?.tracks?.mic?.path ?? null,
@@ -2362,13 +2413,13 @@ function MainApp() {
     return () => window.clearTimeout(timer);
   }, [
     activeMeetingId,
+    activeMeetingTitle,
     activeProjectId,
     batches,
     meetingEndedAt,
     meetingStartedAt,
     meetingStatus,
     persisted.meetingMode,
-    persisted.meetingTitle,
     recordedAudio,
     hotwordsStatus,
     lastMeetingError,
@@ -2582,7 +2633,10 @@ function MainApp() {
         if (mid && window.meetingCopilot?.saveMeetingRecord) {
           void window.meetingCopilot.saveMeetingRecord({
             id: mid,
-            title: persisted.meetingTitle,
+            title:
+              activeMeetingTitleRef.current ||
+              persisted.meetingTitle ||
+              "未命名会议",
             startedAt: liveAt,
             status: "active",
             meetingMode: persisted.meetingMode || "in_person",
@@ -2636,7 +2690,10 @@ function MainApp() {
         if (!item.isFinal) {
           return [...current.filter((entry) => entry.isFinal), item];
         }
-        return [...current.filter((entry) => entry.isFinal), item];
+        const filtered = current.filter(
+          (entry) => entry.id !== item.id && entry.isFinal,
+        );
+        return [...filtered, item];
       });
       return;
     }
@@ -3034,6 +3091,10 @@ function MainApp() {
   }
 
   async function startMeeting() {
+    const currentTitle =
+      persisted.meetingTitle.trim() || generateDefaultMeetingTitle();
+    setActiveMeetingTitle(currentTitle);
+    activeMeetingTitleRef.current = currentTitle;
     // recordId 用创建时刻；会议计时 startedAt 等到正式开录（listening）再写
     const createdAt = Date.now();
     const recordId = `meeting-${createdAt}-${Math.random().toString(36).slice(2, 8)}`;
@@ -3115,7 +3176,7 @@ function MainApp() {
       // startedAt 先用创建时间占位，正式开录后会改写为 listening 时刻
       await window.meetingCopilot.saveMeetingRecord({
         id: recordId,
-        title: persisted.meetingTitle,
+        title: currentTitle,
         startedAt: createdAt,
         status: "active",
         meetingMode: persisted.meetingMode || "in_person",
@@ -3261,10 +3322,22 @@ function MainApp() {
           },
         }));
         notify(`《${recordTitle || "会议"}》纪要生成失败：${errorMsg}`);
-        if (result.record) void saveRecord(result.record);
+        if (result.record) {
+          setRecords((current) =>
+            [result.record!, ...current.filter((item) => item.id !== result.record!.id)].sort(
+              (a, b) => b.startedAt - a.startedAt,
+            ),
+          );
+        }
         return;
       }
-      void saveRecord(result.record);
+      if (result.record) {
+        setRecords((current) =>
+          [result.record!, ...current.filter((item) => item.id !== result.record!.id)].sort(
+            (a, b) => b.startedAt - a.startedAt,
+          ),
+        );
+      }
       const elapsed = result.summary?.elapsedSec;
       const successMsg = `已基于${
         result.record.minutes?.sourceVersion === "offline"
@@ -3343,7 +3416,11 @@ function MainApp() {
         notify(`《${recordTitle || "会议"}》说话人分离失败：${errorMsg}`);
         return;
       }
-      void saveRecord(result.record);
+      setRecords((current) =>
+        [result.record!, ...current.filter((item) => item.id !== result.record!.id)].sort(
+          (a, b) => b.startedAt - a.startedAt,
+        ),
+      );
       const s = result.summary;
       const successMsg = `完成：${s?.speakerCount ?? "?"} 人 · ${
         s?.segmentCount ?? "?"
@@ -3417,7 +3494,11 @@ function MainApp() {
         notify(`《${recordTitle || "会议"}》复盘提取失败：${errorMsg}`);
         return;
       }
-      void saveRecord(result.record);
+      setRecords((current) =>
+        [result.record!, ...current.filter((item) => item.id !== result.record!.id)].sort(
+          (a, b) => b.startedAt - a.startedAt,
+        ),
+      );
       setBackgroundTasks((prev) => ({
         ...prev,
         [taskKey]: {
@@ -3618,6 +3699,19 @@ function MainApp() {
 
   /** 所有“新建会议”入口都从这里进入，确保本场从不继承上场项目或文档勾选。 */
   function enterPrepare(mode?: "in_person" | "online") {
+    setActiveMeetingId(null);
+    activeMeetingIdRef.current = null;
+    setActiveMeetingTitle("");
+    activeMeetingTitleRef.current = "";
+    setMeetingStartedAt(null);
+    setMeetingEndedAt(undefined);
+    setTranscript([]);
+    setBatches([]);
+    setMemoryItems([]);
+    setGlossaryCandidates([]);
+    setRecordedAudio(null);
+    setLastMeetingError(undefined);
+    setSpeakers({});
     setActiveProjectId(null);
     setProjectDocIds([]);
     setSelectedDocIds([]);
@@ -3796,7 +3890,7 @@ function MainApp() {
         )}
         {screen === "meeting" && (
           <MeetingScreen
-            title={persisted.meetingTitle}
+            title={activeMeetingTitle || persisted.meetingTitle}
             status={meetingStatus}
             statusMessage={statusMessage}
             recordingCue={recordingCue}
