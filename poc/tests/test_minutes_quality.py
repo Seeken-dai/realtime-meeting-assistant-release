@@ -55,7 +55,7 @@ def main() -> None:
     assert build_evidence_catalog(evidence_lines) == "\n".join(evidence_lines)
     final_prompt = build_final_prompt(
         "长会",
-        "- 暂无已确认记忆",
+        "- [ ] 周五整理接口",
         "【部分 1】事实摘要",
         "\n\n【完整证据目录】\n" + evidence_lines[0],
     )

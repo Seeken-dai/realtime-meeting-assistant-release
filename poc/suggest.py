@@ -397,15 +397,7 @@ def build_suggestion_system_prompt(
     "references": ["依据的文档名"],
     "evidence": [{{"source": "依据的文档名", "quote": "从候选片段逐字复制的原文短句"}}],
      "type": "grounded"}}
-],
-"memoryCandidates": [
-  {{"kind": "decision", "content": "已明确达成的决策原句", "owner": null, "dueAt": null}},
-  {{"kind": "action_item", "content": "已明确提出的待办原句", "owner": null, "dueAt": null}}
 ]}}
-
-memoryCandidates 只记录当前对话中已经明确说出的决策和待办，中文、英文或中英混写都可以；
-不要根据上下文猜测未说出的结论。没有明确决策或待办时返回空数组。owner 和 dueAt
-无法确认时必须返回 null。
 
 type 三选一，必须如实标注：
 - "grounded"  ：话术中的事实性内容全部有知识库支撑，references 填来源文档名。

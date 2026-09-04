@@ -12,6 +12,10 @@ function normalizeAsrProvider(value) {
   return String(value || "").trim().toLowerCase();
 }
 
+function normalizeAsrModel(value) {
+  return String(value || "").trim().toLowerCase();
+}
+
 function glossaryFingerprint(glossary = []) {
   return JSON.stringify(
     (Array.isArray(glossary) ? glossary : [])
@@ -29,6 +33,7 @@ function createWarmupContext(options = {}, glossary = []) {
   return {
     projectId: normalizeProjectId(options.projectId),
     asrProvider: normalizeAsrProvider(options.asrProvider),
+    asrModel: normalizeAsrModel(options.asrModel),
     termFingerprint: glossaryFingerprint(glossary),
   };
 }
@@ -40,6 +45,7 @@ function createWarmupCacheEntry(result, context, at = Date.now()) {
     vocabularyId,
     projectId: normalizeProjectId(context?.projectId),
     asrProvider: normalizeAsrProvider(context?.asrProvider),
+    asrModel: normalizeAsrModel(context?.asrModel),
     termFingerprint: String(context?.termFingerprint || ""),
     at: Number(at),
   };
@@ -50,6 +56,8 @@ function sameWarmupContext(cache, context) {
     normalizeProjectId(cache?.projectId) === normalizeProjectId(context?.projectId) &&
     normalizeAsrProvider(cache?.asrProvider) ===
       normalizeAsrProvider(context?.asrProvider) &&
+    normalizeAsrModel(cache?.asrModel) ===
+      normalizeAsrModel(context?.asrModel) &&
     String(cache?.termFingerprint || "") === String(context?.termFingerprint || "")
   );
 }

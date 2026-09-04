@@ -107,7 +107,7 @@ $pythonTests = @(
     @{ Name = "Python / suggestion evidence and quality"; Module = "tests.test_suggestion_quality" },
     @{ Name = "Python / LLM transient retry and diagnostics"; Module = "tests.test_llm_reliability" },
     @{ Name = "Python / dynamic LLM model catalog and fallback"; Module = "tests.test_service_check" },
-    @{ Name = "Python / review enhancement timeout and diagnostics"; Module = "tests.test_review_reliability" },
+    @{ Name = "Python / meeting notes minutes input"; Module = "tests.test_minutes_notes" },
     @{ Name = "Python / minutes structure and evidence prompt"; Module = "tests.test_minutes_quality" },
     @{ Name = "Python / scene prompt and minutes configuration"; Module = "tests.test_scene" },
     @{ Name = "Python / realtime scheduler coalescing"; Module = "tests.test_bridge_scheduler" }
@@ -126,6 +126,12 @@ Invoke-RegressionStep `
     -WorkingDirectory $appRoot `
     -FilePath $npmCommand.Source `
     -Arguments @("run", "test:store")
+
+Invoke-RegressionStep `
+    -Name "Electron / meeting notes persistence and concurrent editing" `
+    -WorkingDirectory $appRoot `
+    -FilePath $npmCommand.Source `
+    -Arguments @("run", "test:notes")
 
 Invoke-RegressionStep `
     -Name "Electron / warmup cache and delayed recording startup" `

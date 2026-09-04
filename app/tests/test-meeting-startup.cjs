@@ -41,6 +41,18 @@ assert.equal(
   resolveWarmupVocabularyId(
     cache,
     createWarmupContext(
+      { projectId: "p1", asrProvider: "aliyun", asrModel: "qwen-audio-3.0-asr-flash-streaming" },
+      glossary,
+    ),
+    now + 1,
+  ),
+  null,
+  "a vocabulary must not cross ASR models",
+);
+assert.equal(
+  resolveWarmupVocabularyId(
+    cache,
+    createWarmupContext(
       { projectId: "p1", asrProvider: "aliyun" },
       [{ term: "EKP", weight: 8, scope: "project" }],
     ),

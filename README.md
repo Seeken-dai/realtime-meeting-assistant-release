@@ -1,7 +1,7 @@
 # 实时会议话术助手 (Meeting Copilot) 🎙️🤖
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Release-v0.1.7-blue.svg" alt="Release v0.1.7">
+  <img src="https://img.shields.io/badge/Release-v0.1.8-blue.svg" alt="Release v0.1.8">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-green.svg" alt="Platform">
   <img src="https://img.shields.io/badge/Electron-43.2.0-indigo.svg" alt="Electron">
   <img src="https://img.shields.io/badge/Python-3.10%2B-yellow.svg" alt="Python">
@@ -33,10 +33,13 @@
 * **知识库批量导入**：支持直接从 Windows 资源管理器批量拖拽或递归扫描文件夹（`.md` / `.txt` / `.docx` / `.pdf`），自动建立检索索引。
 * **专有名词库同步**：支持行业热词与项目专属词典，自动同步至云端 ASR 热词表，大幅消除生僻词识别错误。
 
-### 4. 📝 异步长任务与会后全景复盘
-* **切页不中断**：会议纪要生成、全量离线说话人分离、复盘提取等长耗时任务提升至后台并发执行，完成后发送全局 Toast 提示。
+### 4. 📝 会议笔记、纪要与后台任务
+* **会议 Markdown 笔记**：每场会议独立保存，会中随手记录细节和待办，会后继续编辑；支持预览、放大编辑、列表/待办插入、复制和 `.md` 导出。
+* **自动保存与恢复**：停止输入 500 毫秒后保存，切换页面和正常退出前提交最新内容，失败时保留草稿并提供重试。
+* **笔记参与纪要**：生成纪要时参考笔记，不改写原笔记；笔记更新后提示已有纪要可能过期。
+* **切页不中断**：会议纪要生成和离线说话人分离在后台执行，完成后通知用户。
 * **双轨说话人改派**：会后完整时间轴支持可视化按句/按说话人单独微调与改派。
-* **本地持久化隐私保障**：所有原始录音、声纹向量、SQLite 数据库均持久化存储在本机 `%APPDATA%`，音频数据绝不回传任何第三方服务端。
+* **本地存储与按需调用**：录音、声纹向量、笔记和会议数据库保存在本机 `%APPDATA%`。云端 ASR 接收实时音频流；生成建议或纪要时，相应文本材料会发送给用户配置的模型服务。详见[隐私说明](docs/PRIVACY.md)。
 
 ---
 
@@ -81,7 +84,8 @@
 ### 方式一：下载开箱即用的安装包 (Windows)
 
 访问 [Releases 页面](../../releases) 下载最新版本的安装程序：
-* `realtime-meeting-assistant-V0.1.7-x64.exe`
+* `realtime-meeting-assistant-V0.1.8-x64.exe`
+* 本地构建产物位于 `release/V0.1.8/`，附 `SHA256SUMS.txt`，安装前可核对文件校验值。
 
 下载后直接双击安装，并在应用的【设置】页面填入你的大模型与 ASR API Key 即可使用。
 
@@ -90,8 +94,8 @@
 ### 方式二：从源码构建
 
 #### 环境要求
-1. **Node.js**: >= 18.0.0
-2. **Python**: 3.10 或 3.11 (Windows 64-bit)
+1. **Node.js**: 22.22 或更高版本（存储测试使用内置 `node:sqlite`）
+2. **Python**: 3.11 (Windows 64-bit)
 
 #### 1. 克隆代码
 ```powershell
@@ -123,7 +127,7 @@ npm run dev
 cd ..
 .\package.ps1
 ```
-打包产物将自动输出至 `release/V0.1.7/` 目录。
+打包产物将自动输出至 `release/V0.1.8/` 目录。
 
 ---
 
@@ -133,7 +137,8 @@ cd ..
 * 📐 [系统架构设计](docs/ARCHITECTURE.md)：双轨音频采集、桥接协议、说话人区分算法与状态机。
 * ❓ [常见问题解答 (FAQ)](docs/FAQ.md)：收音调优、云厂商计费比较、快捷键冲突。
 * 🔒 [隐私与数据安全说明](docs/PRIVACY.md)：本地安全存储机制与传输策略。
-* 📜 [版本更新日志](CHANGELOG.md)：从 v0.1.0 到 v0.1.7 的完整演进历程。
+* 🆕 [V0.1.8 发布说明](docs/release/V0.1.8-发布说明.md)：会议笔记、升级兼容和验证范围。
+* 📜 [版本更新日志](CHANGELOG.md)：从 v0.1.0 到 v0.1.8 的完整演进历程。
 
 ---
 

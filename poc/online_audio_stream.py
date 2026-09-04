@@ -122,6 +122,8 @@ class OnlineMeetingStream:
         device=None,
         mic_source=None,
         system_source=None,
+        enable_hpf=False,
+        enable_agc=False,
     ):
         self.sample_rate = int(sample_rate)
         self.frame_ms = int(frame_ms)
@@ -132,6 +134,8 @@ class OnlineMeetingStream:
             channels=channels,
             frame_ms=frame_ms,
             device=device,
+            enable_hpf=enable_hpf,
+            enable_agc=enable_agc,
         )
         self.system = system_source or SystemLoopbackStream(
             sample_rate=sample_rate,

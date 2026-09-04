@@ -16,6 +16,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Warm up meeting dependencies")
     parser.add_argument("--hotwords-file", default="")
     parser.add_argument("--asr-provider", default="")
+    parser.add_argument("--asr-model", default="")
     parser.add_argument("--check-enroll", action="append", default=[])
     args = parser.parse_args()
 
@@ -73,10 +74,14 @@ def main() -> int:
                     )
                 else:
                     api_key = _cfg("ALIYUN_ASR_KEY", "ALIYUN_API_KEY")
+                    resolved_model = (
+                        (args.asr_model or "").strip()
+                        or str(_cfg("ALIYUN_ASR_MODEL", default="paraformer-realtime-v2") or "paraformer-realtime-v2").strip()
+                    )
                     vocabulary_id = ensure_aliyun_vocabulary_id(
                         terms,
                         api_key=api_key,
-                        target_model="paraformer-realtime-v2",
+                        target_model=resolved_model,
                     )
                     if vocabulary_id:
                         warning = getattr(asr_hotwords, "LAST_SYNC_DIAGNOSTIC", None)

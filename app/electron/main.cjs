@@ -4,6 +4,7 @@ const fs = require("node:fs/promises");
 const fsSync = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { renderExport } = require("./meeting-export.cjs");
 const {
   markMeetingCompleted,
   finalizeOrphanedMeetings,
@@ -11,6 +12,7 @@ const {
   deleteMeetingRecords,
   loadMeetingRecord,
   saveMeetingRecord,
+  saveMeetingNotes,
   attachMeetingAudio,
   attachMeetingHotwords,
   attachMeetingError,
@@ -22,19 +24,13 @@ const {
   saveGlossaryTerm,
   deleteGlossaryTerm,
   listGlossaryTermsForMeeting,
-  listMeetingMemoryItems,
-  saveMeetingMemoryItem,
-  listGlossaryCandidates,
-  saveGlossaryCandidates,
-  generateMeetingReview,
-  markMeetingReview,
-  promoteGlossaryCandidates,
   listDocuments,
   listLibraryDocuments,
   getProjectDocumentIds,
   setProjectDocuments,
   addDocuments,
   removeDocument,
+  removeMissingDocuments,
   saveMeetingDocuments,
   renameDocument,
   closeDatabase,
@@ -47,6 +43,17 @@ const {
 } = require("./meeting-startup.cjs");
 const { recommendMeetingScene } = require("./meeting-scene.cjs");
 
+let notesRendererReady = false;
+let notesClosePending = false;
+let notesCloseAllowed = false;
+function flushNotesBeforeClose(event) {
+  if (notesCloseAllowed || !notesRendererReady || !mainWindow || mainWindow.isDestroyed()) return;
+  event.preventDefault();
+  if (!notesClosePending) {
+    notesClosePending = true;
+    mainWindow.webContents.send("notes:flush-before-close");
+  }
+}
 let mainWindow;
 let floatingWindow;
 let bridgeProcess;
@@ -161,7 +168,6 @@ const enrollVoicePath = path.join(pocRoot, "enroll_voice.py");
 const diarizeOfflinePath = path.join(pocRoot, "diarize_offline.py");
 const cleanTranscriptPath = path.join(pocRoot, "clean_transcript.py");
 const generateMinutesPath = path.join(pocRoot, "generate_minutes.py");
-const generateReviewPath = path.join(pocRoot, "generate_review.py");
 const documentExtractPath = path.join(pocRoot, "document_extract.py");
 const warmupPath = path.join(pocRoot, "warmup_meeting.py");
 
@@ -288,145 +294,6 @@ function meetingDatabasePath() {
   return path.join(app.getPath("userData"), "meeting-copilot.sqlite");
 }
 
-function runReviewEnhancement(record, opts = {}) {
-  const tmpDir = fsSync.mkdtempSync(path.join(os.tmpdir(), "mc-review-"));
-  const inputFile = path.join(tmpDir, "input.json");
-  const outFile = path.join(tmpDir, "result.json");
-  fsSync.writeFileSync(
-    inputFile,
-    JSON.stringify({
-      title: record.title,
-      startedAt: record.startedAt,
-      scene: record.scene || "general",
-      transcript: record.transcript || [],
-    }),
-    "utf8",
-  );
-  const args = [generateReviewPath, "--input", inputFile, "--out", outFile];
-  if (opts.provider) args.push("--provider", String(opts.provider));
-  if (opts.model) args.push("--model", String(opts.model));
-  args.push(
-    "--timeout-seconds",
-    String(REVIEW_LLM_TIMEOUT_SECONDS),
-    "--retry-attempts",
-    String(REVIEW_LLM_RETRY_ATTEMPTS),
-  );
-  return new Promise((resolve) => {
-    const child = spawn(pythonPath, args, {
-      cwd: pocRoot,
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: pythonProcessEnv(),
-    });
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    let timeoutId;
-    const finish = (value) => {
-      if (settled) return;
-      settled = true;
-      if (timeoutId) clearTimeout(timeoutId);
-      try {
-        fsSync.rmSync(tmpDir, { recursive: true, force: true });
-      } catch (_) {
-        /* ignore temporary cleanup failures */
-      }
-      resolve(value);
-    };
-    child.stdout.on("data", (chunk) => {
-      stdout += chunk.toString("utf8");
-    });
-    child.stderr.on("data", (chunk) => {
-      stderr += chunk.toString("utf8");
-    });
-    child.on("close", (code) => {
-      let payload = null;
-      try {
-        if (fsSync.existsSync(outFile)) {
-          payload = JSON.parse(fsSync.readFileSync(outFile, "utf8"));
-        } else {
-          payload = JSON.parse(
-            stdout.trim().split(/\r?\n/).filter(Boolean).at(-1) || "{}",
-          );
-        }
-      } catch {
-        payload = null;
-      }
-      finish({ code, payload, stderr });
-    });
-    child.on("error", (error) =>
-      finish({ code: -1, payload: null, stderr: String(error.message || error) }),
-    );
-    timeoutId = setTimeout(() => {
-      try {
-        child.kill();
-      } catch (_) {
-        /* ignore kill races */
-      }
-      finish({
-        code: -1,
-        payload: null,
-        stderr:
-          `模型增强请求超过 ${REVIEW_ENHANCEMENT_TIMEOUT_MS / 1000} 秒 ` +
-          `（单次 ${REVIEW_LLM_TIMEOUT_SECONDS} 秒，最多 ${REVIEW_LLM_RETRY_ATTEMPTS} 次）`,
-      });
-    }, REVIEW_ENHANCEMENT_TIMEOUT_MS);
-  });
-}
-
-function applyReviewEnhancement(databasePath, meetingId, payload) {
-  const current = loadMeetingRecord(databasePath, meetingId);
-  if (!current) throw new Error("找不到该会议记录");
-  const existing = new Map(
-    (current.memoryItems || []).map((item) => [
-      `${item.kind}:${item.content.toLowerCase()}`,
-      item,
-    ]),
-  );
-  for (const item of Array.isArray(payload?.memoryItems) ? payload.memoryItems : []) {
-    const content = String(item?.content || "").trim();
-    if (!content) continue;
-    const kind = item.kind === "decision" ? "decision" : "action_item";
-    const previous = existing.get(`${kind}:${content.toLowerCase()}`);
-    saveMeetingMemoryItem(databasePath, meetingId, {
-      id: previous?.id || item.id,
-      kind,
-      status:
-        previous?.status === "confirmed" || previous?.status === "rejected"
-          ? previous.status
-          : "candidate",
-      content,
-      owner: item.owner || previous?.owner || null,
-      dueAt: item.dueAt || previous?.dueAt || null,
-      evidenceTranscriptId: item.evidenceTranscriptId || previous?.evidenceTranscriptId || null,
-      evidenceText: item.evidenceText || previous?.evidenceText || null,
-      source: "model",
-    });
-  }
-  const candidateMap = new Map(
-    (current.glossaryCandidates || []).map((item) => [item.term.toLowerCase(), item]),
-  );
-  const candidates = [];
-  for (const item of Array.isArray(payload?.glossaryCandidates) ? payload.glossaryCandidates : []) {
-    const term = String(item?.term || "").trim();
-    if (!term) continue;
-    const previous = candidateMap.get(term.toLowerCase());
-    candidates.push({
-      id: previous?.id || item.id,
-      term,
-      frequency: item.frequency,
-      weight: item.weight,
-      sampleContext: item.sampleContext,
-      reason: item.reason || "模型识别的领域词",
-      source: "model",
-      selected: Boolean(previous?.selected),
-    });
-  }
-  if (candidates.length) saveGlossaryCandidates(databasePath, meetingId, candidates);
-  markMeetingReview(databasePath, meetingId, "enhanced");
-  return loadMeetingRecord(databasePath, meetingId);
-}
-
 function secretsPath() {
   return path.join(app.getPath("userData"), "meeting-copilot-secrets.json");
 }
@@ -498,101 +365,6 @@ function readConfigPyValues() {
       }
     });
   });
-}
-
-function formatStamp(at) {
-  return new Date(at).toLocaleString("zh-CN", { hour12: false });
-}
-
-/**
- * 渲染导出内容。
- *
- * 导出会包含建议及其分级与引用来源 —— 这些是判断"当时为什么这么说"的
- * 依据，会后复盘和交接时比转写本身更有价值，不能只导转写。
- */
-function renderExport(record, ext) {
-  const lines = [];
-  const h = (level, text) => (ext === "md" ? `${"#".repeat(level)} ${text}` : text);
-
-  lines.push(h(1, record.title), "");
-  lines.push(`时间：${formatStamp(record.startedAt)}`);
-  if (record.endedAt) lines.push(`结束：${formatStamp(record.endedAt)}`);
-  if (record.projectName) lines.push(`项目：${record.projectName}`);
-  if (record.documents?.length) {
-    lines.push(
-      `知识范围：${record.documents.map((d) => d.name).join("、")}`,
-    );
-  } else {
-    lines.push("知识范围：未使用知识文档");
-  }
-  lines.push("");
-
-  lines.push(h(2, "转写全文"), "");
-  // 导出时合并连续同说话人，与会中展示一致，便于阅读
-  const merged = [];
-  for (const item of record.transcript || []) {
-    const prev = merged[merged.length - 1];
-    const same =
-      prev &&
-      ((item.speakerId && prev.speakerId && item.speakerId === prev.speakerId) ||
-        ((!item.speakerId || !prev.speakerId) && item.speaker === prev.speaker));
-    if (same) {
-      const left = String(prev.text || "").trimEnd();
-      const right = String(item.text || "").trimStart();
-      const needSpace =
-        /[A-Za-z0-9]$/.test(left) && /^[A-Za-z0-9]/.test(right);
-      prev.text = needSpace ? `${left} ${right}` : `${left}${right}`;
-    } else {
-      merged.push({ ...item });
-    }
-  }
-  for (const item of merged) {
-    const stamp = new Date(item.at).toLocaleTimeString("zh-CN", { hour12: false });
-    lines.push(
-      ext === "md"
-        ? `**${item.speaker}**（${stamp}）：${item.text}`
-        : `[${stamp}] ${item.speaker}：${item.text}`,
-    );
-    lines.push("");
-  }
-
-  if (record.minutes?.content) {
-    lines.push(h(2, "会议纪要"), "");
-    lines.push(record.minutes.content.trim(), "");
-  }
-
-  if (record.batches.length) {
-    lines.push(h(2, "会中建议"), "");
-    const levelLabel = {
-      grounded: "有依据",
-      advisory: "经验建议",
-      clarify: "无依据·仅澄清",
-    };
-    for (const batch of [...record.batches].reverse()) {
-      lines.push(h(3, `${formatStamp(batch.at)}`), "");
-      batch.suggestions.forEach((suggestion, index) => {
-        const level =
-          levelLabel[suggestion.level] ||
-          (suggestion.grounded === false ? "无依据" : "有依据");
-        lines.push(`${index + 1}. [${level}] ${suggestion.intent}`);
-        lines.push(`   话术：${suggestion.script}`);
-        if (suggestion.references?.length) {
-          lines.push(`   依据：${suggestion.references.join("、")}`);
-        }
-        if (suggestion.evidence?.length) {
-          suggestion.evidence.forEach((evidence) => {
-            lines.push(
-              `   已核验原文（${evidence.source || "候选资料"}）：${evidence.quote}`,
-            );
-          });
-        }
-        lines.push("");
-      });
-    }
-  }
-
-  lines.push("---", "由「实时会议话术助手」导出。AI 建议仅供参考。");
-  return lines.join("\n");
 }
 
 function sendMeetingEvent(payload) {
@@ -819,6 +591,8 @@ function createWindow() {
     },
   });
 
+  mainWindow.on("close", flushNotesBeforeClose);
+  mainWindow.webContents.on("render-process-gone", () => { notesRendererReady = false; notesClosePending = false; });
   loadRenderer(mainWindow);
 }
 
@@ -930,10 +704,21 @@ function extractDocument(filePath, maxChars = 0) {
 app.whenReady().then(() => {
   ipcMain.handle("runtime:status", async () => ({
     desktop: true,
+    appVersion: app.getVersion(),
     pythonReady: await pathExists(pythonPath),
     bridgeReady: await pathExists(bridgePath),
     configPresent: await pathExists(path.join(pocRoot, "config.py")),
     activeMeetingId: bridgeProcess ? activeMeetingRecordId : null,
+  }));
+
+  ipcMain.handle("app:version", async () => ({
+    version: app.getVersion(),
+    isPackaged: app.isPackaged,
+    platform: process.platform,
+    arch: process.arch,
+    electronVersion: process.versions.electron,
+    nodeVersion: process.versions.node,
+    chromeVersion: process.versions.chrome,
   }));
 
   ipcMain.handle("meeting:get-active", async () => ({
@@ -1055,6 +840,8 @@ app.whenReady().then(() => {
     const args = [warmupPath];
     const asrProvider = options.asrProvider ? String(options.asrProvider) : "";
     if (asrProvider) args.push("--asr-provider", asrProvider);
+    const asrModel = options.asrModel ? String(options.asrModel) : "";
+    if (asrModel) args.push("--asr-model", asrModel);
     for (const p of enrollSamplePaths()) {
       args.push("--check-enroll", p);
     }
@@ -1264,6 +1051,14 @@ app.whenReady().then(() => {
     const count = Number(options.suggestionCount);
     if (Number.isInteger(count) && count >= 1 && count <= 5) {
       args.push("--suggestion-count", String(count));
+    }
+
+    // 实验性收音优化（高通滤波与动态增益）
+    if (options.audioHpfEnabled) {
+      args.push("--audio-hpf");
+    }
+    if (options.audioAgcEnabled) {
+      args.push("--audio-agc");
     }
 
     // 方案 D1：本地声纹认「我」。默认读 userData/voiceprint/ 下的全部样本。
@@ -1900,6 +1695,9 @@ app.whenReady().then(() => {
   ipcMain.handle("documents:remove", async (_event, id) =>
     removeDocument(meetingDatabasePath(), id));
 
+  ipcMain.handle("documents:clear-missing", async () =>
+    removeMissingDocuments(meetingDatabasePath()));
+
   ipcMain.handle("documents:rename", async (_event, id, name) =>
     renameDocument(meetingDatabasePath(), id, name));
 
@@ -1948,7 +1746,7 @@ app.whenReady().then(() => {
           startedAt: record.startedAt,
           scene: record.scene || "general",
           transcript: record.transcript || [],
-          memoryItems: record.memoryItems || [],
+          notesMarkdown: record.notesMarkdown || "",
         }),
         "utf8",
       );
@@ -2042,7 +1840,8 @@ app.whenReady().then(() => {
           content: String(result.payload.content),
           generatedAt: Date.now(),
           sourceVersion:
-            latestRecord.transcriptVersion === "offline" ? "offline" : "realtime",
+            record.transcriptVersion === "offline" ? "offline" : "realtime",
+          notesUpdatedAt: record.notesUpdatedAt || 0,
         },
       };
       saveMeetingRecord(databasePath, updated);
@@ -2074,71 +1873,6 @@ app.whenReady().then(() => {
       }
     }
   });
-
-  ipcMain.handle("records:review:generate", async (_event, meetingId, opts = {}) => {
-    await recordWriteQueue.catch(() => undefined);
-    try {
-      const databasePath = meetingDatabasePath();
-      const localRecord = generateMeetingReview(databasePath, meetingId);
-      sendMeetingEvent({
-        type: "review_updated",
-        meetingId: String(meetingId),
-        review: localRecord?.review || null,
-      });
-      if (!opts?.enhance) return { ok: true, record: localRecord };
-
-      const enhancement = await runReviewEnhancement(localRecord, opts);
-      if (enhancement.payload?.ok) {
-        const enhanced = applyReviewEnhancement(
-          databasePath,
-          meetingId,
-          enhancement.payload,
-        );
-        sendMeetingEvent({
-          type: "review_updated",
-          meetingId: String(meetingId),
-          review: enhanced?.review || null,
-        });
-        return { ok: true, record: enhanced };
-      }
-
-      const message =
-        enhancement.payload?.error ||
-        enhancement.stderr.trim() ||
-        `模型增强失败（退出码 ${enhancement.code}）`;
-      const fallback = markMeetingReview(databasePath, meetingId, "failed", message);
-      sendMeetingEvent({
-        type: "review_updated",
-        meetingId: String(meetingId),
-        review: fallback?.review || null,
-      });
-      return { ok: true, record: fallback, message };
-    } catch (error) {
-      const message = String(error.message || error);
-      try {
-        markMeetingReview(meetingDatabasePath(), meetingId, "failed", message);
-      } catch (_) {
-        /* keep the original error */
-      }
-      return { ok: false, message };
-    }
-  });
-
-  ipcMain.handle("records:memory:save", async (_event, meetingId, item = {}) => {
-    const saved = saveMeetingMemoryItem(meetingDatabasePath(), meetingId, item);
-    sendMeetingEvent({ type: "memory_updated", meetingId: String(meetingId), item: saved });
-    return saved;
-  });
-
-  ipcMain.handle("records:glossary-candidates:save", async (_event, meetingId, candidates = []) => ({
-    ok: true,
-    candidates: saveGlossaryCandidates(meetingDatabasePath(), meetingId, candidates),
-  }));
-
-  ipcMain.handle("records:glossary-candidates:promote", async (_event, meetingId, candidateIds = []) => ({
-    ok: true,
-    terms: promoteGlossaryCandidates(meetingDatabasePath(), meetingId, candidateIds),
-  }));
 
   // 会后本地说话人分离（录音 + 可选声纹注册）
   ipcMain.handle("records:diarize", async (_event, meetingId, opts = {}) => {
@@ -2319,18 +2053,6 @@ app.whenReady().then(() => {
           meetingDatabasePath(),
           record.projectId || null,
         ).map((item) => item.term);
-        const glossaryCandidates = (Array.isArray(record.glossaryCandidates)
-          ? record.glossaryCandidates
-          : listGlossaryCandidates(meetingDatabasePath(), record.id)
-        )
-          .map((item) => ({
-            term: String(item?.term || "").trim(),
-            sampleContext: String(item?.sampleContext || "")
-              .trim()
-              .slice(0, 120),
-          }))
-          .filter((item) => item.term)
-          .slice(0, 120);
         const documentNames = (Array.isArray(record.documents)
           ? record.documents
           : []
@@ -2346,7 +2068,6 @@ app.whenReady().then(() => {
               scene: record.scene || "general",
               startedAt: record.startedAt,
               glossaryTerms,
-              glossaryCandidates,
               documentNames,
               transcript,
             },
@@ -2688,6 +2409,7 @@ app.whenReady().then(() => {
   });
 
   ipcMain.handle("records:export", async (_event, id, format) => {
+    await recordWriteQueue;
     const record = loadMeetingRecord(meetingDatabasePath(), id);
     if (!record) throw new Error("找不到该会议记录");
     const ext = format === "txt" ? "txt" : "md";
@@ -2704,6 +2426,36 @@ app.whenReady().then(() => {
     if (result.canceled || !result.filePath) return { ok: false, canceled: true };
     await fs.writeFile(result.filePath, renderExport(record, ext), "utf8");
     return { ok: true, path: result.filePath };
+  });
+
+  ipcMain.handle("records:notes:save", (_event, meetingId, content) => {
+    recordWriteQueue = recordWriteQueue.catch(() => undefined)
+      .then(() => saveMeetingNotes(meetingDatabasePath(), meetingId, content));
+    return recordWriteQueue;
+  });
+  ipcMain.handle("records:notes:export", async (_event, meetingId) => {
+    await recordWriteQueue;
+    const record = loadMeetingRecord(meetingDatabasePath(), meetingId);
+    if (!record) throw new Error("找不到会议");
+    const safeTitle = String(record.title).replace(/[\\/:*?"<>|]/g, "_");
+    const result = await dialog.showSaveDialog(mainWindow, {
+      title: "导出会议笔记", defaultPath: `${safeTitle}-笔记.md`,
+      filters: [{ name: "Markdown", extensions: ["md"] }],
+    });
+    if (result.canceled || !result.filePath) return { ok: false, canceled: true };
+    await fs.writeFile(result.filePath, record.notesMarkdown || "", "utf8");
+    return { ok: true, path: result.filePath };
+  });
+  ipcMain.on("notes:ready", (event) => {
+    if (event.sender === mainWindow?.webContents) notesRendererReady = true;
+  });
+  ipcMain.on("notes:close-result", async (event, ok) => {
+    if (event.sender !== mainWindow?.webContents || !notesClosePending) return;
+    if (!ok) { notesClosePending = false; return; }
+    try { await recordWriteQueue; }
+    catch { notesClosePending = false; return; }
+    notesCloseAllowed = true;
+    app.quit();
   });
 
   ipcMain.handle("records:load", async (_event, id) => {
@@ -2860,7 +2612,9 @@ app.whenReady().then(() => {
   });
 });
 
-app.on("before-quit", () => {
+app.on("before-quit", (event) => {
+  flushNotesBeforeClose(event);
+  if (event.defaultPrevented) return;
   if (bridgeProcess) bridgeProcess.kill();
   if (deviceTestProcess) deviceTestProcess.kill();
 });

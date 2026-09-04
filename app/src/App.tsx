@@ -66,9 +66,12 @@ import {
   useSyncExternalStore,
 } from "react";
 import { demoBatch, demoTranscript } from "./demo";
+import { meetingNotes, downloadNotes, clearNotesDrafts } from "./meeting-notes";
+import { insertNotePrefix } from "./notes-store";
 import { meetingStartupAction } from "./meeting-startup";
 import { shouldAutoApplySceneRecommendation } from "./meeting-scene";
 import type {
+  AppVersionInfo,
   BackgroundTaskInfo,
   InputDevice,
   KnowledgeDocument,
@@ -96,8 +99,6 @@ import type {
   ResponseTone,
   SceneRecommendation,
   RuntimeConfigSnapshot,
-  MeetingMemoryItem,
-  GlossaryCandidate,
   TranscriptItem,
   DesktopBridge,
 } from "./types";
@@ -190,6 +191,8 @@ const initialState: PersistedState = {
   silenceSeconds: 2,
   suggestionCount: 3,
   asrLang: "zh_en",
+  audioHpfEnabled: false,
+  audioAgcEnabled: false,
 };
 
 function mergePersistedState(saved: Partial<PersistedState>): PersistedState {
@@ -1729,7 +1732,37 @@ export function App() {
 }
 
 function MainApp() {
-  const [screen, setScreen] = useState<Screen>("home");
+  const [screen, setScreenState] = useState<Screen>("home");
+  const setScreen = useCallback((next: Screen) => {
+    void meetingNotes.flushAll().then(() => setScreenState(next)).catch(() => {
+      notify("笔记保存失败，请重试后再切换页面");
+    });
+  }, []);
+  useEffect(() => {
+    const saved = (event: Event) => {
+      const value = (event as CustomEvent).detail;
+      setRecords((current) => current.map((record) => record.id === value.id &&
+        (record.notesUpdatedAt || 0) <= value.notesUpdatedAt ? { ...record, ...value } : record));
+    };
+    window.addEventListener("meeting-notes-saved", saved);
+    const unsubscribe = window.meetingCopilot?.onNotesFlushBeforeClose(() => {
+      void meetingNotes.flushAll().then(() => window.meetingCopilot?.completeNotesClose(true))
+        .catch(() => {
+          notify("笔记保存失败，应用暂未关闭。请在会议笔记中重试。");
+          window.meetingCopilot?.completeNotesClose(false);
+        });
+    });
+    const beforeUnload = () => {
+      // Browser unload cannot await promises. Drafts are already synchronously durable.
+      void meetingNotes.flushAll().catch(() => undefined);
+    };
+    window.addEventListener("beforeunload", beforeUnload);
+    return () => {
+      unsubscribe?.();
+      window.removeEventListener("meeting-notes-saved", saved);
+      window.removeEventListener("beforeunload", beforeUnload);
+    };
+  }, []);
   const [railExpanded, setRailExpanded] = useState(true);
   const [persisted, setPersisted] = useState(initialState);
   const [runtime, setRuntime] = useState({
@@ -1751,8 +1784,6 @@ function MainApp() {
   const warmupRequestIdRef = useRef(0);
   const [transcript, setTranscript] = useState<TranscriptItem[]>([]);
   const [batches, setBatches] = useState<SuggestionBatch[]>([]);
-  const [memoryItems, setMemoryItems] = useState<MeetingMemoryItem[]>([]);
-  const [glossaryCandidates, setGlossaryCandidates] = useState<GlossaryCandidate[]>([]);
   const [sceneRecommendation, setSceneRecommendation] = useState<SceneRecommendation | null>(null);
   const [sceneSelectionTouched, setSceneSelectionTouched] = useState(false);
   const [deviceTestStatus, setDeviceTestStatus] = useState<
@@ -2187,7 +2218,6 @@ function MainApp() {
           setMeetingStatus("live");
           setTranscript(currentRecord.transcript || []);
           setBatches(currentRecord.batches || []);
-          setMemoryItems(currentRecord.memoryItems || []);
           setRecordedAudio({
             path: currentRecord.audioPath || "",
             seconds: currentRecord.audioSeconds || 0,
@@ -2423,53 +2453,10 @@ function MainApp() {
     recordedAudio,
     hotwordsStatus,
     lastMeetingError,
-    memoryItems,
-    glossaryCandidates,
     persisted.scene,
     speakers,
     transcript,
   ]);
-
-  async function refreshMeetingReview(meetingId: string) {
-    if (!window.meetingCopilot) return;
-    const result = await window.meetingCopilot.generateMeetingReview(meetingId, {
-      enhance: false,
-      provider: persisted.llmProvider,
-      model: persisted.llmModel,
-    });
-    if (!result.ok || !result.record) return;
-    if (activeMeetingIdRef.current === meetingId) {
-      setMemoryItems(result.record.memoryItems || []);
-      setGlossaryCandidates(result.record.glossaryCandidates || []);
-    }
-    setRecords((current) => [
-      result.record!,
-      ...current.filter((item) => item.id !== result.record!.id),
-    ]);
-    // 本地候选先立即可见；模型增强在后台补充责任人、期限和领域词，
-    // 失败时主进程只标记失败状态，不会覆盖本地结果。
-    window.setTimeout(() => {
-      void enhanceMeetingReview(meetingId).catch(() => undefined);
-    }, 300);
-  }
-
-  async function enhanceMeetingReview(meetingId: string) {
-    if (!window.meetingCopilot?.generateMeetingReview) return;
-    const result = await window.meetingCopilot.generateMeetingReview(meetingId, {
-      enhance: true,
-      provider: persisted.llmProvider,
-      model: persisted.llmModel,
-    });
-    if (!result.record) return;
-    if (activeMeetingIdRef.current === meetingId) {
-      setMemoryItems(result.record.memoryItems || []);
-      setGlossaryCandidates(result.record.glossaryCandidates || []);
-    }
-    setRecords((current) => [
-      result.record!,
-      ...current.filter((item) => item.id !== result.record!.id),
-    ]);
-  }
 
   function handleMeetingEvent(event: MeetingEvent) {
     // 转写连接状态（PRD TRS-6）：录音不中断，但必须让用户知道
@@ -2731,83 +2718,8 @@ function MainApp() {
       }
       return;
     }
-    if (event.type === "memory_updated") {
-      if (
-        event.meetingId &&
-        activeMeetingIdRef.current &&
-        String(event.meetingId) !== activeMeetingIdRef.current
-      ) {
-        return;
-      }
-      const item = event.item as MeetingMemoryItem | undefined;
-      if (item?.id) {
-        setMemoryItems((current) => [
-          item,
-          ...current.filter((entry) => entry.id !== item.id),
-        ]);
-      }
-      return;
-    }
-    if (event.type === "review_updated") {
-      const meetingId = event.meetingId ? String(event.meetingId) : null;
-      const review = event.review as MeetingRecord["review"];
-      if (meetingId && review) {
-        setRecords((current) =>
-          current.map((item) =>
-            item.id !== meetingId
-              ? item
-              : {
-                  ...item,
-                  review,
-                  memoryItems: review.memoryItems || item.memoryItems || [],
-                  glossaryCandidates:
-                    review.glossaryCandidates || item.glossaryCandidates || [],
-                },
-          ),
-        );
-      }
-      if (
-        event.meetingId &&
-        activeMeetingIdRef.current &&
-        String(event.meetingId) !== activeMeetingIdRef.current
-      ) {
-        return;
-      }
-      if (review) {
-        setMemoryItems(review.memoryItems || []);
-        setGlossaryCandidates(review.glossaryCandidates || []);
-      }
-      return;
-    }
     if (event.type === "suggestions") {
       setSuggesting(false);
-      const incomingMemory = Array.isArray(event.memoryCandidates)
-        ? (event.memoryCandidates as MeetingMemoryItem[])
-        : [];
-      if (incomingMemory.length) {
-        setMemoryItems((current) => {
-          const next = new Map(current.map((item) => [item.id, item]));
-          for (const item of incomingMemory) {
-            const normalized: MeetingMemoryItem = {
-              id: String(item.id || `memory-${Date.now()}`),
-              kind: item.kind === "decision" ? "decision" : "action_item",
-              status: item.status || "candidate",
-              content: String(item.content || "").trim(),
-              owner: item.owner || null,
-              dueAt: item.dueAt || null,
-              evidenceTranscriptId: item.evidenceTranscriptId || null,
-              evidenceText: item.evidenceText || null,
-              source: item.source === "model" ? "model" : "rule",
-              createdAt: Number(item.createdAt || Date.now()),
-              updatedAt: Number(item.updatedAt || Date.now()),
-            };
-            if (!normalized.content) continue;
-            const previous = next.get(normalized.id);
-            next.set(normalized.id, previous?.status === "confirmed" ? previous : normalized);
-          }
-          return Array.from(next.values());
-        });
-      }
       setBatches((current) => [
         {
           id: `batch-${++idCounter.current}`,
@@ -2982,12 +2894,7 @@ function MainApp() {
       setMeetingStatus("ended");
       setMeetingEndedAt((current) => current || Date.now());
       setStatusMessage("会议已结束，记录保存在本机");
-      if (activeMeetingId && window.meetingCopilot) {
-        const reviewId = activeMeetingId;
-        window.setTimeout(() => {
-          void refreshMeetingReview(reviewId).catch(() => undefined);
-        }, 650);
-      }
+
     }
   }
 
@@ -3058,6 +2965,7 @@ function MainApp() {
       const result = await window.meetingCopilot.warmupMeeting({
         projectId: activeProjectId,
         asrProvider: persisted.asrProvider,
+        asrModel: persisted.asrModel,
       });
       if (requestId !== warmupRequestIdRef.current) return;
       if (result?.ok) {
@@ -3106,8 +3014,6 @@ function MainApp() {
     setScreen("meeting");
     setTranscript([]);
     setBatches([]);
-    setMemoryItems([]);
-    setGlossaryCandidates([]);
     setActiveMeetingId(recordId);
     setMeetingStartedAt(null);
     setMeetingEndedAt(undefined);
@@ -3171,6 +3077,9 @@ function MainApp() {
         // 设置页「建议触发」——这两项以前只存在于界面，改了没有任何效果
         silenceSeconds: persisted.silenceSeconds,
         suggestionCount: persisted.suggestionCount,
+        // 实验性收音优化
+        audioHpfEnabled: persisted.audioHpfEnabled,
+        audioAgcEnabled: persisted.audioAgcEnabled,
       });
       // 立刻落一次快照：即使会议异常中断，也能说清当时用了哪些资料
       // startedAt 先用创建时间占位，正式开录后会改写为 listening 时刻
@@ -3218,6 +3127,9 @@ function MainApp() {
   }
 
   async function stopMeeting() {
+    try { await meetingNotes.flushAll(); }
+    catch { notify("笔记保存失败，草稿已保留；请稍后重试"); }
+
     setMeetingStatus("stopping");
     setStatusMessage("正在安全结束录音");
     if (!window.meetingCopilot) {
@@ -3262,7 +3174,14 @@ function MainApp() {
 
   async function saveRecord(record: MeetingRecord) {
     setRecords((current) => {
-      const next = [record, ...current.filter((item) => item.id !== record.id)].sort(
+      const existing = current.find((item) => item.id === record.id);
+      const notes = existing ? { notesMarkdown: existing.notesMarkdown || "", notesUpdatedAt: existing.notesUpdatedAt || 0 } : {};
+      if (!window.meetingCopilot) {
+        const stored = JSON.parse(localStorage.getItem("meeting-copilot-records") || "[]") as MeetingRecord[];
+        const latest = stored.find((item) => item.id === record.id);
+        if (latest) Object.assign(notes, { notesMarkdown: latest.notesMarkdown || "", notesUpdatedAt: latest.notesUpdatedAt || 0 });
+      }
+      const next = [{ ...record, ...notes }, ...current.filter((item) => item.id !== record.id)].sort(
         (a, b) => b.startedAt - a.startedAt,
       );
       if (!window.meetingCopilot) {
@@ -3285,6 +3204,8 @@ function MainApp() {
   >({});
 
   async function runGenerateMinutes(recordId: string, recordTitle: string) {
+    try { await meetingNotes.flush(recordId); }
+    catch { notify("笔记保存失败，请重试后再生成纪要"); return; }
     if (!window.meetingCopilot?.generateMeetingMinutes) {
       notify("当前环境不支持自动生成会议纪要");
       return;
@@ -3449,79 +3370,10 @@ function MainApp() {
     }
   }
 
-  async function runGenerateReview(
-    recordId: string,
-    recordTitle: string,
-    enhance = false,
-  ) {
-    if (!window.meetingCopilot?.generateMeetingReview) {
-      notify("当前环境不支持会后复盘");
-      return;
-    }
-    const taskKey = `review:${recordId}`;
-    setBackgroundTasks((prev) => ({
-      ...prev,
-      [taskKey]: {
-        key: taskKey,
-        type: "review",
-        targetId: recordId,
-        title: recordTitle,
-        status: "running",
-        message: enhance ? "正在用模型补全决策与待办…" : "正在生成本地复盘…",
-        startedAt: Date.now(),
-      },
-    }));
-    notify(
-      `已在后台开始为《${recordTitle || "会议"}》${
-        enhance ? "增强决策与待办" : "提取会后复盘"
-      }…`,
-    );
-    try {
-      const result = await window.meetingCopilot.generateMeetingReview(
-        recordId,
-        {
-          enhance,
-          provider: persisted.llmProvider,
-          model: persisted.llmModel,
-        },
-      );
-      if (!result.ok || !result.record) {
-        const errorMsg = result.message || "复盘提取失败";
-        setBackgroundTasks((prev) => ({
-          ...prev,
-          [taskKey]: { ...prev[taskKey], status: "error", message: errorMsg },
-        }));
-        notify(`《${recordTitle || "会议"}》复盘提取失败：${errorMsg}`);
-        return;
-      }
-      setRecords((current) =>
-        [result.record!, ...current.filter((item) => item.id !== result.record!.id)].sort(
-          (a, b) => b.startedAt - a.startedAt,
-        ),
-      );
-      setBackgroundTasks((prev) => ({
-        ...prev,
-        [taskKey]: {
-          ...prev[taskKey],
-          status: "success",
-          message: "复盘已更新",
-        },
-      }));
-      notify(`《${recordTitle || "会议"}》会后复盘更新完成！`);
-    } catch (error) {
-      const errorMsg =
-        error instanceof Error ? error.message : "复盘提取失败";
-      setBackgroundTasks((prev) => ({
-        ...prev,
-        [taskKey]: { ...prev[taskKey], status: "error", message: errorMsg },
-      }));
-      notify(`《${recordTitle || "会议"}》复盘提取失败：${errorMsg}`);
-    }
-  }
-
   async function exportRecord(recordId: string, format: "md" | "txt") {
     if (!window.meetingCopilot) return notify("演示模式下无法导出");
     try {
+      await meetingNotes.flush(recordId);
       const result = await window.meetingCopilot.exportMeetingRecord(
         recordId,
         format,
@@ -3537,6 +3389,7 @@ function MainApp() {
     const ids = Array.from(new Set(recordIds)).filter(Boolean);
     if (!ids.length) return false;
     try {
+      await meetingNotes.flushAll();
       if (!window.meetingCopilot) {
         const confirmed = window.confirm(
           `确定永久删除选中的 ${ids.length} 场会议吗？转写、建议和演示录音将一并删除。`,
@@ -3558,6 +3411,7 @@ function MainApp() {
           current.filter((record) => !ids.includes(record.id)),
         );
       }
+      meetingNotes.forget(ids);
       if (selectedRecordId && ids.includes(selectedRecordId)) {
         setSelectedRecordId(null);
         setScreen("history");
@@ -3576,6 +3430,8 @@ function MainApp() {
     ["starting", "live", "stopping"].includes(meetingStatus);
 
   async function openRecord(recordId: string) {
+    try { await meetingNotes.flushAll(); }
+    catch { notify("笔记保存失败，请重试后再打开会议"); return; }
     // ⚠️ 正在进行的那场要回到【控制台】，不能进历史回看：历史页没有结束按钮，
     //    此前从侧栏点开任何其它页面后，这场会就成了没有入口的孤儿 —— 既回不去
     //    也停不掉。
@@ -3640,21 +3496,6 @@ function MainApp() {
     }
   }
 
-  async function updateMemoryItem(id: string, patch: Partial<MeetingMemoryItem>) {
-    const current = memoryItems.find((item) => item.id === id);
-    if (!current) return;
-    const next = { ...current, ...patch, source: "user" as const, updatedAt: Date.now() };
-    setMemoryItems((items) => items.map((item) => (item.id === id ? next : item)));
-    if (activeMeetingId && window.meetingCopilot) {
-      try {
-        const saved = await window.meetingCopilot.saveMeetingMemoryItem(activeMeetingId, next);
-        setMemoryItems((items) => items.map((item) => (item.id === id ? saved : item)));
-      } catch {
-        notify("记忆项保存失败");
-      }
-    }
-  }
-
   /** 手动索取一批建议（绕过自动建议的冷却与增量闸门） */
   const suggestNow = useCallback(() => {
     if (!window.meetingCopilot) return notify("演示模式下无法生成建议");
@@ -3707,8 +3548,6 @@ function MainApp() {
     setMeetingEndedAt(undefined);
     setTranscript([]);
     setBatches([]);
-    setMemoryItems([]);
-    setGlossaryCandidates([]);
     setRecordedAudio(null);
     setLastMeetingError(undefined);
     setSpeakers({});
@@ -3890,6 +3729,7 @@ function MainApp() {
         )}
         {screen === "meeting" && (
           <MeetingScreen
+            notesRecord={records.find((item) => item.id === activeMeetingId) || null}
             title={activeMeetingTitle || persisted.meetingTitle}
             status={meetingStatus}
             statusMessage={statusMessage}
@@ -3899,7 +3739,6 @@ function MainApp() {
             transcript={transcript}
             batches={batches}
             scene={persisted.scene || "general"}
-            memoryItems={memoryItems}
             recordingPaused={recordingPaused}
             suggestionsPaused={suggestionsPaused}
             onAsk={sendQuestion}
@@ -3916,7 +3755,6 @@ function MainApp() {
               notify("话术已复制");
             }}
             onAdopt={adoptSuggestion}
-            onUpdateMemory={updateMemoryItem}
             asrConnection={asrConnection}
             resolveSpeakerName={displaySpeaker}
             resolveSpeakerKey={(item) =>
@@ -3968,7 +3806,6 @@ function MainApp() {
             backgroundTasks={backgroundTasks}
             onGenerateMinutes={runGenerateMinutes}
             onDiarizeMeeting={runDiarizeMeeting}
-            onGenerateReview={runGenerateReview}
           />
         )}
         {screen === "projects" && (
@@ -4759,6 +4596,7 @@ function PrepareScreen({
 }
 
 function MeetingScreen({
+  notesRecord,
   title,
   status,
   statusMessage,
@@ -4768,8 +4606,6 @@ function MeetingScreen({
   transcript,
   batches,
   scene,
-  memoryItems,
-  onUpdateMemory,
   recordingPaused,
   suggestionsPaused,
   onAsk,
@@ -4786,6 +4622,7 @@ function MeetingScreen({
   resolveSpeakerKey,
   onOpenSpeakerMenu,
 }: {
+  notesRecord: MeetingRecord | null;
   title: string;
   status: string;
   statusMessage: string;
@@ -4795,7 +4632,6 @@ function MeetingScreen({
   transcript: TranscriptItem[];
   batches: SuggestionBatch[];
   scene: MeetingScene;
-  memoryItems: MeetingMemoryItem[];
   recordingPaused: boolean;
   suggestionsPaused: boolean;
   onAsk: (value: string) => void;
@@ -4807,7 +4643,6 @@ function MeetingScreen({
   onStop: () => void;
   onCopy: (value: string) => void;
   onAdopt: (batchId: string, position: number) => void;
-  onUpdateMemory: (id: string, patch: Partial<MeetingMemoryItem>) => void;
   asrConnection: { state: string; message: string } | null;
   resolveSpeakerName: (item: TranscriptItem) => string;
   resolveSpeakerKey: (item: TranscriptItem) => string;
@@ -5129,107 +4964,10 @@ function MeetingScreen({
             )}
           </div>
           <AskDock onAsk={onAsk} />
-          <MemorySidebar
-            scene={scene}
-            items={memoryItems}
-            onUpdate={onUpdateMemory}
-          />
+          {notesRecord && <MeetingNotesEditor key={notesRecord.id} record={notesRecord} />}
         </section>
       </div>
     </div>
-  );
-}
-
-function MemorySidebar({
-  scene,
-  items,
-  onUpdate,
-}: {
-  scene: MeetingScene;
-  items: MeetingMemoryItem[];
-  onUpdate: (id: string, patch: Partial<MeetingMemoryItem>) => void;
-}) {
-  const [open, setOpen] = useState(true);
-  const [editing, setEditing] = useState<{ id: string; value: string } | null>(null);
-  const visible = items.filter((item) => item.status !== "rejected");
-  return (
-    <aside className={`memory-sidebar ${open ? "open" : "collapsed"}`}>
-      <button
-        type="button"
-        className="memory-sidebar-toggle"
-        onClick={() => setOpen((value) => !value)}
-        aria-expanded={open}
-      >
-        <span>
-          <ListChecks size={15} />
-          <strong>决策与待办</strong>
-          <em>{visible.length}</em>
-        </span>
-        {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-      </button>
-      {open && (
-        <div className="memory-sidebar-body">
-          <p className="memory-sidebar-hint">
-            {SCENE_META[scene].short}场景候选会结合明确语句提取；确认后才会进入正式复盘。
-          </p>
-          {visible.length === 0 ? (
-            <div className="memory-empty">出现“确定 / 负责 / 截止”等明确表达后，会显示在这里。</div>
-          ) : (
-            visible.map((item) => (
-              <article className={`memory-item ${item.status}`} key={item.id}>
-                <div className="memory-item-top">
-                  <span className={`memory-kind ${item.kind}`}>
-                    {item.kind === "decision" ? "决策" : "待办"}
-                  </span>
-                  <span className="memory-status">
-                    {item.status === "confirmed" ? "已确认" : "候选"}
-                  </span>
-                </div>
-                {editing?.id === item.id ? (
-                  <div className="memory-edit-row">
-                    <input
-                      autoFocus
-                      value={editing.value}
-                      onChange={(event) => setEditing({ ...editing, value: event.target.value })}
-                    />
-                    <button
-                      type="button"
-                      className="icon-button"
-                      onClick={() => {
-                        onUpdate(item.id, { content: editing.value, status: "candidate" });
-                        setEditing(null);
-                      }}
-                    >
-                      <Check size={13} />
-                    </button>
-                  </div>
-                ) : (
-                  <p>{item.content}</p>
-                )}
-                {(item.owner || item.dueAt) && (
-                  <small className="memory-meta">
-                    {[item.owner && `负责人 ${item.owner}`, item.dueAt && `截止 ${item.dueAt}`]
-                      .filter(Boolean)
-                      .join(" · ")}
-                  </small>
-                )}
-                <div className="memory-item-actions">
-                  <button type="button" onClick={() => onUpdate(item.id, { status: "confirmed" })}>
-                    <Check size={12} /> 确认
-                  </button>
-                  <button type="button" onClick={() => setEditing({ id: item.id, value: item.content })}>
-                    <Pencil size={12} /> 编辑
-                  </button>
-                  <button type="button" onClick={() => onUpdate(item.id, { status: "rejected" })}>
-                    <X size={12} /> 驳回
-                  </button>
-                </div>
-              </article>
-            ))
-          )}
-        </div>
-      )}
-    </aside>
   );
 }
 
@@ -5893,6 +5631,118 @@ function normalizeEvidenceMarkers(text: string): string {
   return s;
 }
 
+function useMeetingNotes(record: MeetingRecord) {
+  const subscribe = useCallback((listener: () => void) => meetingNotes.subscribe(record.id, listener), [record.id]);
+  const snapshot = useCallback(() => meetingNotes.get(record.id), [record.id]);
+  const notes = useSyncExternalStore(subscribe, snapshot);
+  useEffect(() => {
+    meetingNotes.hydrate(record.id, { notesMarkdown: record.notesMarkdown || "", notesUpdatedAt: record.notesUpdatedAt || 0 });
+  }, [record.id, record.notesMarkdown, record.notesUpdatedAt]);
+  useEffect(() => {
+    // A recovered draft is saved once its meeting has been loaded.
+    void meetingNotes.flush(record.id).catch(() => undefined);
+    return () => { void meetingNotes.flush(record.id).catch(() => undefined); };
+  }, [record.id]);
+  return notes;
+}
+
+/** A quiet writing surface beside the live transcript, shared with meeting history. */
+function MeetingNotesEditor({ record }: { record: MeetingRecord }) {
+  const notes = useMeetingNotes(record);
+  const [open, setOpen] = useState(true);
+  const [preview, setPreview] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [message, setMessage] = useState("");
+  const input = useRef<HTMLTextAreaElement>(null);
+  const panel = useRef<HTMLElement>(null);
+  const expandButton = useRef<HTMLButtonElement>(null);
+  const selection = useRef({ start: 0, end: 0 });
+
+  function insert(prefix: string) {
+    const area = input.current;
+    if (!area) return;
+    const next = insertNotePrefix(notes.notesMarkdown, area.selectionStart, area.selectionEnd, prefix);
+    meetingNotes.edit(record.id, next.value);
+    requestAnimationFrame(() => { area.focus(); area.setSelectionRange(next.cursor, next.cursor); });
+  }
+  function togglePreview() {
+    if (!preview && input.current) selection.current = { start: input.current.selectionStart, end: input.current.selectionEnd };
+    setPreview(!preview);
+    if (preview) requestAnimationFrame(() => {
+      input.current?.focus();
+      input.current?.setSelectionRange(selection.current.start, selection.current.end);
+    });
+  }
+  async function exportNotes() {
+    try {
+      await meetingNotes.flush(record.id);
+      if (window.meetingCopilot) {
+        const result = await window.meetingCopilot.exportMeetingNotes(record.id);
+        if (!result.canceled) setMessage(result.ok ? "笔记已导出" : "导出失败，请重试");
+      } else {
+        downloadNotes(record.title, meetingNotes.get(record.id).notesMarkdown);
+        setMessage("笔记已导出");
+      }
+    } catch (error) { setMessage(error instanceof Error ? error.message : "导出失败，请重试"); }
+  }
+  const closeExpanded = () => { setExpanded(false); requestAnimationFrame(() => expandButton.current?.focus()); };
+
+  return <>
+    {expanded && <div className="notes-backdrop" onClick={closeExpanded} />}
+    <aside ref={panel} className={`meeting-notes ${expanded ? "expanded" : ""}`}
+      role={expanded ? "dialog" : undefined} aria-modal={expanded || undefined} aria-label="会议笔记"
+      onKeyDown={(event) => {
+        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+          event.preventDefault(); void meetingNotes.flush(record.id).catch(() => undefined);
+        }
+        if (!expanded) return;
+        if (event.key === "Escape") { event.preventDefault(); closeExpanded(); }
+        if (event.key === "Tab") {
+          const targets = panel.current?.querySelectorAll<HTMLElement>('button:not(:disabled), textarea');
+          if (!targets?.length) return;
+          const first = targets[0], last = targets[targets.length - 1];
+          if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+          else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+        }
+      }}>
+      <div className="notes-heading">
+        <button className="notes-toggle" onClick={() => setOpen(!open)} aria-expanded={open} disabled={expanded}>
+          {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          <FileText size={15} /><strong>会议笔记</strong>
+        </button>
+        <span className={`notes-save-status ${notes.status}`} role="status">
+          {notes.status === "saving" ? "保存中…" : notes.status === "error" ? "保存失败" : "已保存"}
+        </span>
+        <button ref={expandButton} className="icon-button" aria-label={expanded ? "缩小编辑" : "放大编辑"}
+          onClick={() => { setOpen(true); setExpanded(!expanded); requestAnimationFrame(() => input.current?.focus()); }}>
+          {expanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+        </button>
+      </div>
+      {open && <>
+        <div className="notes-toolbar">
+          <button className={!preview ? "active" : ""} onClick={() => preview && togglePreview()} aria-pressed={!preview}>编辑</button>
+          <button className={preview ? "active" : ""} onClick={() => !preview && togglePreview()} aria-pressed={preview}>预览</button>
+          <span className="notes-toolbar-divider" />
+          <button disabled={preview} onMouseDown={(event) => event.preventDefault()} onClick={() => insert("- ")}>插入列表</button>
+          <button disabled={preview} onMouseDown={(event) => event.preventDefault()} onClick={() => insert("- [ ] ")}>插入待办</button>
+          <span className="notes-toolbar-spacer" />
+          <button onClick={() => { void navigator.clipboard.writeText(notes.notesMarkdown).then(() => setMessage("笔记已复制")).catch(() => setMessage("复制失败，请重试")); }}>复制</button>
+          <button onClick={() => void exportNotes()}>导出 .md</button>
+        </div>
+        {preview ? <div className="notes-preview">
+          {notes.notesMarkdown ? <MarkdownDocument source={notes.notesMarkdown} /> : <p className="notes-placeholder">还没有笔记，切回编辑随手记下会议细节。</p>}
+        </div> : <textarea ref={input} className="notes-input" aria-label="会议笔记正文" spellCheck={false}
+          value={notes.notesMarkdown} placeholder={"随手记下会议细节、想法或待办…\n支持 Markdown，待办可写成 - [ ] 跟进事项"}
+          onChange={(event) => { setMessage(""); meetingNotes.edit(record.id, event.target.value); }} />}
+        <div className="notes-footer">
+          {notes.status === "error" ? <><span role="alert">{notes.error || "保存失败，草稿已保留"}</span><button className="text-button" onClick={() => void meetingNotes.flush(record.id).catch(() => undefined)}>重试保存</button></>
+            : <><span role="status">{message || "笔记会作为会议纪要的补充材料"}</span><span>{notes.notesMarkdown.length} 字符</span></>}
+        </div>
+      </>}
+    </aside>
+  </>;
+}
+
 function renderMarkdownInline(
   text: string,
   onEvidenceClick?: (transcriptId: string) => void,
@@ -6208,7 +6058,6 @@ function HistoryDetailScreen({
   backgroundTasks,
   onGenerateMinutes,
   onDiarizeMeeting,
-  onGenerateReview,
 }: {
   record: MeetingRecord;
   onBack: () => void;
@@ -6237,12 +6086,8 @@ function HistoryDetailScreen({
       cleanTranscript?: boolean;
     },
   ) => void;
-  onGenerateReview?: (
-    recordId: string,
-    recordTitle: string,
-    enhance?: boolean,
-  ) => void;
 }) {
+  const notesState = useMeetingNotes(record);
   const stats = meetingStats(record);
   const activeVersion =
     record.transcriptVersion === "offline" ? "offline" : "realtime";
@@ -6254,36 +6099,22 @@ function HistoryDetailScreen({
   const [audioError, setAudioError] = useState("");
   const [diarizing, setDiarizing] = useState(false);
   const [diarizeMsg, setDiarizeMsg] = useState("");
-  const [reviewTab, setReviewTab] = useState<"suggestions" | "minutes" | "review">(
+  const [reviewTab, setReviewTab] = useState<"suggestions" | "minutes" | "notes">(
     record.minutes ? "minutes" : "suggestions",
   );
   const [generatingMinutes, setGeneratingMinutes] = useState(false);
   const [minutesMsg, setMinutesMsg] = useState("");
-  const [reviewGenerating, setReviewGenerating] = useState(false);
-  const [reviewMsg, setReviewMsg] = useState("");
-  const [promotingGlossary, setPromotingGlossary] = useState(false);
 
   const minutesTask = backgroundTasks?.[`minutes:${record.id}`];
   const diarizeTask = backgroundTasks?.[`diarize:${record.id}`];
-  const reviewTask = backgroundTasks?.[`review:${record.id}`];
 
   const isGeneratingMinutes =
     minutesTask?.status === "running" || generatingMinutes;
   const isDiarizing = diarizeTask?.status === "running" || diarizing;
-  const isReviewGenerating =
-    reviewTask?.status === "running" || reviewGenerating;
   const effectiveMinutesMsg =
     (minutesTask?.status === "running" ? minutesTask.message : "") || minutesMsg;
   const effectiveDiarizeMsg =
     (diarizeTask?.status === "running" ? diarizeTask.message : "") || diarizeMsg;
-  const effectiveReviewMsg =
-    (reviewTask?.status === "running" ? reviewTask.message : "") || reviewMsg;
-  const [reviewItems, setReviewItems] = useState<MeetingMemoryItem[]>(
-    record.memoryItems || record.review?.memoryItems || [],
-  );
-  const [reviewCandidates, setReviewCandidates] = useState<GlossaryCandidate[]>(
-    record.glossaryCandidates || record.review?.glossaryCandidates || [],
-  );
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(record.title);
   const [playbackActiveId, setPlaybackActiveId] = useState<string | null>(null);
@@ -6347,31 +6178,6 @@ function HistoryDetailScreen({
     setMinutesMsg("");
   }, [
     record.id,
-    Boolean(record.minutes),
-    record.minutes?.generatedAt,
-    record.minutes?.sourceVersion,
-  ]);
-
-  useEffect(() => {
-    setReviewMsg(
-      record.review?.status === "failed"
-        ? `模型增强失败，已保留本地结果：${String(
-            record.review.message || "未返回具体原因",
-          )
-            .replace(/\s+/g, " ")
-            .trim()
-            .slice(0, 240)}`
-        : "",
-    );
-    setReviewItems(record.memoryItems || record.review?.memoryItems || []);
-    setReviewCandidates(record.glossaryCandidates || record.review?.glossaryCandidates || []);
-  }, [
-    record.id,
-    record.review?.status,
-    record.review?.message,
-    record.review?.generatedAt,
-    record.memoryItems,
-    record.glossaryCandidates,
   ]);
 
   // 换会或离线分离回写后，同步名字表
@@ -7005,6 +6811,8 @@ function HistoryDetailScreen({
   }
 
   async function generateMinutes() {
+    try { await meetingNotes.flush(record.id); }
+    catch { setMinutesMsg("笔记保存失败，请重试后再生成纪要"); return; }
     if (onGenerateMinutes) {
       setReviewTab("minutes");
       onGenerateMinutes(record.id, record.title);
@@ -7051,114 +6859,13 @@ function HistoryDetailScreen({
     }
   }
 
-  async function generateReview(enhance = false) {
-    if (onGenerateReview) {
-      onGenerateReview(record.id, record.title, enhance);
-      return;
-    }
-    if (!window.meetingCopilot?.generateMeetingReview) {
-      setReviewMsg("当前环境不支持会后复盘");
-      return;
-    }
-    setReviewGenerating(true);
-    setReviewMsg(enhance ? "正在尝试用模型补全责任人和截止时间…" : "正在生成本地复盘…");
-    try {
-      const result = await window.meetingCopilot.generateMeetingReview(record.id, {
-        enhance,
-        provider: llmProvider,
-        model: llmModel,
-      });
-      if (!result.ok || !result.record) {
-        const reason = String(result.message || "未返回具体原因")
-          .replace(/\s+/g, " ")
-          .trim()
-          .slice(0, 240);
-        const message = enhance
-          ? `模型增强失败，已保留本地结果：${reason}`
-          : `复盘生成失败：${reason}`;
-        setReviewMsg(message);
-        if (enhance) onNotify(message);
-        return;
-      }
-      const nextItems = result.record.memoryItems || result.record.review?.memoryItems || [];
-      const nextCandidates = result.record.glossaryCandidates || result.record.review?.glossaryCandidates || [];
-      setReviewItems(nextItems);
-      setReviewCandidates(nextCandidates);
-      onPersist(result.record);
-      if (result.record.review?.status === "failed") {
-        const reason = String(
-          result.message || result.record.review.message || "未返回具体原因",
-        )
-          .replace(/\s+/g, " ")
-          .trim()
-          .slice(0, 240);
-        const message = `模型增强失败，已保留本地结果：${reason}`;
-        setReviewMsg(message);
-        onNotify(message);
-      } else {
-        setReviewMsg("复盘已更新");
-      }
-    } catch (error) {
-      const reason = String(
-        error instanceof Error ? error.message : "未返回具体原因",
-      )
-        .replace(/\s+/g, " ")
-        .trim()
-        .slice(0, 240);
-      const message = enhance
-        ? `模型增强失败，已保留本地结果：${reason}`
-        : `复盘生成失败：${reason}`;
-      setReviewMsg(message);
-      if (enhance) onNotify(message);
-    } finally {
-      setReviewGenerating(false);
-    }
-  }
-
-  function updateReviewItem(id: string, patch: Partial<MeetingMemoryItem>) {
-    setReviewItems((current) => {
-      const next = current.map((item) =>
-        item.id === id ? { ...item, ...patch, source: "user" as const, updatedAt: Date.now() } : item,
-      );
-      onPersist({ ...record, memoryItems: next, review: record.review ? { ...record.review, memoryItems: next } : record.review });
-      return next;
-    });
-  }
-
-  async function promoteReviewCandidates() {
-    const selected = reviewCandidates.filter((item) => item.selected).map((item) => item.id);
-    if (!selected.length || !window.meetingCopilot?.promoteGlossaryCandidates) {
-      setReviewMsg("先勾选要加入全局词库的候选词");
-      return;
-    }
-    setPromotingGlossary(true);
-    setReviewMsg("正在加入全局词库…");
-    try {
-      const result = await window.meetingCopilot.promoteGlossaryCandidates(record.id, selected);
-      if (!result.ok) {
-        throw new Error("词库服务没有确认本次操作");
-      }
-      setReviewCandidates((current) => current.map((item) => (selected.includes(item.id) ? { ...item, selected: true } : item)));
-      const message = result.terms.length
-        ? `已加入全局词库 ${result.terms.length} 个词`
-        : "没有新增词条（可能已存在于全局词库）";
-      setReviewMsg(message);
-      onNotify(message);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "词表保存失败";
-      setReviewMsg(`加入全局词库失败：${message}`);
-      onNotify(`加入全局词库失败：${message}`);
-    } finally {
-      setPromotingGlossary(false);
-    }
-  }
-
   const minutesSourceEditedAt = record.minutes
     ? record.transcriptVersions?.[record.minutes.sourceVersion]?.editedAt || 0
     : 0;
   const minutesStale = Boolean(
     record.minutes?.content &&
-      minutesSourceEditedAt > record.minutes.generatedAt,
+      (minutesSourceEditedAt > record.minutes.generatedAt || notesState.dirty ||
+        notesState.notesUpdatedAt !== (record.minutes.notesUpdatedAt || 0)),
   );
 
   return (
@@ -7722,12 +7429,12 @@ function HistoryDetailScreen({
                 会议纪要
               </button>
               <button
-                className={reviewTab === "review" ? "active" : ""}
-                onClick={() => setReviewTab("review")}
+                className={reviewTab === "notes" ? "active" : ""}
+                onClick={() => setReviewTab("notes")}
                 role="tab"
-                aria-selected={reviewTab === "review"}
+                aria-selected={reviewTab === "notes"}
               >
-                会议复盘
+                会议笔记
               </button>
             </div>
             {reviewTab === "suggestions" ? (
@@ -7759,22 +7466,7 @@ function HistoryDetailScreen({
                 </button>
               </div>
             ) : (
-              <div className="minutes-actions">
-                <button
-                  className="button ghost small"
-                  disabled={isReviewGenerating}
-                  onClick={() => void generateReview(false)}
-                >
-                  {isReviewGenerating ? "生成中…" : "刷新本地复盘"}
-                </button>
-                <button
-                  className="button primary small"
-                  disabled={isReviewGenerating || reviewItems.length === 0}
-                  onClick={() => void generateReview(true)}
-                >
-                  {isReviewGenerating ? "增强中…" : "模型增强"}
-                </button>
-              </div>
+              <span>随手记录 · 自动保存</span>
             )}
           </header>
           <div
@@ -7806,28 +7498,14 @@ function HistoryDetailScreen({
                   />
                 ))
               )
-            ) : reviewTab === "review" ? (
-              <HistoryReviewPanel
-                items={reviewItems}
-                candidates={reviewCandidates}
-                message={effectiveReviewMsg}
-                promoting={promotingGlossary}
-                onUpdateItem={updateReviewItem}
-                onToggleCandidate={(id) =>
-                  setReviewCandidates((current) =>
-                    current.map((item) =>
-                      item.id === id ? { ...item, selected: !item.selected } : item,
-                    ),
-                  )
-                }
-                onPromote={promoteReviewCandidates}
-              />
+            ) : reviewTab === "notes" ? (
+              <MeetingNotesEditor key={record.id} record={record} />
             ) : record.minutes?.content ? (
               <article className="minutes-document">
                 {minutesStale && (
                   <div className="minutes-stale-note">
                     <ShieldAlert size={14} />
-                    <span>转写正文后来有修改，这份纪要可能已过期，请重新生成。</span>
+                    <span>转写或会议笔记后来有修改，这份纪要可能已过期，请重新生成。</span>
                   </div>
                 )}
                 <div className="minutes-source">
@@ -8001,312 +7679,6 @@ function HistoryDetailScreen({
             )}
           </div>
         </>
-      )}
-    </div>
-  );
-}
-
-function HistoryReviewPanel({
-  items,
-  candidates,
-  message,
-  promoting,
-  onUpdateItem,
-  onToggleCandidate,
-  onPromote,
-}: {
-  items: MeetingMemoryItem[];
-  candidates: GlossaryCandidate[];
-  message: string;
-  promoting: boolean;
-  onUpdateItem: (id: string, patch: Partial<MeetingMemoryItem>) => void;
-  onToggleCandidate: (id: string) => void;
-  onPromote: () => void;
-}) {
-  const [editing, setEditing] = useState<{ id: string; value: string } | null>(
-    null,
-  );
-  const [view, setView] = useState<"pending" | "processed" | "glossary">("pending");
-  const pendingItems = items.filter((item) => item.status === "candidate");
-  const confirmedItems = items.filter((item) => item.status === "confirmed");
-  const rejectedItems = items.filter((item) => item.status === "rejected");
-  const processedItems = [...confirmedItems, ...rejectedItems];
-  const pendingDecisions = pendingItems.filter((item) => item.kind === "decision");
-  const pendingActions = pendingItems.filter((item) => item.kind === "action_item");
-  const selectedCandidates = candidates.filter((item) => item.selected);
-
-  function renderMemoryItem(item: MeetingMemoryItem) {
-    const processed = item.status !== "candidate";
-    return (
-      <article
-        className={`review-memory-item ${item.status} ${processed ? "processed" : ""}`}
-        key={item.id}
-      >
-        <div className="review-memory-main">
-          <div className="review-memory-labels">
-            <span className={`memory-kind ${item.kind}`}>
-              {item.kind === "decision" ? "决策" : "待办"}
-            </span>
-            <span className={`review-item-status ${item.status}`}>
-              {item.status === "confirmed"
-                ? "已确认"
-                : item.status === "rejected"
-                  ? "已驳回"
-                  : "待处理"}
-            </span>
-          </div>
-          {editing?.id === item.id ? (
-            <input
-              autoFocus
-              value={editing.value}
-              onChange={(event) =>
-                setEditing({ id: item.id, value: event.target.value })
-              }
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  onUpdateItem(item.id, {
-                    content: editing.value.trim() || item.content,
-                    status: "candidate",
-                  });
-                  setEditing(null);
-                }
-                if (event.key === "Escape") setEditing(null);
-              }}
-            />
-          ) : (
-            <p>{item.content}</p>
-          )}
-        </div>
-        <div className="review-memory-meta">
-          {(item.owner || item.dueAt) && (
-            <small>
-              {[item.owner && `负责人 ${item.owner}`, item.dueAt && `截止 ${item.dueAt}`]
-                .filter(Boolean)
-                .join(" · ")}
-            </small>
-          )}
-          {item.evidenceText && <small>依据：{item.evidenceText}</small>}
-        </div>
-        <div className="review-memory-actions">
-          {processed ? (
-            <>
-              <button
-                type="button"
-                onClick={() => setEditing({ id: item.id, value: item.content })}
-              >
-                <Pencil size={12} /> 编辑
-              </button>
-              <button
-                type="button"
-                className="restore"
-                onClick={() => onUpdateItem(item.id, { status: "candidate" })}
-              >
-                <RotateCcw size={12} /> 恢复待处理
-              </button>
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                className={item.status === "confirmed" ? "active" : ""}
-                onClick={() => onUpdateItem(item.id, { status: "confirmed" })}
-              >
-                <Check size={12} /> 确认
-              </button>
-              <button
-                type="button"
-                onClick={() => setEditing({ id: item.id, value: item.content })}
-              >
-                <Pencil size={12} /> 编辑
-              </button>
-              <button
-                type="button"
-                onClick={() => onUpdateItem(item.id, { status: "rejected" })}
-              >
-                <X size={12} /> 驳回
-              </button>
-            </>
-          )}
-        </div>
-      </article>
-    );
-  }
-
-  function renderMemoryBucket(title: string, bucket: MeetingMemoryItem[]) {
-    if (!bucket.length) return null;
-    return (
-      <div className="review-memory-bucket">
-        <div className="review-memory-bucket-head">
-          <strong>{title}</strong>
-          <span>{bucket.length} 条</span>
-        </div>
-        <div className="review-memory-list">{bucket.map(renderMemoryItem)}</div>
-      </div>
-    );
-  }
-
-  return (
-    <div className="history-review-panel">
-      <div className="review-panel-intro">
-        <div>
-          <strong>把这场会议沉淀成可复用信息</strong>
-          <p>
-            先保留规则提取结果，再由你确认。确认后的决策和待办会优先进入纪要，词候选可批量加入全局词库。
-          </p>
-        </div>
-        <span className="review-status-mark">
-          {pendingItems.length
-            ? `${pendingItems.length} 条待处理`
-            : processedItems.length
-              ? "本场项目已处理"
-              : candidates.length
-                ? `${candidates.length} 个领域词候选`
-                : "暂无候选"}
-        </span>
-      </div>
-      {message && (
-        <div
-          className={`review-panel-message ${
-            message.includes("失败")
-              ? "error"
-              : message.includes("没有新增")
-                ? "notice"
-                : "success"
-          }`}
-        >
-          {message.includes("失败") ? (
-            <ShieldAlert size={14} />
-          ) : (
-            <Check size={14} />
-          )}
-          <span>{message}</span>
-        </div>
-      )}
-
-      <div className="review-view-tabs" role="tablist" aria-label="复盘分组">
-        <button
-          type="button"
-          className={view === "pending" ? "active" : ""}
-          onClick={() => setView("pending")}
-          role="tab"
-          aria-selected={view === "pending"}
-        >
-          <span>待处理 <em>{pendingItems.length}</em></span>
-          <small>决策 {pendingDecisions.length} · 待办 {pendingActions.length}</small>
-        </button>
-        <button
-          type="button"
-          className={view === "processed" ? "active" : ""}
-          onClick={() => setView("processed")}
-          role="tab"
-          aria-selected={view === "processed"}
-        >
-          <span>已处理 <em>{processedItems.length}</em></span>
-          <small>确认 {confirmedItems.length} · 驳回 {rejectedItems.length}</small>
-        </button>
-        <button
-          type="button"
-          className={view === "glossary" ? "active" : ""}
-          onClick={() => setView("glossary")}
-          role="tab"
-          aria-selected={view === "glossary"}
-        >
-          <span>领域词候选 <em>{candidates.length}</em></span>
-          <small>已选 {selectedCandidates.length} · 可加入全局词库</small>
-        </button>
-      </div>
-
-      {view === "pending" && (
-        <section className="review-panel-section">
-          <header>
-            <div>
-              <h3>待处理的决策与待办</h3>
-              <small>先确认事实，再决定是否进入正式纪要。</small>
-            </div>
-            <span>{pendingItems.length} 条</span>
-          </header>
-          {pendingItems.length === 0 ? (
-            <div className="review-panel-empty">没有待处理项；已处理内容请到“已处理”查看。</div>
-          ) : (
-            <>
-              {renderMemoryBucket("需要确认的决策", pendingDecisions)}
-              {renderMemoryBucket("需要跟进的待办", pendingActions)}
-            </>
-          )}
-        </section>
-      )}
-
-      {view === "processed" && (
-        <section className="review-panel-section processed-review-section">
-          <header>
-            <div>
-              <h3>已处理的决策与待办</h3>
-              <small>确认和驳回都会保留；需要重新处理时可以恢复。</small>
-            </div>
-            <span>{processedItems.length} 条</span>
-          </header>
-          {processedItems.length === 0 ? (
-            <div className="review-panel-empty">还没有确认或驳回的项目。</div>
-          ) : (
-            <>
-              {renderMemoryBucket("已确认", confirmedItems)}
-              {renderMemoryBucket("已驳回", rejectedItems)}
-            </>
-          )}
-        </section>
-      )}
-
-      {view === "glossary" && (
-        <section className="review-panel-section glossary-candidate-review">
-          <header>
-            <div>
-              <h3>领域词候选</h3>
-              <small>与决策/待办分开管理；勾选后可批量加入全局词库。</small>
-            </div>
-            <span>{candidates.length} 个候选词</span>
-          </header>
-          <div className="review-glossary-actions">
-            <small>已选择 {selectedCandidates.length} 个</small>
-            <button
-              type="button"
-              className="button secondary small"
-              disabled={!selectedCandidates.length || promoting}
-              onClick={onPromote}
-            >
-              {promoting ? (
-                <>
-                  <Loader2 size={13} className="spin" /> 加入中…
-                </>
-              ) : (
-                <>
-                  <Tags size={13} /> 加入全局词库
-                </>
-              )}
-            </button>
-          </div>
-          {candidates.length === 0 ? (
-            <div className="review-panel-empty">暂未发现需要维护的领域词。</div>
-          ) : (
-            <div className="review-glossary-list">
-              {candidates.map((candidate) => (
-                <label className={`review-glossary-item ${candidate.selected ? "selected" : ""}`} key={candidate.id}>
-                  <input
-                    type="checkbox"
-                    checked={Boolean(candidate.selected)}
-                    onChange={() => onToggleCandidate(candidate.id)}
-                  />
-                  <span className="review-glossary-term">
-                    <strong>{candidate.term}</strong>
-                    <small>
-                      出现 {candidate.frequency} 次 · 权重 {candidate.weight} · {candidate.reason}
-                    </small>
-                    {candidate.sampleContext && <em>“{candidate.sampleContext}”</em>}
-                  </span>
-                </label>
-              ))}
-            </div>
-          )}
-        </section>
       )}
     </div>
   );
@@ -8529,6 +7901,7 @@ function KnowledgeScreen({
   const [renamingDoc, setRenamingDoc] = useState<{ id: string; value: string } | null>(
     null,
   );
+  const [clearingMissing, setClearingMissing] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [filterTab, setFilterTab] = useState<"all" | "ready" | "missing">("all");
@@ -8554,6 +7927,32 @@ function KnowledgeScreen({
     setRenamingDoc(null);
     await onRefresh();
     onNotify("已重命名（磁盘上的原文件未改动）");
+  }
+
+  async function handleClearMissing() {
+    if (!bridge || missingCount === 0 || clearingMissing) return;
+    setClearingMissing(true);
+    try {
+      if (bridge.clearMissingDocuments) {
+        const res = await bridge.clearMissingDocuments();
+        await onRefresh();
+        onNotify(`已清空 ${res.removedCount ?? missingCount} 份失效知识文档`);
+      } else {
+        const missingDocs = documents.filter((doc) => !doc.exists);
+        for (const doc of missingDocs) {
+          await bridge.removeDocument(doc.id);
+        }
+        await onRefresh();
+        onNotify(`已清空 ${missingDocs.length} 份失效知识文档`);
+      }
+      if (filterTab === "missing") {
+        setFilterTab("all");
+      }
+    } catch (err) {
+      onNotify(`清空失效知识失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setClearingMissing(false);
+    }
   }
 
   async function importDocuments() {
@@ -8778,6 +8177,17 @@ function KnowledgeScreen({
               )}
             </div>
           </div>
+          {missingCount > 0 && (
+            <button
+              type="button"
+              className="button ghost danger small"
+              onClick={() => void handleClearMissing()}
+              disabled={clearingMissing || !bridge}
+              title="批量清理从磁盘上已被删除或移走的失效知识文档"
+            >
+              <Trash2 size={13} /> {clearingMissing ? "正在清空…" : `清空失效知识 (${missingCount})`}
+            </button>
+          )}
         </div>
 
         {/* 文档列表区 */}
@@ -9771,6 +9181,10 @@ function SettingsScreen({
   const [llmCredOpen, setLlmCredOpen] = useState(false);
   const [userToggledAsrCred, setUserToggledAsrCred] = useState(false);
   const [userToggledLlmCred, setUserToggledLlmCred] = useState(false);
+  const [appVersionInfo, setAppVersionInfo] = useState<AppVersionInfo | null>(null);
+  const [runtimeStatus, setRuntimeStatus] = useState<Awaited<
+    ReturnType<DesktopBridge["runtimeStatus"]>
+  > | null>(null);
 
   const asrProvider = persisted.asrProvider || status?.asr.provider || "";
   const llmProvider = persisted.llmProvider || status?.llm.provider || "";
@@ -10194,8 +9608,10 @@ function SettingsScreen({
   async function clearData() {
     if (!bridge) return;
     try {
+      await meetingNotes.flushAll();
       const result = await bridge.clearAllData();
       if (result.canceled) return;
+      clearNotesDrafts();
       onNotify("已清空全部本地数据");
       await refreshDataInfo();
     } catch (error) {
@@ -10204,6 +9620,14 @@ function SettingsScreen({
   }
 
   useEffect(() => {
+    if (bridge?.getAppVersion) {
+      void bridge.getAppVersion().then(setAppVersionInfo).catch(() => {});
+    } else if (typeof __APP_VERSION__ !== "undefined") {
+      setAppVersionInfo({ version: __APP_VERSION__ });
+    }
+    if (bridge?.runtimeStatus) {
+      void bridge.runtimeStatus().then(setRuntimeStatus).catch(() => {});
+    }
     if (!bridge) return;
     void refreshDataInfo();
     void refreshSecrets();
@@ -10211,6 +9635,47 @@ function SettingsScreen({
     // 重启应用后即便 enroll_me.wav 还在，设置页也会显示「未注册」
     void refreshVoiceprint();
   }, []);
+
+  const displayVersion =
+    appVersionInfo?.version ||
+    runtimeStatus?.appVersion ||
+    (typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.1.7");
+  const isDesktop = Boolean(bridge);
+  const isPackaged = appVersionInfo?.isPackaged;
+
+  function copyVersionDetails() {
+    const lines = [
+      `软件名称: 实时会议话术助手`,
+      `应用版本: V${displayVersion}`,
+      `运行模式: ${
+        isDesktop
+          ? isPackaged
+            ? "正式发布版本 (Packaged)"
+            : "开发调试版本 (Dev)"
+          : "Web 预览模式"
+      }`,
+      appVersionInfo?.platform
+        ? `操作系统: ${appVersionInfo.platform} (${appVersionInfo.arch || "x64"})`
+        : "",
+      appVersionInfo?.electronVersion
+        ? `Electron: v${appVersionInfo.electronVersion}`
+        : "",
+      appVersionInfo?.nodeVersion
+        ? `Node.js: v${appVersionInfo.nodeVersion}`
+        : "",
+      appVersionInfo?.chromeVersion
+        ? `Chromium: v${appVersionInfo.chromeVersion}`
+        : "",
+      runtimeStatus
+        ? `Python 引擎: ${runtimeStatus.pythonReady ? "已就绪" : "未就绪"}`
+        : "",
+    ].filter(Boolean);
+
+    navigator.clipboard
+      .writeText(lines.join("\n"))
+      .then(() => onNotify("版本与环境信息已复制到剪贴板"))
+      .catch(() => onNotify("复制失败，请手动选择复制"));
+  }
 
   useEffect(() => {
     if (!bridge) return;
@@ -10301,10 +9766,12 @@ function SettingsScreen({
           <span>信号链</span>
           {[
             ["settings-asr", "实时转写"],
+            ["settings-dsp", "收音优化"],
             ["settings-voiceprint", "说话人识别"],
             ["settings-llm", "话术模型"],
             ["settings-retrieval", "知识与触发"],
             ["settings-data", "数据与隐私"],
+            ["settings-about", "版本与关于"],
           ].map(([id, label], index) => (
             <button
               key={id}
@@ -10458,6 +9925,75 @@ function SettingsScreen({
             asrCred,
             ASR_CONSOLE[asrProvider],
           )}
+        </section>
+
+        {/* ── 音频前处理（实验性） ── */}
+        <section className="settings-card" id="settings-dsp">
+          <header className="settings-card-head">
+            <div>
+              <span className="settings-card-kicker">实验性功能</span>
+              <h2>音频采集与收音优化</h2>
+            </div>
+            <span
+              className={
+                persisted.audioHpfEnabled || persisted.audioAgcEnabled
+                  ? "verified-tag"
+                  : "local-tag"
+              }
+            >
+              {persisted.audioHpfEnabled || persisted.audioAgcEnabled
+                ? "已开启优化"
+                : "默认原声"}
+            </span>
+          </header>
+          <p className="muted" style={{ marginTop: 0 }}>
+            针对复杂线下会议室（空调风噪、离电脑较远的轻声发言等）提供的纯本地实时音频前处理（DSP）。
+          </p>
+
+          <div className="settings-row">
+            <label className="field grow">
+              <span>抗低频风噪（130Hz 高通滤波）</span>
+              <select
+                value={persisted.audioHpfEnabled ? "on" : "off"}
+                onChange={(e) =>
+                  onChange({
+                    ...persisted,
+                    audioHpfEnabled: e.target.value === "on",
+                  })
+                }
+                disabled={!bridge}
+              >
+                <option value="off">关闭（原始频响）</option>
+                <option value="on">开启（推荐：滤除空调低频轰鸣与震动）</option>
+              </select>
+            </label>
+
+            <label className="field grow">
+              <span>平滑动态增益（软件 AGC 与软限幅）</span>
+              <select
+                value={persisted.audioAgcEnabled ? "on" : "off"}
+                onChange={(e) =>
+                  onChange({
+                    ...persisted,
+                    audioAgcEnabled: e.target.value === "on",
+                  })
+                }
+                disabled={!bridge}
+              >
+                <option value="off">关闭（原始音量）</option>
+                <option value="on">开启（推荐：动态补偿远距离微弱发言）</option>
+              </select>
+            </label>
+          </div>
+
+          <details className="settings-explanation">
+            <summary>如何选择收音优化选项？</summary>
+            <p>
+              <strong>130Hz 高通滤波</strong>：适合在有空调送风或风扇机械震动的办公室开启。实测可提升信噪比约 +1.9dB，不影响人声基频。
+              <br />
+              <strong>平滑动态增益（AGC）</strong>：适合线下多人会议且部分参会人距离麦克风较远（音量偏小）的场景。自动平滑提升轻声音量，同时软限幅防爆音。
+            </p>
+          </details>
         </section>
 
         {/* ── 声纹认我 D1 ── */}
@@ -10985,17 +10521,19 @@ function SettingsScreen({
             <span className="local-tag">不上传</span>
           </header>
           <div className="settings-row">
-            <label className="field grow">
-              <span>目录</span>
-              <input value={dataInfo?.root || "…"} readOnly />
-            </label>
+            <div className="field grow">
+              <span>数据目录</span>
+              <div className="settings-readonly-box mono" title={dataInfo?.root || "…"}>
+                {dataInfo?.root || "…"}
+              </div>
+            </div>
             <div className="field">
               <span>占用</span>
-              <span className="mono settings-stat">
+              <div className="settings-readonly-box mono">
                 {dataInfo
                   ? `${formatBytes(dataInfo.dbBytes)} · 录音 ${dataInfo.audioCount}`
                   : "—"}
-              </span>
+              </div>
             </div>
           </div>
           <div className="settings-toolbar">
@@ -11016,6 +10554,73 @@ function SettingsScreen({
           </div>
           <p className="settings-footnote">
             转写与建议会调用云服务；知识库文档为路径引用，清空不会删除原文件。
+          </p>
+        </section>
+
+        {/* ── 版本与关于 ── */}
+        <section className="settings-card" id="settings-about">
+          <header className="settings-card-head">
+            <div>
+              <span className="settings-card-kicker">客户端信息</span>
+              <h2>版本与关于</h2>
+            </div>
+            <span className="local-tag">
+              V{displayVersion}
+            </span>
+          </header>
+          <div className="settings-meta-grid">
+            <div className="settings-meta-card">
+              <span className="settings-meta-label">当前软件版本</span>
+              <div className="settings-meta-value highlight">
+                <span className="version-tag">V{displayVersion}</span>
+              </div>
+            </div>
+
+            <div className="settings-meta-card">
+              <span className="settings-meta-label">发布通道 / 运行类型</span>
+              <div className="settings-meta-value">
+                <span>
+                  {isDesktop
+                    ? isPackaged
+                      ? "正式发布版本 (Packaged)"
+                      : "开发测试版本 (Dev)"
+                    : "Web 预览模式"}
+                </span>
+              </div>
+            </div>
+
+            <div className="settings-meta-card">
+              <span className="settings-meta-label">系统与运行环境</span>
+              <div className="settings-meta-value mono">
+                {appVersionInfo?.platform
+                  ? `${appVersionInfo.platform} (${appVersionInfo.arch || "x64"}) · Electron ${appVersionInfo.electronVersion || ""}`
+                  : "浏览器运行环境"}
+              </div>
+            </div>
+
+            <div className="settings-meta-card">
+              <span className="settings-meta-label">Python 核心引擎</span>
+              <div className="settings-meta-value">
+                <span className={`status-indicator ${runtimeStatus?.pythonReady ? "ok" : "warn"}`}>
+                  <span className="status-dot" />
+                  {runtimeStatus?.pythonReady ? "已就绪" : isDesktop ? "未就绪" : "未连接"}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="settings-toolbar" style={{ marginTop: 14 }}>
+            <button
+              type="button"
+              className="button secondary small"
+              onClick={copyVersionDetails}
+            >
+              <Copy size={13} />
+              复制版本诊断信息
+            </button>
+          </div>
+          <p className="settings-footnote">
+            经常切换测试版本和正式版本时，可一键复制完整诊断信息（包含版本、通道、操作系统及引擎状态），以便在反馈问题时精准定位。
           </p>
         </section>
         </div>

@@ -12,6 +12,7 @@ contextBridge.exposeInMainWorld("meetingCopilot", {
     }
   },
   runtimeStatus: () => ipcRenderer.invoke("runtime:status"),
+  getAppVersion: () => ipcRenderer.invoke("app:version"),
   getActiveMeeting: () => ipcRenderer.invoke("meeting:get-active"),
   listInputDevices: () => ipcRenderer.invoke("meeting:list-input-devices"),
   testInputDevice: (device) => ipcRenderer.invoke("meeting:test-input-device", device),
@@ -58,19 +59,21 @@ contextBridge.exposeInMainWorld("meetingCopilot", {
   addDocumentPaths: (filePaths, projectId) =>
     ipcRenderer.invoke("documents:add-paths", filePaths, projectId),
   removeDocument: (id) => ipcRenderer.invoke("documents:remove", id),
+  clearMissingDocuments: () => ipcRenderer.invoke("documents:clear-missing"),
   renameDocument: (id, name) => ipcRenderer.invoke("documents:rename", id, name),
   loadMeetingAudio: (id) => ipcRenderer.invoke("records:audio", id),
   diarizeMeeting: (id, opts) => ipcRenderer.invoke("records:diarize", id, opts || {}),
   generateMeetingMinutes: (id, opts) =>
     ipcRenderer.invoke("records:minutes:generate", id, opts || {}),
-  generateMeetingReview: (id, opts) =>
-    ipcRenderer.invoke("records:review:generate", id, opts || {}),
-  saveMeetingMemoryItem: (meetingId, item) =>
-    ipcRenderer.invoke("records:memory:save", meetingId, item || {}),
-  saveGlossaryCandidates: (meetingId, candidates) =>
-    ipcRenderer.invoke("records:glossary-candidates:save", meetingId, candidates || []),
-  promoteGlossaryCandidates: (meetingId, candidateIds) =>
-    ipcRenderer.invoke("records:glossary-candidates:promote", meetingId, candidateIds || []),
+  saveMeetingNotes: (id, content) => ipcRenderer.invoke("records:notes:save", id, content),
+  exportMeetingNotes: (id) => ipcRenderer.invoke("records:notes:export", id),
+  onNotesFlushBeforeClose: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on("notes:flush-before-close", handler);
+    ipcRenderer.send("notes:ready");
+    return () => ipcRenderer.removeListener("notes:flush-before-close", handler);
+  },
+  completeNotesClose: (ok) => ipcRenderer.send("notes:close-result", ok),
   openFloatingStrategy: () => ipcRenderer.invoke("floating:open"),
   closeFloatingStrategy: () => ipcRenderer.invoke("floating:close"),
   setFloatingStrategyPreferences: (preferences) =>

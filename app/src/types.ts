@@ -11,7 +11,7 @@ export type Screen =
 
 export interface BackgroundTaskInfo {
   key: string;
-  type: "minutes" | "diarize" | "review" | "test_llm" | "test_asr";
+  type: "minutes" | "diarize" | "test_llm" | "test_asr";
   targetId?: string;
   title?: string;
   status: "running" | "success" | "error";
@@ -82,45 +82,6 @@ export interface RuntimeConfigSnapshot {
   glossaryCount: number;
   responseTone?: ResponseTone;
   customTonePrompt?: string;
-}
-
-export type MeetingMemoryKind = "decision" | "action_item";
-export type MeetingMemoryStatus = "candidate" | "confirmed" | "rejected";
-
-export interface MeetingMemoryItem {
-  id: string;
-  kind: MeetingMemoryKind;
-  status: MeetingMemoryStatus;
-  content: string;
-  owner?: string | null;
-  dueAt?: string | null;
-  evidenceTranscriptId?: string | null;
-  evidenceText?: string | null;
-  source: "rule" | "model" | "user";
-  createdAt: number;
-  updatedAt: number;
-}
-
-export interface GlossaryCandidate {
-  id: string;
-  term: string;
-  frequency: number;
-  weight: number;
-  sampleContext: string;
-  reason: string;
-  source: "frequency" | "title" | "document" | "asr" | "model";
-  selected?: boolean;
-  createdAt: number;
-  updatedAt: number;
-}
-
-export interface MeetingReview {
-  status: "pending" | "local" | "enhanced" | "failed";
-  generatedAt: number;
-  enhancedAt?: number | null;
-  message?: string | null;
-  memoryItems: MeetingMemoryItem[];
-  glossaryCandidates: GlossaryCandidate[];
 }
 
 export interface InputDevice {
@@ -301,12 +262,15 @@ export interface MeetingTranscriptVersion {
 }
 
 export interface MeetingMinutes {
+  notesUpdatedAt?: number | null;
   content: string;
   generatedAt: number;
   sourceVersion: TranscriptVersionKind;
 }
 
 export interface MeetingRecord {
+  notesMarkdown?: string;
+  notesUpdatedAt?: number;
   id: string;
   title: string;
   startedAt: number;
@@ -366,9 +330,6 @@ export interface MeetingRecord {
     timeoutSeconds?: number;
     retryable?: boolean;
   };
-  review?: MeetingReview | null;
-  memoryItems?: MeetingMemoryItem[];
-  glossaryCandidates?: GlossaryCandidate[];
 }
 
 export interface MeetingEvent {
@@ -406,6 +367,10 @@ export interface PersistedState {
   responseTone?: ResponseTone;
   /** 自定义话术风格补充指令 */
   customTonePrompt?: string;
+  /** 实验性：130Hz 数字高通滤波抗低频风噪 */
+  audioHpfEnabled?: boolean;
+  /** 实验性：平滑自动增益控制（AGC）与软限幅 */
+  audioAgcEnabled?: boolean;
 }
 
 /** 设置页凭证字段状态（主进程只回传打码预览） */
@@ -530,14 +495,26 @@ export interface DataInfo {
   audioCount: number;
 }
 
+export interface AppVersionInfo {
+  version: string;
+  isPackaged?: boolean;
+  platform?: string;
+  arch?: string;
+  electronVersion?: string;
+  nodeVersion?: string;
+  chromeVersion?: string;
+}
+
 export interface DesktopBridge {
   runtimeStatus(): Promise<{
     desktop: boolean;
+    appVersion?: string;
     pythonReady: boolean;
     bridgeReady: boolean;
     configPresent: boolean;
     activeMeetingId?: string | null;
   }>;
+  getAppVersion?(): Promise<AppVersionInfo>;
   getActiveMeeting?(): Promise<{ active: boolean; meetingId: string | null }>;
   listInputDevices(): Promise<{ type: "devices"; devices: InputDevice[] }>;
   testInputDevice(device: number): Promise<{ ok: boolean }>;
@@ -565,6 +542,9 @@ export interface DesktopBridge {
     /** 设置页「建议触发」：对方停顿多久后给建议 / 每批几条 */
     silenceSeconds?: number;
     suggestionCount?: number;
+    /** 实验性收音优化 */
+    audioHpfEnabled?: boolean;
+    audioAgcEnabled?: boolean;
     /** 本场会议的知识范围。必须显式传（哪怕空数组），否则会退回全局库 */
     documents?: MeetingDocument[];
   }): Promise<{ ok: boolean }>;
@@ -572,6 +552,7 @@ export interface DesktopBridge {
   warmupMeeting(options?: {
     projectId?: string | null;
     asrProvider?: string;
+    asrModel?: string;
   }): Promise<{
     ok: boolean;
     vocabularyId?: string | null;
@@ -701,6 +682,7 @@ export interface DesktopBridge {
     errors?: Array<{ name: string; message: string }>;
   }>;
   removeDocument(id: string): Promise<{ ok: boolean }>;
+  clearMissingDocuments?(): Promise<{ ok: boolean; removedCount: number }>;
   renameDocument(id: string, name: string): Promise<{ ok: boolean }>;
   loadMeetingAudio(
     id: string,
@@ -779,22 +761,10 @@ export interface DesktopBridge {
       pendingEvidenceCount?: number;
     };
   }>;
-  generateMeetingReview(
-    id: string,
-    opts?: { enhance?: boolean; provider?: string; model?: string },
-  ): Promise<{ ok: boolean; message?: string; record?: MeetingRecord }>;
-  saveMeetingMemoryItem(
-    meetingId: string,
-    item: Partial<MeetingMemoryItem> & { id?: string },
-  ): Promise<MeetingMemoryItem>;
-  saveGlossaryCandidates(
-    meetingId: string,
-    candidates: GlossaryCandidate[],
-  ): Promise<{ ok: boolean; candidates: GlossaryCandidate[] }>;
-  promoteGlossaryCandidates(
-    meetingId: string,
-    candidateIds: string[],
-  ): Promise<{ ok: boolean; terms: GlossaryTerm[] }>;
+  saveMeetingNotes(id: string, content: string): Promise<{ notesMarkdown: string; notesUpdatedAt: number }>;
+  exportMeetingNotes(id: string): Promise<{ ok: boolean; canceled?: boolean; path?: string }>;
+  onNotesFlushBeforeClose(callback: () => void): () => void;
+  completeNotesClose(ok: boolean): void;
   openFloatingStrategy(): Promise<{ ok: boolean }>;
   closeFloatingStrategy(): Promise<{ ok: boolean }>;
   setFloatingStrategyPreferences(preferences: {
@@ -845,6 +815,7 @@ export interface DesktopBridge {
 }
 
 declare global {
+  const __APP_VERSION__: string;
   interface Window {
     meetingCopilot?: DesktopBridge;
   }

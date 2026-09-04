@@ -6,7 +6,7 @@ copyright: Copyright © 2026 Meeting Copilot
 asar: true
 compression: normal
 directories:
-  output: ../release/V0.1.7
+  output: ../release/V0.1.8
   buildResources: build
 files:
   - dist/**
@@ -23,7 +23,8 @@ extraResources:
     filter:
       - '**/*'
 win:
-  signAndEditExecutable: false
+  # Keep product/version resources while retaining the existing unsigned distribution.
+  signExecutable: false
   target:
     - nsis
   executableName: MeetingCopilot
@@ -35,7 +36,7 @@ nsis:
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: 实时会议话术助手
-  uninstallDisplayName: 实时会议话术助手 V0.1.7
+  uninstallDisplayName: 实时会议话术助手 V0.1.8
   deleteAppDataOnUninstall: false
   runAfterFinish: false
 electronLanguages:

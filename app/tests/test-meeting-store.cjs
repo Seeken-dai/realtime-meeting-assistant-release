@@ -23,11 +23,7 @@ const {
   listDocuments,
   getProjectDocumentIds,
   removeDocument,
-  listMeetingMemoryItems,
-  listGlossaryCandidates,
-  generateMeetingReview,
-  saveMeetingMemoryItem,
-  promoteGlossaryCandidates,
+  removeMissingDocuments,
 } = require("../electron/meeting-store.cjs");
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "mc-store-playback-"));
@@ -364,7 +360,7 @@ assert.deepEqual(deleted.audioPaths, [path.join(root, "recording.wav")]);
 assert.equal(loadMeetingRecord(dbPath, "meeting-playback-test"), null);
 assert.equal(deleteMeetingRecords(dbPath, ["meeting-playback-test"]).deleted, 0);
 
-// ── 会后复盘：本地规则、状态保留、候选词批量提升 ──
+// ── 会议场景与运行配置仍独立保存 ──
 saveMeetingRecord(dbPath, {
   id: "meeting-review-test",
   title: "需求评审 公式定义器",
@@ -403,36 +399,9 @@ saveMeetingRecord(dbPath, {
   ],
   batches: [],
 });
-const localReview = generateMeetingReview(dbPath, "meeting-review-test");
-assert.equal(localReview.scene, "requirements");
-assert.equal(localReview.review.status, "local");
-assert.ok(localReview.memoryItems.some((item) => item.kind === "decision"));
-assert.ok(localReview.memoryItems.some((item) => item.kind === "action_item"));
-const localDecision = localReview.memoryItems.find((item) => item.kind === "decision");
-saveMeetingMemoryItem(dbPath, "meeting-review-test", {
-  ...localDecision,
-  status: "confirmed",
-  source: "user",
-});
-const rerunReview = generateMeetingReview(dbPath, "meeting-review-test");
-assert.equal(
-  rerunReview.memoryItems.find((item) => item.id === localDecision.id).status,
-  "confirmed",
-);
-const formulaCandidate = listGlossaryCandidates(dbPath, "meeting-review-test").find(
-  (item) => item.term === "公式定义器",
-);
-assert.ok(formulaCandidate);
-const promoted = promoteGlossaryCandidates(
-  dbPath,
-  "meeting-review-test",
-  [formulaCandidate.id],
-);
-assert.equal(promoted.length, 1);
-assert.equal(listGlossaryTerms(dbPath, "general").some((item) => item.term === "公式定义器"), true);
-assert.ok(listMeetingMemoryItems(dbPath, "meeting-review-test").length >= 2);
+assert.equal(loadMeetingRecord(dbPath, "meeting-review-test").scene, "requirements");
+assert.equal(loadMeetingRecord(dbPath, "meeting-review-test").runtimeConfig.model, "fast-test");
 assert.equal(deleteMeetingRecords(dbPath, ["meeting-review-test"]).deleted, 1);
-deleteGlossaryTerm(dbPath, promoted[0].id);
 
 // ── 专有名词：通用 + 项目，开会合并时项目覆盖通用 ──
 const generalA = saveGlossaryTerm(dbPath, { term: "三快", weight: 3 });
@@ -477,6 +446,30 @@ const libDocsAfter = listLibraryDocuments(dbPath);
 const preservedDoc = libDocsAfter.find((d) => d.name === "项目业务规则.md");
 assert.ok(preservedDoc);
 assert.equal(preservedDoc.path, sampleDocPath);
+
+// ── 批量清空失效知识文档测试 ──
+const missingDocPath = path.join(root, "即将被删的临时文档.md");
+fs.writeFileSync(missingDocPath, "# 临时文档");
+addDocuments(dbPath, undefined, [missingDocPath]);
+assert.equal(listLibraryDocuments(dbPath).some((d) => d.name === "即将被删的临时文档.md"), true);
+// 模拟磁盘文件被物理删除
+fs.unlinkSync(missingDocPath);
+const docsWithMissing = listLibraryDocuments(dbPath);
+const missingItem = docsWithMissing.find((d) => d.name === "即将被删的临时文档.md");
+assert.ok(missingItem);
+assert.equal(missingItem.exists, false);
+
+// 执行批量清空
+const clearResult = removeMissingDocuments(dbPath);
+assert.equal(clearResult.ok, true);
+assert.equal(clearResult.removedCount, 1);
+const docsAfterClear = listLibraryDocuments(dbPath);
+assert.equal(docsAfterClear.some((d) => d.name === "即将被删的临时文档.md"), false);
+assert.equal(docsAfterClear.some((d) => d.name === "项目业务规则.md"), true);
+
+// 再次执行清空应返回 0
+assert.equal(removeMissingDocuments(dbPath).removedCount, 0);
+
 // ── 防御测试：重复 ID 与冲突数据不会导致 saveMeetingRecord 崩溃 ──
 const duplicateRecordId = "meeting-duplicate-id-test";
 const duplicateSave = saveMeetingRecord(dbPath, {

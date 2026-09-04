@@ -224,86 +224,6 @@ def _public_suggestion(item):
     }
 
 
-def _local_memory_candidates(context):
-    """从明确语句提取候选记忆；候选必须由用户确认后才成为正式结论。"""
-    out = []
-    seen = set()
-    # 实时链路不应因为 ASR 选择了 zh_en 就失去记忆候选。
-    # 中英混会里常见的 decision / action item 也要能被本地兜底规则捕获，
-    # 避免 LLM 没有返回结构化候选时整条信息消失。
-    decision = re.compile(
-        r"确定|决定|确认|同意|采用|结论|最终方案|定为|敲定|"
-        r"\b(?:decision|decided|agreed|confirmed?|approved?|"
-        r"finali[sz](?:e|ed)|go with|proceed with)\b",
-        re.IGNORECASE,
-    )
-    action = re.compile(
-        r"待办|需要|负责|跟进|补充|提交|整理|安排|完成|截止|下周|本周|明天|后续|发我|给我|"
-        r"\b(?:action\s*item|to[- ]?do|follow[- ]?up|owner|deadline|due\s+date)\b|"
-        r"\b(?:please|need(?:s)?\s+to|should|must|assigned\s+to|will)\s+"
-        r"(?:send|submit|prepare|follow|confirm|finish|complete|review|update|provide|share|deliver|schedule)\b",
-        re.IGNORECASE,
-    )
-    for index, item in enumerate(context or []):
-        text = str(item.get("text") or "").strip()
-        if not text:
-            continue
-        for sentence in re.split(r"[。！？!?；;\n]+", text):
-            sentence = sentence.strip()[:500]
-            kinds = []
-            if decision.search(sentence):
-                kinds.append("decision")
-            if action.search(sentence):
-                kinds.append("action_item")
-            if not kinds:
-                continue
-            for kind in kinds:
-                key = f"{kind}:{sentence.lower()}"
-                if key in seen:
-                    continue
-                seen.add(key)
-                owner = None
-                owner_match = re.search(
-                    r"([\u4e00-\u9fffA-Za-z][\u4e00-\u9fff·]{0,10})(?:负责|来跟进|跟进)",
-                    sentence,
-                )
-                if not owner_match:
-                    owner_match = re.search(
-                        r"\b(?:assigned\s+to|owner)\s*[:：]?\s*([A-Za-z][A-Za-z .'-]{0,40})",
-                        sentence,
-                        re.IGNORECASE,
-                    )
-                if owner_match:
-                    owner = next(
-                        (
-                            group.strip(" .,:;")
-                            for group in owner_match.groups()
-                            if group and group.strip(" .,:;")
-                        ),
-                        None,
-                    )
-                due_match = re.search(
-                    r"今天|明天|本周|下周|月底|\d{1,2}[月/-]\d{1,2}[日号]?|"
-                    r"\b(?:today|tomorrow|this\s+week|next\s+week|"
-                    r"by\s+(?:eod|end\s+of\s+day|monday|tuesday|"
-                    r"wednesday|thursday|friday|saturday|sunday))\b",
-                    sentence,
-                    re.IGNORECASE,
-                )
-                out.append({
-                    "id": f"memory-{abs(hash(key)) % 10**12:x}",
-                    "kind": kind,
-                    "status": "candidate",
-                    "content": sentence,
-                    "owner": owner,
-                    "dueAt": due_match.group(0) if due_match else None,
-                    "evidenceTranscriptId": item.get("id"),
-                    "evidenceText": sentence,
-                    "source": "rule",
-                })
-    return out[:20]
-
-
 def list_devices():
     default_index = sd.default.device[0]
     host_apis = sd.query_hostapis()
@@ -749,13 +669,8 @@ class BridgeSession:
             if remaining > 0:
                 self._arm_timer(remaining)
                 return
-            # 新增内容不足：本轮没有新信息值得再给一批建议。
-            # 但明确说出 decision / action item 时要立即放行，即使这句英文很短，
-            # 否则中英混写下决策和待办会被 40 字闸门一起吞掉。
-            if (
-                self._new_chars < MIN_NEW_CHARS
-                and not _local_memory_candidates(self._recent_context())
-            ):
+            # 新增内容不足时等待下一轮对话，不再提取结构化决策或待办。
+            if self._new_chars < MIN_NEW_CHARS:
                 return
             self._pending_timer = None
         self.fire_suggestion(trigger="auto")
@@ -787,30 +702,6 @@ class BridgeSession:
             with self._lock:
                 if self._suggestions_paused:
                     return
-            memory_candidates = []
-            by_memory_key = set()
-            for candidate in [*(result.get("memoryCandidates") or []), *_local_memory_candidates(context)]:
-                if not isinstance(candidate, dict):
-                    continue
-                content = str(candidate.get("content") or "").strip()
-                kind = candidate.get("kind") if candidate.get("kind") in ("decision", "action_item") else None
-                if not content or not kind:
-                    continue
-                key = f"{kind}:{content.lower()}"
-                if key in by_memory_key:
-                    continue
-                by_memory_key.add(key)
-                memory_candidates.append({
-                    "id": str(candidate.get("id") or f"memory-{abs(hash(key)) % 10**12:x}"),
-                    "kind": kind,
-                    "status": "candidate",
-                    "content": content[:500],
-                    "owner": candidate.get("owner"),
-                    "dueAt": candidate.get("dueAt"),
-                    "evidenceTranscriptId": candidate.get("evidenceTranscriptId"),
-                    "evidenceText": candidate.get("evidenceText"),
-                    "source": candidate.get("source") if candidate.get("source") in ("rule", "model", "user") else "rule",
-                })
             emit(
                 "suggestions",
                 suggestions=[
@@ -837,7 +728,6 @@ class BridgeSession:
                     "mergeCount": merge_count,
                     "contextChars": sum(len(str(item.get("text") or "")) for item in context),
                 },
-                memoryCandidates=memory_candidates,
                 at=time.time(),
             )
         except Exception as exc:
@@ -1122,10 +1012,15 @@ def run(args):
                             message=f"正在同步专有名词 {len(terms)} 个（阿里热词）",
                         )
                         api_key = _prov_cfg("ALIYUN_ASR_KEY", "ALIYUN_API_KEY")
+                        resolved_asr_model = (
+                            getattr(args, "asr_model", None)
+                            or _prov_cfg("ALIYUN_ASR_MODEL")
+                            or "paraformer-realtime-v2"
+                        )
                         vocabulary_id = ensure_aliyun_vocabulary_id(
                             terms,
                             api_key=api_key,
-                            target_model="paraformer-realtime-v2",
+                            target_model=resolved_asr_model,
                         )
                         if vocabulary_id:
                             sync_warning = getattr(asr_hotwords, "LAST_SYNC_DIAGNOSTIC", None)
@@ -1537,6 +1432,8 @@ def run(args):
             channels=config.CHANNELS,
             frame_ms=config.FRAME_MS,
             device=args.device,
+            enable_hpf=getattr(args, "audio_hpf", False),
+            enable_agc=getattr(args, "audio_agc", False),
         )
     else:
         source = MicStream(
@@ -1544,6 +1441,8 @@ def run(args):
             channels=config.CHANNELS,
             frame_ms=config.FRAME_MS,
             device=args.device,
+            enable_hpf=getattr(args, "audio_hpf", False),
+            enable_agc=getattr(args, "audio_agc", False),
         )
     emitted_audio_source_errors = set()
 
@@ -1777,6 +1676,11 @@ def main():
                         help="声纹注册 wav；可重复传多个（多段注册）。给了就启用本地认「我」")
     parser.add_argument("--me-threshold", dest="me_threshold", type=float,
                         help="声纹 1:1 判定阈值，默认 0.65")
+    # 实验性收音优化
+    parser.add_argument("--audio-hpf", dest="audio_hpf", action="store_true",
+                        help="启用 130Hz 数字高通滤波抗风噪")
+    parser.add_argument("--audio-agc", dest="audio_agc", action="store_true",
+                        help="启用平滑自动增益控制（AGC）与软限幅")
     args = parser.parse_args()
     if args.list_devices:
         list_devices()

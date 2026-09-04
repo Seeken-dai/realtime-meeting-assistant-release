@@ -68,23 +68,13 @@ assert not worker.is_alive(), "suggestion worker did not finish"
 suggestion_event = next(event for event in events if event["type"] == "suggestions")
 assert suggestion_event["runtime"]["mergeCount"] == 0
 assert suggestion_event["context"]
-assert suggestion_event["memoryCandidates"]
+assert "memoryCandidates" not in suggestion_event
 assert session._pending_merge_count == 1
 assert session.pending, "latest context was not scheduled for one supplement"
 with session._lock:
     if session._pending_timer is not None:
         session._pending_timer.cancel()
         session._pending_timer = None
-
-mixed_candidates = desktop_bridge._local_memory_candidates([
-    {
-        "id": "mixed-1",
-        "text": "We agreed to go with option B. Action item: Alice will submit the draft by Friday.",
-    }
-])
-assert any(item["kind"] == "decision" for item in mixed_candidates)
-assert any(item["kind"] == "action_item" for item in mixed_candidates)
-assert any(item["dueAt"] == "by Friday" for item in mixed_candidates)
 
 short_engine = FakeEngine()
 short_session = desktop_bridge.BridgeSession(
@@ -96,18 +86,16 @@ short_session = desktop_bridge.BridgeSession(
 )
 event_count_before_short_signal = len(events)
 short_session.on_transcript("Decision: go with option B.", "other", True)
-assert short_engine.started.wait(1), "explicit short decision was blocked by char gate"
+assert not short_engine.started.wait(0.1), "short phrases must use the normal incremental gate"
+short_session.on_transcript("Please also check the implementation details and acceptance criteria before the next meeting.", "other", True)
+assert short_engine.started.wait(1), "normal suggestions stopped working"
 short_engine.release.set()
 deadline = time.time() + 2
 while time.time() < deadline and not any(
     item["type"] == "suggestions" for item in events[event_count_before_short_signal:]
 ):
     time.sleep(0.01)
-short_memory_events = events[event_count_before_short_signal:]
-assert any(
-    item["type"] == "suggestions"
-    and any(candidate["kind"] == "decision" for candidate in item["memoryCandidates"])
-    for item in short_memory_events
-)
-
-print("ok: realtime scheduler coalesces latest context and keeps memory candidates")
+short_events = events[event_count_before_short_signal:]
+assert any(item["type"] == "suggestions" for item in short_events)
+assert all("memoryCandidates" not in item for item in short_events)
+print("ok: scheduler coalesces latest context without legacy candidate extraction")

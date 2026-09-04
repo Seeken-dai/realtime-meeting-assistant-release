@@ -233,6 +233,15 @@ function getDatabase(databasePath) {
   if (!columns.some((c) => c.name === "runtime_config_json")) {
     database.exec("ALTER TABLE meetings ADD COLUMN runtime_config_json TEXT");
   }
+  for (const [name, definition] of [
+    ["notes_markdown", "TEXT NOT NULL DEFAULT ''"],
+    ["notes_updated_at", "INTEGER NOT NULL DEFAULT 0"],
+    ["minutes_notes_updated_at", "INTEGER"],
+  ]) {
+    if (!columns.some((c) => c.name === name)) {
+      database.exec(`ALTER TABLE meetings ADD COLUMN ${name} ${definition}`);
+    }
+  }
   if (!columns.some((c) => c.name === "review_status")) {
     database.exec("ALTER TABLE meetings ADD COLUMN review_status TEXT");
   }
@@ -585,351 +594,6 @@ function listGlossaryTermsForMeeting(databasePath, projectId = null) {
   return merged.slice(0, GLOSSARY_MAX_TERMS_PER_MEETING);
 }
 
-// ── 会后复盘：决策 / 待办 / 领域词候选 ─────────────────────
-const MEMORY_KINDS = new Set(["decision", "action_item"]);
-const MEMORY_STATUSES = new Set(["candidate", "confirmed", "rejected"]);
-const MEMORY_SOURCES = new Set(["rule", "model", "user"]);
-const CANDIDATE_SOURCES = new Set(["frequency", "title", "document", "asr", "model"]);
-
-function _shortHash(value) {
-  let hash = 2166136261;
-  for (const char of String(value || "")) {
-    hash ^= char.charCodeAt(0);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0).toString(36);
-}
-
-function _normalizeMemoryContent(value) {
-  return String(value || "")
-    .replace(/\s+/g, " ")
-    .replace(/[。！？!?；;]+$/u, "")
-    .trim()
-    .slice(0, 500);
-}
-
-function _mapMemoryRow(row) {
-  return {
-    id: row.id,
-    kind: MEMORY_KINDS.has(row.kind) ? row.kind : "action_item",
-    status: MEMORY_STATUSES.has(row.status) ? row.status : "candidate",
-    content: row.content || "",
-    owner: row.owner || null,
-    dueAt: row.due_at || null,
-    evidenceTranscriptId: row.evidence_transcript_id || null,
-    evidenceText: row.evidence_text || null,
-    source: MEMORY_SOURCES.has(row.source) ? row.source : "rule",
-    createdAt: Number(row.created_at || 0),
-    updatedAt: Number(row.updated_at || 0),
-  };
-}
-
-function listMeetingMemoryItems(databasePath, meetingId) {
-  assertRecordId(meetingId);
-  return getDatabase(databasePath)
-    .prepare(`
-      SELECT id, kind, status, content, owner, due_at,
-             evidence_transcript_id, evidence_text, source, created_at, updated_at
-      FROM meeting_memory_items
-      WHERE meeting_id = ?
-      ORDER BY CASE status WHEN 'confirmed' THEN 0 WHEN 'candidate' THEN 1 ELSE 2 END,
-               updated_at DESC
-    `)
-    .all(meetingId)
-    .map(_mapMemoryRow);
-}
-
-function saveMeetingMemoryItem(databasePath, meetingId, input = {}) {
-  assertRecordId(meetingId);
-  const db = getDatabase(databasePath);
-  const content = _normalizeMemoryContent(input.content);
-  if (!content) throw new Error("记忆内容不能为空");
-  const kind = MEMORY_KINDS.has(input.kind) ? input.kind : "action_item";
-  const status = MEMORY_STATUSES.has(input.status) ? input.status : "candidate";
-  const source = MEMORY_SOURCES.has(input.source) ? input.source : "user";
-  const now = Date.now();
-  const id = String(input.id || `memory-${_shortHash(`${kind}:${content}`)}`);
-  const previous = db
-    .prepare("SELECT created_at FROM meeting_memory_items WHERE meeting_id = ? AND id = ?")
-    .get(meetingId, id);
-  db.prepare(`
-    INSERT INTO meeting_memory_items
-      (meeting_id, id, kind, status, content, owner, due_at,
-       evidence_transcript_id, evidence_text, source, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(meeting_id, id) DO UPDATE SET
-      kind = excluded.kind,
-      status = excluded.status,
-      content = excluded.content,
-      owner = excluded.owner,
-      due_at = excluded.due_at,
-      evidence_transcript_id = excluded.evidence_transcript_id,
-      evidence_text = excluded.evidence_text,
-      source = excluded.source,
-      updated_at = excluded.updated_at
-  `).run(
-    meetingId,
-    id,
-    kind,
-    status,
-    content,
-    input.owner ? String(input.owner).trim().slice(0, 80) : null,
-    input.dueAt ? String(input.dueAt).trim().slice(0, 80) : null,
-    input.evidenceTranscriptId ? String(input.evidenceTranscriptId) : null,
-    input.evidenceText ? String(input.evidenceText).trim().slice(0, 500) : null,
-    source,
-    Number(previous?.created_at || input.createdAt || now),
-    now,
-  );
-  return listMeetingMemoryItems(databasePath, meetingId).find((item) => item.id === id);
-}
-
-function _mapCandidateRow(row) {
-  return {
-    id: row.id,
-    term: row.term,
-    frequency: Math.max(1, Number(row.frequency || 1)),
-    weight: _clampGlossaryWeight(row.weight),
-    sampleContext: row.sample_context || "",
-    reason: row.reason || "",
-    source: CANDIDATE_SOURCES.has(row.source) ? row.source : "frequency",
-    selected: Boolean(row.selected),
-    createdAt: Number(row.created_at || 0),
-    updatedAt: Number(row.updated_at || 0),
-  };
-}
-
-function listGlossaryCandidates(databasePath, meetingId) {
-  assertRecordId(meetingId);
-  return getDatabase(databasePath)
-    .prepare(`
-      SELECT id, term, frequency, weight, sample_context, reason, source,
-             selected, created_at, updated_at
-      FROM meeting_glossary_candidates
-      WHERE meeting_id = ?
-      ORDER BY selected DESC, frequency DESC, updated_at DESC, term COLLATE NOCASE ASC
-    `)
-    .all(meetingId)
-    .map(_mapCandidateRow);
-}
-
-function saveGlossaryCandidates(databasePath, meetingId, candidates = []) {
-  assertRecordId(meetingId);
-  const db = getDatabase(databasePath);
-  const now = Date.now();
-  const insert = db.prepare(`
-    INSERT INTO meeting_glossary_candidates
-      (meeting_id, id, term, frequency, weight, sample_context, reason,
-       source, selected, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(meeting_id, id) DO UPDATE SET
-      term = excluded.term,
-      frequency = excluded.frequency,
-      weight = excluded.weight,
-      sample_context = excluded.sample_context,
-      reason = excluded.reason,
-      source = excluded.source,
-      selected = excluded.selected,
-      updated_at = excluded.updated_at
-  `);
-  for (const candidate of Array.isArray(candidates) ? candidates : []) {
-    const term = _normalizeGlossaryTerm(candidate.term);
-    if (!term || [...term].length > GLOSSARY_MAX_TERM_CHARS) continue;
-    const id = String(candidate.id || `glossary-candidate-${_shortHash(term)}`);
-    insert.run(
-      meetingId,
-      id,
-      term,
-      Math.max(1, Math.round(Number(candidate.frequency) || 1)),
-      _clampGlossaryWeight(candidate.weight),
-      String(candidate.sampleContext || "").trim().slice(0, 300),
-      String(candidate.reason || "").trim().slice(0, 200),
-      CANDIDATE_SOURCES.has(candidate.source) ? candidate.source : "frequency",
-      candidate.selected ? 1 : null,
-      Number(candidate.createdAt || now),
-      now,
-    );
-  }
-  return listGlossaryCandidates(databasePath, meetingId);
-}
-
-function _reviewSentences(record) {
-  const rows = [];
-  for (const item of Array.isArray(record?.transcript) ? record.transcript : []) {
-    if (item?.isFinal === false || !String(item?.text || "").trim()) continue;
-    const text = String(item.text).trim();
-    const sentences = text.split(/[。！？!?；;\n]+/u).map((part) => part.trim()).filter(Boolean);
-    for (const sentence of sentences.length ? sentences : [text]) {
-      rows.push({ ...item, text: sentence.slice(0, 500) });
-    }
-  }
-  return rows;
-}
-
-function _extractLocalMemoryItems(record) {
-  const output = [];
-  const seen = new Set();
-  const decisions = /(确定|决定|确认|同意|采用|结论|最终方案|定为|敲定)/u;
-  const actions = /(待办|需要|负责|跟进|补充|提交|整理|安排|完成|截止|下周|本周|明天|后续|发我|给我)/u;
-  for (const row of _reviewSentences(record)) {
-    const kind = decisions.test(row.text) ? "decision" : actions.test(row.text) ? "action_item" : null;
-    if (!kind) continue;
-    const content = _normalizeMemoryContent(row.text);
-    const key = `${kind}:${content.toLowerCase()}`;
-    if (!content || seen.has(key)) continue;
-    seen.add(key);
-    const ownerMatch = content.match(/([\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z·]{0,10})(?:负责|来跟进|跟进)/u);
-    const dueMatch = content.match(/(今天|明天|本周|下周|月底|\d{1,2}[月/-]\d{1,2}[日号]?)/u);
-    output.push({
-      id: `memory-${_shortHash(`${kind}:${content}`)}`,
-      kind,
-      status: "candidate",
-      content,
-      owner: ownerMatch ? ownerMatch[1] : null,
-      dueAt: dueMatch ? dueMatch[1] : null,
-      evidenceTranscriptId: row.id || null,
-      evidenceText: row.text,
-      source: "rule",
-    });
-  }
-  return output.slice(0, 80);
-}
-
-function _extractGlossaryCandidates(databasePath, record) {
-  const sourceTexts = [
-    { text: String(record?.title || ""), source: "title" },
-    ...(Array.isArray(record?.documents) ? record.documents : [])
-      .map((item) => ({ text: String(item?.name || ""), source: "document" }))
-      .filter((item) => item.text),
-    ..._reviewSentences(record).map((item) => ({ text: item.text, source: "frequency" })),
-  ];
-  const texts = sourceTexts.map((item) => item.text);
-  const fullText = texts.join(" ");
-  const counts = new Map();
-  const sample = new Map();
-  const add = (term, source = "frequency") => {
-    const normalized = _normalizeGlossaryTerm(term);
-    if (!normalized || [...normalized].length < 2 || [...normalized].length > GLOSSARY_MAX_TERM_CHARS) return;
-    const blocked = new Set(["我们", "你们", "这个", "那个", "可以", "需要", "确认", "一下", "现在", "如果", "然后", "就是", "能够", "相关", "具体", "问题", "会议", "需求"]);
-    if (blocked.has(normalized)) return;
-    const current = counts.get(normalized) || { frequency: 0, source };
-    current.frequency += 1;
-    const sourcePriority = { frequency: 0, document: 1, title: 2, asr: 2, model: 3 };
-    if ((sourcePriority[source] || 0) >= (sourcePriority[current.source] || 0)) {
-      current.source = source;
-    }
-    counts.set(normalized, current);
-    if (!sample.has(normalized)) {
-      const hit = texts.find((text) => text.toLowerCase().includes(normalized.toLowerCase()));
-      sample.set(normalized, String(hit || "").slice(0, 180));
-    }
-  };
-  for (const entry of sourceTexts) {
-    for (const match of entry.text.matchAll(/[A-Za-z][A-Za-z0-9+.#_-]{1,30}/g)) {
-      add(match[0], entry.source);
-    }
-    for (const match of entry.text.matchAll(/[\u4e00-\u9fff]{2,10}/gu)) {
-      const value = match[0];
-      if (value.length <= 8) add(value, entry.source);
-    }
-  }
-  const knownTerms = ["公式定义器", "AI", "Bot", "Skill", "Agent", "低代码", "Webhook", "API", "REST"];
-  for (const term of knownTerms) if (fullText.toLowerCase().includes(term.toLowerCase())) add(term, "model");
-  const existing = new Set(
-    listGlossaryTermsForMeeting(databasePath, record?.projectId || null).map((item) => item.term.toLowerCase()),
-  );
-  return Array.from(counts.entries())
-    .filter(([term, value]) => !existing.has(term.toLowerCase()) && (value.frequency >= 2 || value.source !== "frequency"))
-    .sort((a, b) => b[1].frequency - a[1].frequency || a[0].localeCompare(b[0]))
-    .slice(0, 80)
-    .map(([term, value]) => ({
-      id: `glossary-candidate-${_shortHash(term)}`,
-      term,
-      frequency: value.frequency,
-      weight: _clampGlossaryWeight(Math.min(5, 2 + value.frequency)),
-      sampleContext: sample.get(term) || "",
-      reason:
-        value.source === "title"
-          ? "会议标题中的领域词"
-          : value.source === "document"
-            ? "会议资料名称中的领域词"
-            : value.source === "model"
-              ? "命中重点领域词"
-              : "会议中高频出现",
-      source: value.source,
-    }));
-}
-
-function generateMeetingReview(databasePath, meetingId) {
-  assertRecordId(meetingId);
-  const record = loadMeetingRecord(databasePath, meetingId);
-  if (!record) throw new Error("找不到该会议记录");
-  const existing = listMeetingMemoryItems(databasePath, meetingId);
-  const existingByKey = new Map(existing.map((item) => [`${item.kind}:${item.content.toLowerCase()}`, item]));
-  for (const item of _extractLocalMemoryItems(record)) {
-    const previous = existingByKey.get(`${item.kind}:${item.content.toLowerCase()}`);
-    saveMeetingMemoryItem(databasePath, meetingId, {
-      ...item,
-      id: previous?.id || item.id,
-      status: previous?.status === "confirmed" || previous?.status === "rejected" ? previous.status : "candidate",
-      source: previous?.source || item.source,
-    });
-  }
-  const candidates = saveGlossaryCandidates(
-    databasePath,
-    meetingId,
-    _extractGlossaryCandidates(databasePath, record),
-  );
-  const now = Date.now();
-  getDatabase(databasePath).prepare(`
-    UPDATE meetings
-    SET review_status = 'local', review_generated_at = ?, review_message = NULL, updated_at = ?
-    WHERE id = ?
-  `).run(now, now, meetingId);
-  return loadMeetingRecord(databasePath, meetingId);
-}
-
-function markMeetingReview(databasePath, meetingId, status, message = null) {
-  assertRecordId(meetingId);
-  const allowed = new Set(["pending", "local", "enhanced", "failed"]);
-  const value = allowed.has(status) ? status : "failed";
-  const now = Date.now();
-  getDatabase(databasePath).prepare(`
-    UPDATE meetings SET review_status = ?, review_message = ?,
-      review_enhanced_at = CASE WHEN ? = 'enhanced' THEN ? ELSE review_enhanced_at END,
-      updated_at = ? WHERE id = ?
-  `).run(value, message ? String(message).slice(0, 500) : null, value, now, now, meetingId);
-  return loadMeetingRecord(databasePath, meetingId);
-}
-
-function promoteGlossaryCandidates(databasePath, meetingId, candidateIds = []) {
-  assertRecordId(meetingId);
-  const record = loadMeetingRecord(databasePath, meetingId);
-  if (!record) throw new Error("找不到该会议记录");
-  const ids = new Set((Array.isArray(candidateIds) ? candidateIds : []).map(String));
-  const candidates = listGlossaryCandidates(databasePath, meetingId).filter((item) => ids.has(item.id));
-  const terms = [];
-  for (const candidate of candidates) {
-    try {
-      terms.push(saveGlossaryTerm(databasePath, {
-        term: candidate.term,
-        weight: candidate.weight,
-        note: `来源会议：${record.title}`,
-      }));
-    } catch (error) {
-      if (!String(error?.message || "").includes("已有相同专有名词")) throw error;
-      const existing = listGlossaryTerms(databasePath, "general").find(
-        (item) => item.term.toLowerCase() === candidate.term.toLowerCase(),
-      );
-      if (existing) terms.push(existing);
-    }
-  }
-  if (candidates.length) {
-    saveGlossaryCandidates(databasePath, meetingId, candidates.map((item) => ({ ...item, selected: true })));
-  }
-  return terms;
-}
-
 // ── 文档（路径引用，共享库 + 项目挑选）─────────────────────
 function _mapDocRow(row) {
   // 路径引用的代价：文件可能已被移走/重命名，必须如实反馈而非静默跳过
@@ -1086,6 +750,28 @@ function removeDocument(databasePath, id) {
   const db = getDatabase(databasePath);
   db.prepare("DELETE FROM documents WHERE id = ?").run(String(id));
   return { ok: true };
+}
+
+/** 批量移除所有在磁盘上已不存在的失效文档（路径引用丢失） */
+function removeMissingDocuments(databasePath) {
+  const db = getDatabase(databasePath);
+  const allDocs = listLibraryDocuments(databasePath);
+  const missing = allDocs.filter((d) => !d.exists);
+  if (!missing.length) return { ok: true, removedCount: 0 };
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const delDoc = db.prepare("DELETE FROM documents WHERE id = ?");
+    const delLink = db.prepare("DELETE FROM project_documents WHERE document_id = ?");
+    for (const doc of missing) {
+      delLink.run(String(doc.id));
+      delDoc.run(String(doc.id));
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+  return { ok: true, removedCount: missing.length };
 }
 
 // ── 会议的知识范围快照 ──────────────────────────────────
@@ -1297,22 +983,34 @@ function normalizeRecord(record) {
     speakers: dedupedSpeakers,
     scene,
     runtimeConfig,
-    memoryItems: Array.isArray(record.memoryItems) ? record.memoryItems : [],
-    glossaryCandidates: Array.isArray(record.glossaryCandidates)
-      ? record.glossaryCandidates
-      : [],
     transcriptVersion,
     transcriptVersions,
     minutes:
       record.minutes && typeof record.minutes.content === "string"
         ? {
             content: record.minutes.content,
+            notesUpdatedAt: record.minutes.notesUpdatedAt ?? null,
             generatedAt: Number(record.minutes.generatedAt || Date.now()),
             sourceVersion:
               record.minutes.sourceVersion === "offline" ? "offline" : "realtime",
           }
         : null,
   };
+}
+
+// Only this operation writes notes. Full record snapshots may be arbitrarily stale.
+function saveMeetingNotes(databasePath, meetingId, content) {
+  assertRecordId(meetingId);
+  if (typeof content !== "string") throw new Error("笔记内容必须是文本");
+  const db = getDatabase(databasePath);
+  const row = db.prepare("SELECT notes_markdown, notes_updated_at FROM meetings WHERE id = ?").get(meetingId);
+  if (!row) throw new Error("找不到会议，笔记草稿已保留");
+  const updatedAt = row.notes_markdown === content
+    ? Number(row.notes_updated_at)
+    : Math.max(Date.now(), Number(row.notes_updated_at) + 1);
+  db.prepare("UPDATE meetings SET notes_markdown = ?, notes_updated_at = ?, updated_at = ? WHERE id = ?")
+    .run(content, updatedAt, Date.now(), meetingId);
+  return { notesMarkdown: content, notesUpdatedAt: updatedAt };
 }
 
 function saveMeetingRecord(databasePath, record) {
@@ -1329,8 +1027,8 @@ function saveMeetingRecord(databasePath, record) {
          hotwords_status, hotwords_count, hotwords_vocabulary_id, hotwords_reason,
          last_error_json,
          transcript_mode, transcript_versions_json,
-         minutes_text, minutes_generated_at, minutes_source, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         minutes_text, minutes_generated_at, minutes_source, minutes_notes_updated_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         title = excluded.title,
          started_at = excluded.started_at,
@@ -1375,6 +1073,7 @@ function saveMeetingRecord(databasePath, record) {
           meetings.minutes_generated_at
         ),
         minutes_source = COALESCE(excluded.minutes_source, meetings.minutes_source),
+        minutes_notes_updated_at = CASE WHEN excluded.minutes_text IS NOT NULL THEN excluded.minutes_notes_updated_at ELSE meetings.minutes_notes_updated_at END,
         updated_at = excluded.updated_at
     `).run(
       normalized.id,
@@ -1404,6 +1103,7 @@ function saveMeetingRecord(databasePath, record) {
       normalized.minutes?.content || null,
       normalized.minutes?.generatedAt || null,
       normalized.minutes?.sourceVersion || null,
+      normalized.minutes?.notesUpdatedAt ?? null,
       Date.now(),
     );
 
@@ -1526,22 +1226,6 @@ function saveMeetingRecord(databasePath, record) {
       }
     }
     // 会后复盘数据按增量 upsert：会中频繁保存会议快照时不能把已确认的记忆清空。
-    if (normalized.memoryItems.length) {
-      for (const item of normalized.memoryItems) {
-        try {
-          saveMeetingMemoryItem(databasePath, normalized.id, item);
-        } catch {
-          // 单条脏数据不阻止整场会议主记录落盘
-        }
-      }
-    }
-    if (normalized.glossaryCandidates.length) {
-      try {
-        saveGlossaryCandidates(databasePath, normalized.id, normalized.glossaryCandidates);
-      } catch {
-        // 候选词异常不阻止整场会议主记录落盘
-      }
-    }
     db.exec("COMMIT");
     // SQL 的 COALESCE 会保留数据库里已有的纪要、录音和复盘字段；
     // 返回最终回读值，避免渲染层拿着旧快照把这些字段暂时显示成丢失。
@@ -1695,8 +1379,7 @@ function loadMeetingRecord(databasePath, id) {
   const meeting = db
     .prepare(`
       SELECT m.id, m.title, m.started_at, m.ended_at, m.status, m.scene,
-             m.runtime_config_json, m.review_status, m.review_generated_at,
-             m.review_enhanced_at, m.review_message, m.meeting_mode, m.project_id,
+             m.runtime_config_json, m.meeting_mode, m.project_id,
              m.audio_path, m.audio_seconds,
              m.mic_audio_path, m.mic_audio_seconds,
              m.system_audio_path, m.system_audio_seconds,
@@ -1705,7 +1388,8 @@ function loadMeetingRecord(databasePath, id) {
              m.last_error_json,
              m.transcript_mode,
              m.transcript_versions_json, m.minutes_text,
-             m.minutes_generated_at, m.minutes_source,
+             m.minutes_generated_at, m.minutes_source, m.minutes_notes_updated_at,
+             m.notes_markdown, m.notes_updated_at,
              p.name AS project_name
       FROM meetings m
       LEFT JOIN projects p ON p.id = m.project_id
@@ -1786,8 +1470,6 @@ function loadMeetingRecord(databasePath, id) {
       mergedInto: null,
     }));
 
-  const memoryItems = listMeetingMemoryItems(databasePath, id);
-  const glossaryCandidates = listGlossaryCandidates(databasePath, id);
 
   let transcriptVersions;
   try {
@@ -1863,26 +1545,15 @@ function loadMeetingRecord(databasePath, id) {
     batches,
     documents: loadMeetingDocuments(databasePath, id),
     speakers,
-    memoryItems,
-    glossaryCandidates,
-    review: meeting.review_status
-      ? {
-          status: ["pending", "local", "enhanced", "failed"].includes(meeting.review_status)
-            ? meeting.review_status
-            : "failed",
-          generatedAt: Number(meeting.review_generated_at || 0),
-          enhancedAt: meeting.review_enhanced_at == null ? null : Number(meeting.review_enhanced_at),
-          message: meeting.review_message || null,
-          memoryItems,
-          glossaryCandidates,
-        }
-      : null,
     transcriptVersion:
       meeting.transcript_mode === "offline" ? "offline" : "realtime",
     transcriptVersions,
+    notesMarkdown: meeting.notes_markdown || "",
+    notesUpdatedAt: Number(meeting.notes_updated_at || 0),
     minutes: meeting.minutes_text
       ? {
           content: meeting.minutes_text,
+          notesUpdatedAt: meeting.minutes_notes_updated_at == null ? null : Number(meeting.minutes_notes_updated_at),
           generatedAt: Number(meeting.minutes_generated_at || 0),
           sourceVersion:
             meeting.minutes_source === "offline" ? "offline" : "realtime",
@@ -1985,6 +1656,7 @@ module.exports = {
   deleteMeetingRecords,
   loadMeetingRecord,
   saveMeetingRecord,
+  saveMeetingNotes,
   attachMeetingAudio,
   attachMeetingHotwords,
   attachMeetingError,
@@ -1998,6 +1670,7 @@ module.exports = {
   setProjectDocuments,
   addDocuments,
   removeDocument,
+  removeMissingDocuments,
   saveMeetingDocuments,
   loadMeetingDocuments,
   renameDocument,
@@ -2005,12 +1678,5 @@ module.exports = {
   saveGlossaryTerm,
   deleteGlossaryTerm,
   listGlossaryTermsForMeeting,
-  listMeetingMemoryItems,
-  saveMeetingMemoryItem,
-  listGlossaryCandidates,
-  saveGlossaryCandidates,
-  generateMeetingReview,
-  markMeetingReview,
-  promoteGlossaryCandidates,
   closeDatabase,
 };

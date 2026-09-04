@@ -27,6 +27,17 @@ function Copy-RuntimeFile {
     Copy-Item -LiteralPath $source -Destination (Join-Path $runtimePocRoot $Name) -Force
 }
 
+function Remove-StagedPath {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $resolvedTarget = (Resolve-Path -LiteralPath $Path).Path
+    $allowedRoot = [System.IO.Path]::GetFullPath($stagingRoot).TrimEnd('\') + '\'
+    if (-not $resolvedTarget.StartsWith($allowedRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to clean path outside staging: $resolvedTarget"
+    }
+    Remove-Item -LiteralPath $resolvedTarget -Recurse -Force
+}
+
 Set-Location -LiteralPath $projectRoot
 
 Require-Path (Join-Path $appRoot "package.json") "app\package.json is missing."
@@ -59,7 +70,7 @@ foreach ($model in $requiredModels) {
 if (Test-Path -LiteralPath $stagingRoot) {
     $resolvedStaging = (Resolve-Path -LiteralPath $stagingRoot).Path
     $resolvedRelease = (Resolve-Path -LiteralPath (Join-Path $projectRoot "release")).Path
-    if (-not $resolvedStaging.StartsWith($resolvedRelease, [StringComparison]::OrdinalIgnoreCase)) {
+    if (-not $resolvedStaging.StartsWith($resolvedRelease.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
         throw "Refusing to clean staging path outside the workspace: $resolvedStaging"
     }
     Remove-Item -LiteralPath $stagingRoot -Recurse -Force
@@ -69,10 +80,10 @@ New-Item -ItemType Directory -Path $runtimePocRoot -Force | Out-Null
 # Copy only Python files needed at runtime; never include local config.py or API keys.
 $runtimePythonFiles = @(
     "asr_aliyun.py", "asr_mimo.py", "asr_tencent.py", "asr_volcano.py",
-    "asr_xfyun.py", "asr_xfyun_llm.py", "asr_hotwords.py", "audio_clock.py",
+    "asr_xfyun.py", "asr_xfyun_llm.py", "asr_hotwords.py", "audio_clock.py", "audio_dsp.py",
     "audio_recorder.py", "base.py", "clean_transcript.py", "desktop_bridge.py",
     "diarize_offline.py", "document_extract.py", "enroll_voice.py", "generate_minutes.py",
-    "generate_review.py", "knowledge_base.py", "mic_stream.py", "model_catalog.py",
+    "knowledge_base.py", "mic_stream.py", "model_catalog.py",
     "online_audio_stream.py", "providers.py", "service_check.py", "speaker_me.py",
     "suggest.py", "turn_split.py", "warmup_meeting.py"
 )
@@ -108,16 +119,16 @@ $stagedScripts = Join-Path $stagedVenv "Scripts"
 Get-ChildItem -LiteralPath $stagedScripts -File -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -notin @("python.exe", "pythonw.exe") -and $_.Extension -ne ".dll" } |
     Remove-Item -Force
-Remove-Item -LiteralPath (Join-Path $stagedVenv "Include") -Recurse -Force -ErrorAction SilentlyContinue
+Remove-StagedPath (Join-Path $stagedVenv "Include")
 $stagedSitePackages = Join-Path $stagedVenv "Lib\site-packages"
-Remove-Item -LiteralPath (Join-Path $stagedSitePackages "pip") -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath (Join-Path $stagedSitePackages "setuptools") -Recurse -Force -ErrorAction SilentlyContinue
+Remove-StagedPath (Join-Path $stagedSitePackages "pip")
+Remove-StagedPath (Join-Path $stagedSitePackages "setuptools")
 Get-ChildItem -LiteralPath $stagedSitePackages -Directory -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -like "pip-*.dist-info" -or $_.Name -like "setuptools-*.dist-info" } |
-    Remove-Item -Recurse -Force
+    ForEach-Object { Remove-StagedPath $_.FullName }
 Get-ChildItem -LiteralPath $stagedVenv -Directory -Filter "__pycache__" -Recurse -ErrorAction SilentlyContinue |
     Sort-Object FullName -Descending |
-    Remove-Item -Recurse -Force
+    ForEach-Object { Remove-StagedPath $_.FullName }
 Get-ChildItem -LiteralPath $stagedVenv -File -Filter "*.pyc" -Recurse -ErrorAction SilentlyContinue |
     Remove-Item -Force
 
@@ -128,6 +139,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Staged Python runtime import check failed." }
     & $stagedPython -X utf8 -c "import config, speaker_me; assert config.SAMPLE_RATE == 16000; print('staged Python config/models: ok')"
     if ($LASTEXITCODE -ne 0) { throw "Staged Python config/model path check failed." }
+    & $stagedPython -X utf8 -c "import desktop_bridge, generate_minutes, mic_stream, online_audio_stream, audio_dsp; print('staged meeting runtime imports: ok')"
+    if ($LASTEXITCODE -ne 0) { throw "Staged meeting runtime import check failed." }
     $serviceStatusJson = & $stagedPython -X utf8 "service_check.py" "--status"
     if ($LASTEXITCODE -ne 0) { throw "Staged service_check.py failed." }
     $serviceStatus = ($serviceStatusJson | Select-Object -Last 1 | ConvertFrom-Json)

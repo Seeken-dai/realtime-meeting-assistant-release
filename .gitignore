@@ -25,7 +25,7 @@ app/.vite/
 app/out/
 app/vite.config.js
 app/vite.config.d.ts
-release/
+/release/
 artifacts/
 *.tsbuildinfo
 *.asar

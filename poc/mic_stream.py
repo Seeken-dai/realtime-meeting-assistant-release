@@ -24,21 +24,39 @@ def list_input_devices():
                   f"— {dev['max_input_channels']}ch @ {int(dev['default_samplerate'])}Hz")
 
 
+from audio_dsp import AudioPreprocessor
+
+
 class MicStream:
     """
     上下文管理器：进入后开始采集，退出后停止。
 
     用法：
-        with MicStream(sample_rate=16000, frame_ms=40) as mic:
+        with MicStream(sample_rate=16000, frame_ms=40, enable_hpf=True, enable_agc=True) as mic:
             for pcm_bytes in mic.frames():
                 asr.send(pcm_bytes)
     """
 
-    def __init__(self, sample_rate=16000, channels=1, frame_ms=40, device=None):
+    def __init__(
+        self,
+        sample_rate=16000,
+        channels=1,
+        frame_ms=40,
+        device=None,
+        enable_hpf=False,
+        enable_agc=False,
+    ):
         self.sample_rate = sample_rate
         self.channels = channels
         self.frame_size = int(sample_rate * frame_ms / 1000)  # 每帧采样点数
         self.device = device
+        self.enable_hpf = bool(enable_hpf)
+        self.enable_agc = bool(enable_agc)
+        self._preprocessor = AudioPreprocessor(
+            sample_rate=sample_rate,
+            enable_hpf=self.enable_hpf,
+            enable_agc=self.enable_agc,
+        )
         self._q = queue.Queue()
         self._stream = None
 
@@ -47,9 +65,12 @@ class MicStream:
             print(f"[mic] 状态告警: {status}", file=sys.stderr)
         # indata 为 float32 [-1,1]，转成 16-bit PCM 小端字节流
         pcm16 = (indata[:, 0] * 32767).astype(np.int16)
-        self._q.put(pcm16.tobytes())
+        raw_pcm = pcm16.tobytes()
+        processed_pcm = self._preprocessor.process_pcm(raw_pcm)
+        self._q.put(processed_pcm)
 
     def __enter__(self):
+        self._preprocessor.reset()
         self._stream = sd.InputStream(
             samplerate=self.sample_rate,
             channels=self.channels,

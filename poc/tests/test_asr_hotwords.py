@@ -56,6 +56,13 @@ audio = types.ModuleType("dashscope.audio")
 asr = types.ModuleType("dashscope.audio.asr")
 asr.VocabularyService = FakeVocabularyService
 dashscope.audio = audio
+
+
+dashscope = types.ModuleType("dashscope")
+audio = types.ModuleType("dashscope.audio")
+asr = types.ModuleType("dashscope.audio.asr")
+asr.VocabularyService = FakeVocabularyService
+dashscope.audio = audio
 audio.asr = asr
 sys.modules["dashscope"] = dashscope
 sys.modules["dashscope.audio"] = audio
@@ -65,6 +72,7 @@ sys.modules["dashscope.audio.asr"] = asr
 vocabulary_id = ensure_aliyun_vocabulary_id(
     [{"text": "联想文档中台", "weight": 4}],
     "test-key",
+    target_model="qwen-audio-3.0-asr-flash-streaming",
     prefix="mc-hot 2026",
 )
 
@@ -72,6 +80,7 @@ assert vocabulary_id == "vocab-test-id"
 assert FakeVocabularyService.created is not None
 assert FakeVocabularyService.created["prefix"] == "mchot2026"
 assert FakeVocabularyService.created["prefix"].isalnum()
+assert FakeVocabularyService.created["target_model"] == "qwen-audio-3.0-asr-flash-streaming"
 assert FakeVocabularyService.created["vocabulary"] == [
     {"text": "联想文档中台", "weight": 4}
 ]
