@@ -1,5 +1,7 @@
 # 实时会议话术助手 (Meeting Copilot) 🎙️🤖
 
+维护者与 Agent：打包、同步或发布前请阅读 [发布流程](docs/RELEASING.md)。
+
 <p align="center">
   <img src="https://img.shields.io/badge/Release-v0.1.8-blue.svg" alt="Release v0.1.8">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-green.svg" alt="Platform">
