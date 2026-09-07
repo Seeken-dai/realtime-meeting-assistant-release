@@ -17,6 +17,9 @@ contextBridge.exposeInMainWorld("meetingCopilot", {
   listInputDevices: () => ipcRenderer.invoke("meeting:list-input-devices"),
   testInputDevice: (device) => ipcRenderer.invoke("meeting:test-input-device", device),
   startMeeting: (options) => ipcRenderer.invoke("meeting:start", options),
+  prepareMeeting: (options) => ipcRenderer.invoke("meeting:prepare", options),
+  discardMeetingPreparation: (preparationKey) =>
+    ipcRenderer.invoke("meeting:discard-preparation", preparationKey),
   warmupMeeting: (options) =>
     ipcRenderer.invoke("meeting:warmup", options || {}),
   beginMeetingRecording: () => ipcRenderer.invoke("meeting:begin-recording"),
@@ -33,8 +36,10 @@ contextBridge.exposeInMainWorld("meetingCopilot", {
   clearVoiceprint: () => ipcRenderer.invoke("voiceprint:clear"),
   removeLastVoiceprintSample: () => ipcRenderer.invoke("voiceprint:remove-last"),
   listMeetingRecords: () => ipcRenderer.invoke("records:list"),
+  listMeetingSummaries: (options) => ipcRenderer.invoke("records:summaries", options || {}),
   loadMeetingRecord: (id) => ipcRenderer.invoke("records:load", id),
   saveMeetingRecord: (record) => ipcRenderer.invoke("records:save", record),
+  saveMeetingDelta: (delta) => ipcRenderer.invoke("records:save-delta", delta),
   deleteMeetingRecords: (ids) => ipcRenderer.invoke("records:delete", ids),
   saveMeetingDocuments: (meetingId, documents) =>
     ipcRenderer.invoke("records:save-documents", meetingId, documents),

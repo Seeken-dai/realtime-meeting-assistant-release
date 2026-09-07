@@ -8,6 +8,11 @@ assert.deepEqual(meetingStartupAction("ready", false), {
   cancel: false,
 });
 assert.equal(meetingStartupAction("ready", true).sendBeginRecording, false);
+assert.equal(
+  meetingStartupAction("ready", false, false).sendBeginRecording,
+  false,
+  "a prepared bridge must not start recording before the user clicks",
+);
 assert.equal(meetingStartupAction("listening", true).startClock, true);
 assert.equal(meetingStartupAction("cancelled", false).cancel, true);
 assert.equal(meetingStartupAction("connecting", true).startClock, false);

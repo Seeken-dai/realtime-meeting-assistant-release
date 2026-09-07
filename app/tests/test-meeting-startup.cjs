@@ -113,5 +113,9 @@ assert.match(
   /const warmupPath = path\.join\(pocRoot, "warmup_meeting\.py"\)/,
   "Electron main must define the warmup script path",
 );
+assert.match(mainSource, /ipcMain\.handle\("meeting:prepare"/);
+assert.match(mainSource, /ipcMain\.handle\("meeting:discard-preparation"/);
+assert.match(mainSource, /if \(prepared\) args\.push\("--require-begin"\)/);
+assert.match(mainSource, /preparedBridge\.events\.slice\(\)/);
 
 console.log("ok: warmup cache scope + scene recommendation + runtime path");

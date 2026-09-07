@@ -70,6 +70,8 @@ import { meetingNotes, downloadNotes, clearNotesDrafts } from "./meeting-notes";
 import { insertNotePrefix } from "./notes-store";
 import { meetingStartupAction } from "./meeting-startup";
 import { shouldAutoApplySceneRecommendation } from "./meeting-scene";
+import { ProjectDocumentRequestGate } from "./project-document-scope";
+import { buildMeetingDelta } from "./meeting-incremental";
 import type {
   AppVersionInfo,
   BackgroundTaskInfo,
@@ -109,6 +111,8 @@ import {
   findTranscriptIdsForContext,
   getSuggestionContext,
 } from "./timeline";
+
+type MeetingStartOptions = Parameters<DesktopBridge["startMeeting"]>[0];
 
 function getHotwordReasonLabel(reason?: string | null) {
   const value = String(reason || "").trim();
@@ -969,6 +973,13 @@ function formatDuration(record: MeetingRecord) {
 }
 
 function meetingStats(record: MeetingRecord) {
+  if (record.summary && record.transcript.length === 0 && record.batches.length === 0) {
+    return {
+      speakers: record.summary.speakerCount,
+      suggestions: record.summary.suggestionCount,
+      transcript: record.summary.transcriptCount,
+    };
+  }
   const speakers = new Set(
     record.transcript
       .filter((item) => item.isFinal)
@@ -1765,6 +1776,7 @@ function MainApp() {
   }, []);
   const [railExpanded, setRailExpanded] = useState(true);
   const [persisted, setPersisted] = useState(initialState);
+  const [persistedLoaded, setPersistedLoaded] = useState(false);
   const [runtime, setRuntime] = useState({
     desktop: false,
     pythonReady: false,
@@ -1779,9 +1791,18 @@ function MainApp() {
   const [statusMessage, setStatusMessage] = useState("尚未开始");
   /** 会前预热（热词同步、依赖导入等） */
   const [warmupLabel, setWarmupLabel] = useState("尚未预热");
+  const [meetingPreparationReady, setMeetingPreparationReady] = useState(false);
   const [recordingCue, setRecordingCue] = useState(false);
   const beginRecordingSent = useRef(false);
+  const meetingStartRequestedRef = useRef(false);
+  const preparedMeetingRef = useRef<{
+    key: string;
+    id: string;
+    ready: boolean;
+    options: MeetingStartOptions;
+  } | null>(null);
   const warmupRequestIdRef = useRef(0);
+  const lastWarmupElapsedMsRef = useRef<number | undefined>(undefined);
   const [transcript, setTranscript] = useState<TranscriptItem[]>([]);
   const [batches, setBatches] = useState<SuggestionBatch[]>([]);
   const [sceneRecommendation, setSceneRecommendation] = useState<SceneRecommendation | null>(null);
@@ -1810,6 +1831,8 @@ function MainApp() {
   const activeMeetingIdRef = useRef<string | null>(null);
   const [activeMeetingTitle, setActiveMeetingTitle] = useState<string>("");
   const activeMeetingTitleRef = useRef<string>("");
+  const lastIncrementalRecordRef = useRef<MeetingRecord | null>(null);
+  const incrementalDirtySinceRef = useRef<number | null>(null);
   const [meetingStartedAt, setMeetingStartedAt] = useState<number | null>(null);
   const [meetingEndedAt, setMeetingEndedAt] = useState<number | undefined>();
   const [selectedRecordId, setSelectedRecordId] = useState<string | null>(null);
@@ -1818,6 +1841,8 @@ function MainApp() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [documents, setDocuments] = useState<KnowledgeDocument[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const projectDocumentGate = useRef(new ProjectDocumentRequestGate());
+  const [projectDocumentsLoading, setProjectDocumentsLoading] = useState(false);
   // 本场会议勾选的文档 ID；只有这些会进入检索
   const [selectedDocIds, setSelectedDocIds] = useState<string[]>([]);
   // 说话人档案：id → 显示名 / 是否是我 / 是否已合并到别人
@@ -2166,14 +2191,26 @@ function MainApp() {
 
   // 切换项目时加载它挑选的可用资料
   useEffect(() => {
+    const request = projectDocumentGate.current.begin(activeProjectId);
+    setProjectDocIds([]);
+    setSelectedDocIds([]);
     if (!window.meetingCopilot || !activeProjectId) {
-      setProjectDocIds([]);
+      setProjectDocumentsLoading(false);
       return;
     }
+    setProjectDocumentsLoading(true);
     void window.meetingCopilot
       .getProjectDocuments(activeProjectId)
-      .then(setProjectDocIds)
-      .catch(() => setProjectDocIds([]));
+      .then((ids) => {
+        if (!projectDocumentGate.current.isCurrent(request)) return;
+        setProjectDocIds(ids);
+        setProjectDocumentsLoading(false);
+      })
+      .catch(() => {
+        if (!projectDocumentGate.current.isCurrent(request)) return;
+        setProjectDocIds([]);
+        setProjectDocumentsLoading(false);
+      });
   }, [activeProjectId, documents]);
 
   const selectedDevice = useMemo(
@@ -2190,17 +2227,20 @@ function MainApp() {
     if (!window.meetingCopilot) return;
     const dispose = window.meetingCopilot.onMeetingEvent(handleMeetingEvent);
     async function bootstrap() {
-      const [saved, status, meetingRecords] = await Promise.all([
-        window.meetingCopilot!.loadState(),
-        window.meetingCopilot!.runtimeStatus(),
-        window.meetingCopilot!.listMeetingRecords(),
-      ]);
-      if (!active) return;
-      if (saved) setPersisted(mergePersistedState(saved));
-      setRuntime(status);
-      setRecords(meetingRecords);
+      try {
+        const [saved, status, meetingRecords] = await Promise.all([
+          window.meetingCopilot!.loadState(),
+          window.meetingCopilot!.runtimeStatus(),
+          window.meetingCopilot!.listMeetingSummaries
+            ? window.meetingCopilot!.listMeetingSummaries({ limit: 50 }).then((page) => page.records)
+            : window.meetingCopilot!.listMeetingRecords(),
+        ]);
+        if (!active) return;
+        if (saved) setPersisted(mergePersistedState(saved));
+        setRuntime(status);
+        setRecords(meetingRecords);
       // 若后台有正在进行的活跃会议且前端未连接，自动恢复会中状态
-      if (status?.activeMeetingId) {
+        if (status?.activeMeetingId) {
         const runningId = String(status.activeMeetingId);
         const currentRecord =
           meetingRecords.find((r) => r.id === runningId) ||
@@ -2225,6 +2265,11 @@ function MainApp() {
           setScreen("meeting");
           setStatusMessage("已自动恢复正在进行的会议");
         }
+        }
+      } catch (error) {
+        if (active) notify(`本地初始化失败：${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        if (active) setPersistedLoaded(true);
       }
     }
     void bootstrap();
@@ -2235,12 +2280,29 @@ function MainApp() {
   }, []);
 
   useEffect(() => {
-    if (window.meetingCopilot) {
-      void window.meetingCopilot.saveState(persisted);
-    } else {
-      localStorage.setItem("meeting-copilot-state", JSON.stringify(persisted));
-    }
-  }, [persisted]);
+    if (!persistedLoaded) return;
+    let cancelled = false;
+    let retryTimer: number | undefined;
+    const save = async () => {
+      if (cancelled) return;
+      try {
+        if (window.meetingCopilot) {
+          await window.meetingCopilot.saveState(persisted);
+        } else {
+          localStorage.setItem("meeting-copilot-state", JSON.stringify(persisted));
+        }
+      } catch (error) {
+        if (cancelled) return;
+        notify(`设置保存失败，正在重试：${error instanceof Error ? error.message : String(error)}`);
+        retryTimer = window.setTimeout(() => void save(), 1000);
+      }
+    };
+    void save();
+    return () => {
+      cancelled = true;
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+    };
+  }, [persisted, persistedLoaded]);
 
   useEffect(() => {
     if (!window.meetingCopilot) {
@@ -2248,6 +2310,7 @@ function MainApp() {
       if (saved) setPersisted(mergePersistedState(JSON.parse(saved)));
       const savedRecords = localStorage.getItem("meeting-copilot-records");
       if (savedRecords) setRecords(JSON.parse(savedRecords));
+      setPersistedLoaded(true);
       return;
     }
     void (async () => {
@@ -2278,7 +2341,38 @@ function MainApp() {
       setPersisted((cur) => ({ ...cur, meetingTitle: generateDefaultMeetingTitle() }));
     }
     void runMeetingWarmup();
-  }, [screen, activeProjectId, persisted.asrProvider]);
+  }, [
+    screen,
+    activeProjectId,
+    projectDocumentsLoading,
+    availableDocuments,
+    selectedDocIds,
+    persisted.selectedDevice,
+    persisted.meetingMode,
+    persisted.scene,
+    persisted.responseTone,
+    persisted.customTonePrompt,
+    persisted.llmProvider,
+    persisted.llmModel,
+    persisted.asrProvider,
+    persisted.asrModel,
+    persisted.asrLang,
+    persisted.voiceprintEnabled,
+    persisted.meThreshold,
+    persisted.silenceSeconds,
+    persisted.suggestionCount,
+    persisted.audioHpfEnabled,
+    persisted.audioAgcEnabled,
+  ]);
+
+  useEffect(() => {
+    if (screen === "prepare" || meetingStartRequestedRef.current) return;
+    const prepared = preparedMeetingRef.current;
+    if (!prepared) return;
+    preparedMeetingRef.current = null;
+    setMeetingPreparationReady(false);
+    void window.meetingCopilot?.discardMeetingPreparation?.(prepared.key);
+  }, [screen]);
 
   useEffect(() => {
     if (screen !== "prepare") return;
@@ -2437,9 +2531,39 @@ function MainApp() {
       // 快照已在 startMeeting 时落库，数据层对空数组也不会覆写
       documents: [],
     };
+    if (lastIncrementalRecordRef.current?.id !== activeMeetingId) {
+      lastIncrementalRecordRef.current = null;
+      incrementalDirtySinceRef.current = Date.now();
+    }
+    if (incrementalDirtySinceRef.current == null) {
+      incrementalDirtySinceRef.current = Date.now();
+    }
+    const maxDelayRemaining = Math.max(
+      0,
+      2000 - (Date.now() - incrementalDirtySinceRef.current),
+    );
     const timer = window.setTimeout(() => {
-      void saveRecord(record).catch(() => notify("会议记录保存失败"));
-    }, 250);
+      if (!window.meetingCopilot?.saveMeetingDelta) {
+        void saveRecord(record).catch(() => notify("会议记录保存失败"));
+        return;
+      }
+      const delta = buildMeetingDelta(lastIncrementalRecordRef.current, record);
+      void window.meetingCopilot
+        .saveMeetingDelta(delta)
+        .then(() => {
+          lastIncrementalRecordRef.current = record;
+          incrementalDirtySinceRef.current = null;
+          setRecords((current) => [
+            {
+              ...record,
+              notesMarkdown: current.find((item) => item.id === record.id)?.notesMarkdown,
+              notesUpdatedAt: current.find((item) => item.id === record.id)?.notesUpdatedAt,
+            },
+            ...current.filter((item) => item.id !== record.id),
+          ].sort((a, b) => b.startedAt - a.startedAt));
+        })
+        .catch(() => notify("会议记录增量保存失败，将在下次变化时重试"));
+    }, Math.min(250, maxDelayRemaining));
     return () => window.clearTimeout(timer);
   }, [
     activeMeetingId,
@@ -2459,6 +2583,27 @@ function MainApp() {
   ]);
 
   function handleMeetingEvent(event: MeetingEvent) {
+    if (event.preparation === true) {
+      const prepared = preparedMeetingRef.current;
+      if (!prepared || String(event.preparationKey || "") !== prepared.key) return;
+      if (event.type === "status") {
+        const stage = String(event.stage || "");
+        if (stage === "ready") {
+          prepared.ready = true;
+          setMeetingPreparationReady(true);
+          setWarmupLabel("会前准备就绪 · 点击开始后将直接开录");
+        } else if (event.message) {
+          setWarmupLabel(`会前准备：${String(event.message)}`);
+        }
+      } else if (event.type === "error" && event.fatal === true) {
+        setMeetingPreparationReady(false);
+        setWarmupLabel(`会前准备失败：${String(event.message || "本地服务异常")}`);
+      } else if (event.type === "bridge_closed") {
+        preparedMeetingRef.current = null;
+        setMeetingPreparationReady(false);
+      }
+      return;
+    }
     // 转写连接状态（PRD TRS-6）：录音不中断，但必须让用户知道
     // 这段时间没有转写，否则他会误以为"没人说话"
     if (event.type === "knowledge_scope") {
@@ -2592,24 +2737,24 @@ function MainApp() {
           reason: event.hotwordReason ? String(event.hotwordReason) : null,
         });
       }
-      // 准备完成：提示用户后，再通知桥接层正式开麦/录音（会议计时从 listening 起算）
+      // 会前 Bridge 已 ready；用户点击后立即开录，不再人为追加 150ms 等待。
+      // 会议计时仍从 listening 起算，准备期不打开音频源。
       const startupAction = meetingStartupAction(
         String(event.stage || ""),
         beginRecordingSent.current,
+        meetingStartRequestedRef.current,
       );
       if (startupAction.sendBeginRecording) {
         beginRecordingSent.current = true;
         setRecordingCue(true);
         setStatusMessage("准备完成，即将正式开始录制…");
-        window.setTimeout(() => {
-          void window.meetingCopilot?.beginMeetingRecording?.().then((result) => {
-            if (result && result.ok === false) {
-              setStatusMessage(
-                `无法正式开录：${result.reason || "未知错误"}，请结束并重试`,
-              );
-            }
-          });
-        }, 150);
+        void window.meetingCopilot?.beginMeetingRecording?.().then((result) => {
+          if (result && result.ok === false) {
+            setStatusMessage(
+              `无法正式开录：${result.reason || "未知错误"}，请结束并重试`,
+            );
+          }
+        });
       }
       if (startupAction.startClock) {
         const liveAt = Date.now();
@@ -2945,15 +3090,71 @@ function MainApp() {
       return;
     }
     try {
+      const prepared = preparedMeetingRef.current;
+      preparedMeetingRef.current = null;
+      setMeetingPreparationReady(false);
+      if (prepared) {
+        await window.meetingCopilot.discardMeetingPreparation?.(prepared.key);
+      }
       await window.meetingCopilot.testInputDevice(persisted.selectedDevice);
       setDeviceTestStatus("success");
     } catch {
       setDeviceTestStatus("error");
+    } finally {
+      if (screen === "prepare") void runMeetingWarmup();
     }
+  }
+
+  function selectedMeetingDocuments(): MeetingDocument[] {
+    return availableDocuments
+      .filter((doc) => selectedDocIds.includes(doc.id) && doc.exists)
+      .map((doc) => ({ id: doc.id, name: doc.name, path: doc.path }));
+  }
+
+  function meetingBridgeOptions(
+    meetingId: string,
+    preparationKey?: string,
+  ): MeetingStartOptions {
+    return {
+      meetingId,
+      preparationKey,
+      device: persisted.selectedDevice,
+      meetingMode: persisted.meetingMode || "in_person",
+      scene: persisted.scene || "general",
+      responseTone: persisted.responseTone || "direct",
+      customTonePrompt: persisted.customTonePrompt || "",
+      projectId: activeProjectId,
+      documents: selectedMeetingDocuments(),
+      warmupElapsedMs: lastWarmupElapsedMsRef.current,
+      provider: persisted.llmProvider,
+      llmModel: persisted.llmModel,
+      asrProvider: persisted.asrProvider,
+      asrModel: persisted.asrModel,
+      asrLang: persisted.asrLang || "zh_en",
+      voiceprint: persisted.voiceprintEnabled,
+      meThreshold: persisted.meThreshold,
+      silenceSeconds: persisted.silenceSeconds,
+      suggestionCount: persisted.suggestionCount,
+      audioHpfEnabled: persisted.audioHpfEnabled,
+      audioAgcEnabled: persisted.audioAgcEnabled,
+    };
   }
 
   async function runMeetingWarmup() {
     const requestId = ++warmupRequestIdRef.current;
+    meetingStartRequestedRef.current = false;
+    lastWarmupElapsedMsRef.current = undefined;
+    setMeetingPreparationReady(false);
+    const previous = preparedMeetingRef.current;
+    preparedMeetingRef.current = null;
+    if (previous && window.meetingCopilot?.discardMeetingPreparation) {
+      await window.meetingCopilot.discardMeetingPreparation(previous.key);
+    }
+    if (requestId !== warmupRequestIdRef.current) return;
+    if (projectDocumentsLoading) {
+      setWarmupLabel("正在等待当前项目资料加载…");
+      return;
+    }
     if (!window.meetingCopilot?.warmupMeeting) {
       if (requestId === warmupRequestIdRef.current) {
         setWarmupLabel("桌面服务未连接，跳过预热");
@@ -2968,9 +3169,13 @@ function MainApp() {
         asrModel: persisted.asrModel,
       });
       if (requestId !== warmupRequestIdRef.current) return;
+      lastWarmupElapsedMsRef.current = Number.isFinite(Number(result?.elapsedMs))
+        ? Number(result?.elapsedMs)
+        : undefined;
+      let hot = "热词预热未完成";
       if (result?.ok) {
         const count = Number(result.termCount || 0);
-        const hot =
+        hot =
           count > 0
             ? result.reused
               ? `同步失败，已复用最近有效词表 ${count} 个`
@@ -2980,15 +3185,31 @@ function MainApp() {
                   : `热词已预同步 ${count} 个`
                 : `热词 ${count} 个（未拿到词表 ID）`
             : "无热词需同步";
-        setWarmupLabel(
-          `会前准备就绪 · ${hot}${
-            result.elapsedMs ? ` · ${result.elapsedMs}ms` : ""
-          }`,
-        );
+        setWarmupLabel(`会前准备：${hot} · 正在启动模型与转写服务…`);
       } else {
         setWarmupLabel(
-          `会前预热部分失败：${result?.error || "可仍开始会议"}`,
+          `热词预热部分失败，继续准备本地服务：${result?.error || "未知原因"}`,
         );
+      }
+      if (!window.meetingCopilot.prepareMeeting) return;
+      const createdAt = Date.now();
+      const id = `meeting-${createdAt}-${Math.random().toString(36).slice(2, 8)}`;
+      const key = `prepare-${createdAt}-${Math.random().toString(36).slice(2, 10)}`;
+      const options = meetingBridgeOptions(id, key);
+      const prepared = { key, id, ready: false, options };
+      preparedMeetingRef.current = prepared;
+      const preparationResult = await window.meetingCopilot.prepareMeeting(options);
+      if (
+        requestId !== warmupRequestIdRef.current ||
+        preparedMeetingRef.current?.key !== key
+      ) return;
+      if (!preparationResult.ok) {
+        preparedMeetingRef.current = null;
+        setWarmupLabel(`会前完整准备失败：${preparationResult.reason || "未知原因"}`);
+      } else if (preparationResult.ready) {
+        prepared.ready = true;
+        setMeetingPreparationReady(true);
+        setWarmupLabel("会前准备就绪 · 点击开始后将直接开录");
       }
     } catch (error) {
       if (requestId !== warmupRequestIdRef.current) return;
@@ -2999,22 +3220,27 @@ function MainApp() {
   }
 
   async function startMeeting() {
+    if (projectDocumentsLoading) {
+      notify("项目资料仍在加载，请稍候再开始会议");
+      return;
+    }
     const currentTitle =
       persisted.meetingTitle.trim() || generateDefaultMeetingTitle();
     setActiveMeetingTitle(currentTitle);
     activeMeetingTitleRef.current = currentTitle;
-    // recordId 用创建时刻；会议计时 startedAt 等到正式开录（listening）再写
+    // 优先激活会前已经初始化好的同一 Bridge；若准备失败则保留原有即时启动兜底。
+    const prepared = preparedMeetingRef.current;
     const createdAt = Date.now();
-    const recordId = `meeting-${createdAt}-${Math.random().toString(36).slice(2, 8)}`;
-    // 本场知识范围：只取当前项目下被勾选、且文件仍存在的文档。
-    // 失效文档不传给 Python，避免它在启动时才报错。
-    const scopeDocuments: MeetingDocument[] = availableDocuments
-      .filter((doc) => selectedDocIds.includes(doc.id) && doc.exists)
-      .map((doc) => ({ id: doc.id, name: doc.name, path: doc.path }));
+    const recordId = prepared?.id || `meeting-${createdAt}-${Math.random().toString(36).slice(2, 8)}`;
+    const scopeDocuments = selectedMeetingDocuments();
+    const bridgeOptions = prepared?.options || meetingBridgeOptions(recordId);
+    meetingStartRequestedRef.current = true;
     setScreen("meeting");
     setTranscript([]);
     setBatches([]);
     setActiveMeetingId(recordId);
+    lastIncrementalRecordRef.current = null;
+    incrementalDirtySinceRef.current = null;
     setMeetingStartedAt(null);
     setMeetingEndedAt(undefined);
     setSelectedRecordId(null);
@@ -3059,28 +3285,8 @@ function MainApp() {
       return;
     }
     try {
-      await window.meetingCopilot.startMeeting({
-        meetingId: recordId,
-        device: persisted.selectedDevice,
-        meetingMode: persisted.meetingMode || "in_person",
-        scene: persisted.scene || "general",
-        responseTone: persisted.responseTone || "direct",
-        customTonePrompt: persisted.customTonePrompt || "",
-        projectId: activeProjectId,
-        documents: scopeDocuments,
-        // UI 选中的供应商/模型（空则 Python 侧用 config.py 默认）
-        provider: persisted.llmProvider,
-        llmModel: persisted.llmModel,
-        asrProvider: persisted.asrProvider,
-        asrModel: persisted.asrModel,
-        asrLang: persisted.asrLang || "zh_en",
-        // 设置页「建议触发」——这两项以前只存在于界面，改了没有任何效果
-        silenceSeconds: persisted.silenceSeconds,
-        suggestionCount: persisted.suggestionCount,
-        // 实验性收音优化
-        audioHpfEnabled: persisted.audioHpfEnabled,
-        audioAgcEnabled: persisted.audioAgcEnabled,
-      });
+      await window.meetingCopilot.startMeeting(bridgeOptions);
+      preparedMeetingRef.current = null;
       // 立刻落一次快照：即使会议异常中断，也能说清当时用了哪些资料
       // startedAt 先用创建时间占位，正式开录后会改写为 listening 时刻
       await window.meetingCopilot.saveMeetingRecord({
@@ -3113,6 +3319,7 @@ function MainApp() {
         documents: scopeDocuments,
       });
     } catch (error) {
+      meetingStartRequestedRef.current = false;
       meetingFatalError.current = true;
       setMeetingStatus("error");
       setMeetingEndedAt(Date.now());
@@ -3704,6 +3911,9 @@ function MainApp() {
             projects={projects}
             activeProjectId={activeProjectId}
             onSelectProject={(id) => {
+              setProjectDocIds([]);
+              setSelectedDocIds([]);
+              setProjectDocumentsLoading(Boolean(id));
               setActiveProjectId(id);
             }}
             documents={availableDocuments}
@@ -3724,6 +3934,8 @@ function MainApp() {
             onManageKnowledge={() => setScreen("knowledge")}
             onManageProjects={() => setScreen("projects")}
             warmupLabel={warmupLabel}
+            meetingPreparationReady={meetingPreparationReady}
+            projectDocumentsLoading={projectDocumentsLoading}
             onWarmup={() => void runMeetingWarmup()}
           />
         )}
@@ -4175,6 +4387,8 @@ function PrepareScreen({
   onManageKnowledge,
   onManageProjects,
   warmupLabel,
+  meetingPreparationReady,
+  projectDocumentsLoading,
   onWarmup,
 }: {
   persisted: PersistedState;
@@ -4199,14 +4413,13 @@ function PrepareScreen({
   onManageKnowledge: () => void;
   onManageProjects: () => void;
   warmupLabel: string;
+  meetingPreparationReady: boolean;
+  projectDocumentsLoading: boolean;
   onWarmup: () => void;
 }) {
   useEffect(() => {
     if (devices.length === 0) void onRefreshDevices();
   }, []);
-  useEffect(() => {
-    void onWarmup();
-  }, [activeProjectId, persisted.asrProvider]);
   return (
     <div className="page narrow-page">
       <header className="page-heading compact">
@@ -4504,7 +4717,9 @@ function PrepareScreen({
             <strong>本场参考文档</strong>
             <span>
               {activeProjectId
-                ? `仅列出该项目的可用资料，已自动全选（${selectedDocIds.length}/${documents.length}）；只有勾选的会进入检索`
+                ? projectDocumentsLoading
+                  ? "正在加载该项目的可用资料；加载完成前不会携带旧项目资料开会"
+                  : `仅列出该项目的可用资料，已自动全选（${selectedDocIds.length}/${documents.length}）；只有勾选的会进入检索`
                 : `未选项目时列出知识库全部文档，默认不勾选（已选 ${selectedDocIds.length}）；只有勾选的会进入检索`}
             </span>
           </div>
@@ -4586,9 +4801,14 @@ function PrepareScreen({
         <button
           className="button primary large"
           onClick={onStart}
-          disabled={!persisted.meetingTitle.trim() || devices.length === 0}
+          disabled={
+            !persisted.meetingTitle.trim() ||
+            devices.length === 0 ||
+            projectDocumentsLoading ||
+            (Boolean(window.meetingCopilot?.prepareMeeting) && !meetingPreparationReady)
+          }
         >
-          <Mic2 size={18} /> 开始会议
+          <Mic2 size={18} /> {meetingPreparationReady ? "开始会议" : "会前准备中…"}
         </button>
       </div>
     </div>
@@ -5281,6 +5501,10 @@ function HistoryScreen({
   const [query, setQuery] = useState("");
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [pageRecords, setPageRecords] = useState(records);
+  const [nextCursor, setNextCursor] = useState<{ startedAt: number; id: string } | null>(null);
+  const [loading, setLoading] = useState(false);
+  const historyRequestRef = useRef(0);
   const normalizedQuery = query.trim().toLowerCase();
   const filtered = records.filter((record) => {
     if (!normalizedQuery) return true;
@@ -5297,7 +5521,8 @@ function HistoryScreen({
       .toLowerCase()
       .includes(normalizedQuery);
   });
-  const selectableIds = filtered
+  const displayed = window.meetingCopilot?.listMeetingSummaries ? pageRecords : filtered;
+  const selectableIds = displayed
     .filter((record) => record.id !== liveMeetingId)
     .map((record) => record.id);
   const allVisibleSelected =
@@ -5310,6 +5535,46 @@ function HistoryScreen({
       (current) => new Set([...current].filter((id) => existing.has(id))),
     );
   }, [records]);
+
+  useEffect(() => {
+    if (!window.meetingCopilot?.listMeetingSummaries) return;
+    const requestId = ++historyRequestRef.current;
+    setLoading(true);
+    const timer = window.setTimeout(() => {
+      void window.meetingCopilot!.listMeetingSummaries!({ query: query.trim(), limit: 50 })
+        .then((page) => {
+          if (requestId !== historyRequestRef.current) return;
+          setPageRecords(page.records);
+          setNextCursor(page.nextCursor);
+        })
+        .catch(() => {
+          if (requestId !== historyRequestRef.current) return;
+          setPageRecords([]);
+          setNextCursor(null);
+        })
+        .finally(() => {
+          if (requestId === historyRequestRef.current) setLoading(false);
+        });
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
+  async function loadMore() {
+    if (!nextCursor || loading || !window.meetingCopilot?.listMeetingSummaries) return;
+    setLoading(true);
+    try {
+      const page = await window.meetingCopilot.listMeetingSummaries({
+        query: query.trim(), limit: 50, cursor: nextCursor,
+      });
+      setPageRecords((current) => [
+        ...current,
+        ...page.records.filter((record) => !current.some((item) => item.id === record.id)),
+      ]);
+      setNextCursor(page.nextCursor);
+    } finally {
+      setLoading(false);
+    }
+  }
 
   function toggleSelection(id: string) {
     if (id === liveMeetingId) return;
@@ -5325,8 +5590,21 @@ function HistoryScreen({
     const ids = [...selectedIds];
     if (!ids.length) return;
     if (await onDelete(ids)) {
+      const deleted = new Set(ids);
+      setPageRecords((current) => current.filter((record) => !deleted.has(record.id)));
       setSelectedIds(new Set());
       setSelectionMode(false);
+    }
+  }
+
+  async function deleteVisible(id: string) {
+    if (await onDelete([id])) {
+      setPageRecords((current) => current.filter((record) => record.id !== id));
+      setSelectedIds((current) => {
+        const next = new Set(current);
+        next.delete(id);
+        return next;
+      });
     }
   }
 
@@ -5374,7 +5652,7 @@ function HistoryScreen({
               }
               disabled={selectableIds.length === 0}
             >
-              {allVisibleSelected ? "取消全选" : `全选当前 ${selectableIds.length} 场`}
+              {allVisibleSelected ? "取消全选" : `全选已加载 ${selectableIds.length} 场`}
             </button>
             <button
               className="button danger small"
@@ -5386,10 +5664,10 @@ function HistoryScreen({
           </div>
         </div>
       )}
-      {filtered.length === 0 ? (
+      {displayed.length === 0 ? (
         <EmptyState
           icon={Archive}
-          title={records.length === 0 ? "还没有会议档案" : "没有匹配的会议"}
+          title={records.length === 0 ? "还没有会议档案" : loading ? "正在搜索" : "没有匹配的会议"}
           detail={
             records.length === 0
               ? "结束会议后，转写、建议和问答会自动保存在本机。"
@@ -5398,7 +5676,7 @@ function HistoryScreen({
         />
       ) : (
         <div className="archive-list">
-          {filtered.map((record) => {
+          {displayed.map((record) => {
             const stats = meetingStats(record);
             // status=active 但不是本次在跑的那场 = 上次没能正常结束的残留。
             // 正常情况下启动时已被收尾，这里兜住"会中崩溃、库里还没改"的窗口。
@@ -5465,7 +5743,7 @@ function HistoryScreen({
               {!selectionMode && !live && (
                 <button
                   className="icon-button archive-delete"
-                  onClick={() => void onDelete([record.id])}
+                  onClick={() => void deleteVisible(record.id)}
                   title={`删除「${record.title}」`}
                   aria-label={`删除「${record.title}」`}
                 >
@@ -5475,6 +5753,11 @@ function HistoryScreen({
               </div>
             );
           })}
+          {nextCursor && (
+            <button className="button ghost full" onClick={() => void loadMore()} disabled={loading}>
+              {loading ? "正在加载…" : "加载更多会议"}
+            </button>
+          )}
         </div>
       )}
     </div>
@@ -6677,8 +6960,8 @@ function HistoryDetailScreen({
       return true;
     }
     const result = await window.meetingCopilot.loadMeetingAudio(record.id);
-    if (result.ok && result.dataUrl) {
-      setAudioUrl(result.dataUrl);
+    if (result.ok && result.audioUrl) {
+      setAudioUrl(result.audioUrl);
       setAudioError("");
       return true;
     }

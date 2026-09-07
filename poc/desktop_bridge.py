@@ -19,6 +19,7 @@ import numpy as np
 import sounddevice as sd
 
 import providers
+from startup_timing import StartupTimeline
 from mic_stream import MicStream
 from audio_clock import RecordingSampleClock
 from audio_recorder import AudioRecorder
@@ -277,7 +278,7 @@ def test_device(device_index, duration):
 class BridgeSession:
     def __init__(self, engine, me_label, me_detector=None, voiceprint_mode=False,
                  debounce_sec=DEBOUNCE_SEC, suggestion_count=3,
-                 audio_clock=None, scene="general"):
+                 audio_clock=None, scene="general", on_first_final=None):
         self.engine = engine
         self.scene = normalize_scene(scene)
         # 设置页「建议触发」两项：静默阈值与每次条数。
@@ -306,6 +307,7 @@ class BridgeSession:
         # 频率闸门状态：上批自动建议的时刻，以及此后对方新说的字数
         self._last_auto_fire_at = 0.0
         self._new_chars = 0
+        self._on_first_final = on_first_final
         # 生成期间的新转写只保留一个“最新上下文待处理”标记；
         # 当前请求结束后最多补一轮，避免持续讲话形成排队刷屏。
         self._latest_context_pending = False
@@ -494,6 +496,8 @@ class BridgeSession:
                 return
             self._last_final_fingerprint = fingerprint
             self._last_final_at = now
+            if self._on_first_final is not None:
+                self._on_first_final()
             if end_ms:
                 self._last_final_audio_end_ms[speaker_clock_key] = int(end_ms)
         # 一条 final 里可能不止一个人说话（阿里只在静音处断句，实测一条能覆盖
@@ -872,6 +876,8 @@ def wait_for_recording_start(
     """Wait for the renderer cue without opening audio during preparation."""
     if wav_in:
         begin_event.set()
+    elif timeout_seconds is None:
+        begin_event.wait()
     else:
         begin_event.wait(timeout=timeout_seconds)
     return not stop_event.is_set()
@@ -924,6 +930,12 @@ def classify_startup_error(component, error):
 
 
 def run(args):
+    startup = StartupTimeline(
+        lambda stage, **details: emit(
+            "startup_timing", stage=stage, **details
+        )
+    )
+    startup.mark("bridge_started")
     emit("status", stage="initializing", message="正在加载知识库与模型配置")
     online_mode = getattr(args, "meeting_mode", "in_person") == "online"
     if online_mode and OnlineMeetingStream is None:
@@ -947,6 +959,11 @@ def run(args):
             fatal=True,
         )
         return
+    startup.mark(
+        "knowledge_ready",
+        documentCount=len({c["source"] for c in kb.chunks}),
+        chunkCount=len(kb.chunks),
+    )
     try:
         with contextlib.redirect_stdout(sys.stderr):
             engine = providers.build_llm(
@@ -968,6 +985,7 @@ def run(args):
             fatal=True,
         )
         return
+    startup.mark("llm_ready")
     try:
         with contextlib.redirect_stdout(sys.stderr):
             # 专有名词库 → 仅阿里 Paraformer 实时会同步 vocabulary_id；
@@ -1085,6 +1103,7 @@ def run(args):
                 )
                 print(f"[热词] 准备失败：{safe_hot_exc}", flush=True)
 
+            startup.mark("hotwords_ready", hotwordCount=len(terms))
             # ASR 供应商 / 识别语种 / 模型现在也可被 UI 覆盖（此前只能读 config）
             asr = providers.build_asr(
                 provider=args.asr_provider,
@@ -1112,6 +1131,7 @@ def run(args):
             fatal=True,
         )
         return
+    startup.mark("asr_objects_ready", online=online_mode)
 
     # 方案 A+D1：--enroll-wav 存在则启用本地声纹认「我」
     me_detector = None
@@ -1125,7 +1145,21 @@ def run(args):
         else:
             emit("status", stage="voiceprint", message="正在加载声纹模型并注册「我」")
             try:
-                me_detector = MeIdentifier(enroll_wav, threshold=me_threshold)
+                def on_voiceprint_timing(stage, duration_ms, segments=0, cache_hit=False):
+                    startup.mark(
+                        f"voiceprint_{stage}",
+                        durationMs=duration_ms,
+                        enrollSamples=len(enroll_wav),
+                        enrollSegments=segments,
+                        cacheHit=cache_hit,
+                    )
+
+                me_detector = MeIdentifier(
+                    enroll_wav,
+                    threshold=me_threshold,
+                    on_timing=on_voiceprint_timing,
+                    cache_dir=getattr(args, "voiceprint_cache_dir", None),
+                )
             except Exception as exc:
                 emit(
                     "error",
@@ -1226,6 +1260,7 @@ def run(args):
         suggestion_count=getattr(args, "suggestion_count", None) or 3,
         audio_clock=audio_clock,
         scene=getattr(args, "scene", "general"),
+        on_first_final=lambda: startup.mark("first_final"),
     )
     session_holder = {"session": session}
     emit(
@@ -1270,16 +1305,20 @@ def run(args):
         message="设备与模型已就绪，等待正式开始录制",
         model=getattr(engine, "label", ""),
     )
+    startup.mark("ready")
     # 桌面端会提示后发 begin_recording；若未发，最长等待 120s 后仍开录以免卡死。
     # wav 回放验证不等人，直接开始。
     if not wait_for_recording_start(
         begin_event,
         stop_event,
         wav_in=bool(getattr(args, "wav_in", None)),
-        timeout_seconds=120,
+        timeout_seconds=(None if getattr(args, "require_begin", False) else 120),
     ):
+        startup.mark("cancelled")
         emit("status", stage="cancelled", message="已在正式开录前取消")
         return
+
+    startup.mark("begin_command_received")
 
     emit(
         "status",
@@ -1382,6 +1421,7 @@ def run(args):
             except Exception:
                 pass
         return
+    startup.mark("asr_started")
     emit(
         "status",
         stage="listening",
@@ -1464,6 +1504,7 @@ def run(args):
 
     try:
         with source as mic:
+            startup.mark("audio_source_opened")
             if online_mode:
                 emit(
                     "system_audio_ready",
@@ -1503,6 +1544,7 @@ def run(args):
                         mic=mic_pcm if online_mode else None,
                         system=system_pcm if online_mode else None,
                     )
+                    startup.mark("first_pcm_written")
                 if audio_clock is not None:
                     audio_clock.advance(pcm, recorded=True)
                 if online_mode:
@@ -1676,6 +1718,10 @@ def main():
                         help="声纹注册 wav；可重复传多个（多段注册）。给了就启用本地认「我」")
     parser.add_argument("--me-threshold", dest="me_threshold", type=float,
                         help="声纹 1:1 判定阈值，默认 0.65")
+    parser.add_argument("--voiceprint-cache-dir", dest="voiceprint_cache_dir",
+                        help="注册特征缓存目录（只保存内容指纹命名的本地向量）")
+    parser.add_argument("--require-begin", dest="require_begin", action="store_true",
+                        help="会前待命模式：没有 begin_recording 时绝不因超时自行开录")
     # 实验性收音优化
     parser.add_argument("--audio-hpf", dest="audio_hpf", action="store_true",
                         help="启用 130Hz 数字高通滤波抗风噪")

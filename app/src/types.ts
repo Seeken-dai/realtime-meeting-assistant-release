@@ -330,6 +330,11 @@ export interface MeetingRecord {
     timeoutSeconds?: number;
     retryable?: boolean;
   };
+  summary?: {
+    transcriptCount: number;
+    speakerCount: number;
+    suggestionCount: number;
+  };
 }
 
 export interface MeetingEvent {
@@ -547,7 +552,22 @@ export interface DesktopBridge {
     audioAgcEnabled?: boolean;
     /** 本场会议的知识范围。必须显式传（哪怕空数组），否则会退回全局库 */
     documents?: MeetingDocument[];
+    /** 最近一次会前后台准备耗时，仅进入匿名启动指标。 */
+    warmupElapsedMs?: number;
+    /** 会前待命 Bridge 的作用域键；点击开始时必须与准备请求一致。 */
+    preparationKey?: string;
   }): Promise<{ ok: boolean }>;
+  /** 在会前页启动实际 Bridge 并停在 ready；不打开音频源、不开始计时。 */
+  prepareMeeting?(options: Parameters<DesktopBridge["startMeeting"]>[0]): Promise<{
+    ok: boolean;
+    reason?: string;
+    reused?: boolean;
+    ready?: boolean;
+  }>;
+  discardMeetingPreparation?(preparationKey?: string): Promise<{
+    ok: boolean;
+    discarded?: boolean;
+  }>;
   /** 会前预热：导入重依赖、预同步热词（不打开麦克风） */
   warmupMeeting(options?: {
     projectId?: string | null;
@@ -612,8 +632,19 @@ export interface DesktopBridge {
     message?: string;
   }>;
   listMeetingRecords(): Promise<MeetingRecord[]>;
+  listMeetingSummaries?(options?: {
+    query?: string;
+    limit?: number;
+    cursor?: { startedAt: number; id: string } | null;
+  }): Promise<{
+    records: MeetingRecord[];
+    nextCursor: { startedAt: number; id: string } | null;
+  }>;
   loadMeetingRecord(id: string): Promise<MeetingRecord | null>;
   saveMeetingRecord(record: MeetingRecord): Promise<MeetingRecord>;
+  saveMeetingDelta(
+    delta: import("./meeting-incremental").MeetingDelta,
+  ): Promise<{ ok: boolean }>;
   deleteMeetingRecords(ids: string[]): Promise<{
     ok: boolean;
     canceled?: boolean;
@@ -686,7 +717,7 @@ export interface DesktopBridge {
   renameDocument(id: string, name: string): Promise<{ ok: boolean }>;
   loadMeetingAudio(
     id: string,
-  ): Promise<{ ok: boolean; dataUrl?: string; seconds?: number; message?: string }>;
+  ): Promise<{ ok: boolean; audioUrl?: string; seconds?: number; message?: string }>;
   diarizeMeeting(
     id: string,
     opts?: {

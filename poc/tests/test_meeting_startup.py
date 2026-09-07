@@ -55,6 +55,12 @@ fake = FakeBeginEvent()
 assert wait_for_recording_start(fake, threading.Event(), wav_in=True)
 assert fake.was_set, "WAV replay should start without waiting for renderer input"
 
+required = threading.Event()
+release = threading.Timer(0.02, required.set)
+release.start()
+assert wait_for_recording_start(required, threading.Event(), timeout_seconds=None)
+release.join()
+
 stopped = threading.Event()
 stopped.set()
 assert not wait_for_recording_start(FakeBeginEvent(), stopped, timeout_seconds=0)

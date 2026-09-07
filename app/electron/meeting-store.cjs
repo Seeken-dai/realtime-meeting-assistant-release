@@ -1236,6 +1236,122 @@ function saveMeetingRecord(databasePath, record) {
   }
 }
 
+function saveMeetingDelta(databasePath, delta) {
+  const meeting = delta?.meeting || {};
+  assertRecordId(meeting.id);
+  const db = getDatabase(databasePath);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const exists = db.prepare("SELECT 1 AS ok FROM meetings WHERE id = ?").get(String(meeting.id));
+    if (!exists) throw new Error(`会议不存在，无法增量保存：${meeting.id}`);
+    db.prepare(`
+      UPDATE meetings SET
+        title = ?, started_at = ?, ended_at = COALESCE(?, ended_at), status = ?,
+        scene = COALESCE(?, scene),
+        runtime_config_json = COALESCE(?, runtime_config_json),
+        meeting_mode = COALESCE(?, meeting_mode),
+        project_id = ?,
+        audio_path = COALESCE(?, audio_path), audio_seconds = COALESCE(?, audio_seconds),
+        mic_audio_path = COALESCE(?, mic_audio_path), mic_audio_seconds = COALESCE(?, mic_audio_seconds),
+        system_audio_path = COALESCE(?, system_audio_path), system_audio_seconds = COALESCE(?, system_audio_seconds),
+        hotwords_status = COALESCE(?, hotwords_status), hotwords_count = COALESCE(?, hotwords_count),
+        hotwords_vocabulary_id = COALESCE(?, hotwords_vocabulary_id),
+        hotwords_reason = COALESCE(?, hotwords_reason),
+        last_error_json = COALESCE(?, last_error_json), updated_at = ?
+      WHERE id = ?
+    `).run(
+      String(meeting.title || "未命名会议"),
+      Number(meeting.startedAt || Date.now()),
+      meeting.endedAt ?? null,
+      String(meeting.status || "active"),
+      meeting.scene || null,
+      meeting.runtimeConfig ? JSON.stringify(meeting.runtimeConfig) : null,
+      meeting.meetingMode || null,
+      meeting.projectId || null,
+      meeting.audioPath || null,
+      meeting.audioSeconds ?? null,
+      meeting.micAudioPath || null,
+      meeting.micAudioSeconds ?? null,
+      meeting.systemAudioPath || null,
+      meeting.systemAudioSeconds ?? null,
+      meeting.hotwords?.status || null,
+      meeting.hotwords?.count ?? null,
+      meeting.hotwords?.vocabularyId || null,
+      meeting.hotwords?.reason || null,
+      meeting.lastError ? JSON.stringify(meeting.lastError) : null,
+      Date.now(),
+      String(meeting.id),
+    );
+
+    const deleteTranscript = db.prepare("DELETE FROM transcripts WHERE meeting_id = ? AND id = ?");
+    for (const id of delta.transcriptDeleteIds || []) deleteTranscript.run(String(meeting.id), String(id));
+    const upsertTranscript = db.prepare(`
+      INSERT OR REPLACE INTO transcripts
+        (meeting_id, id, speaker, speaker_id, text, is_final, at, audio_start_ms, audio_end_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const item of delta.transcriptsUpsert || []) {
+      upsertTranscript.run(
+        String(meeting.id), String(item.id), String(item.speaker || "未知说话人"),
+        item.speakerId == null ? null : String(item.speakerId), String(item.text || ""),
+        item.isFinal === false ? 0 : 1, Number(item.at || meeting.startedAt),
+        item.audioStartMs != null && Number.isFinite(Number(item.audioStartMs)) ? Number(item.audioStartMs) : null,
+        item.audioEndMs != null && Number.isFinite(Number(item.audioEndMs)) ? Number(item.audioEndMs) : null,
+      );
+    }
+
+    const deleteBatch = db.prepare("DELETE FROM suggestion_batches WHERE meeting_id = ? AND id = ?");
+    for (const id of delta.batchDeleteIds || []) deleteBatch.run(String(meeting.id), String(id));
+    const upsertBatch = db.prepare(`
+      INSERT OR REPLACE INTO suggestion_batches
+        (meeting_id, id, elapsed, at, hits_json, error_json, context_json, runtime_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const insertSuggestion = db.prepare(`
+      INSERT OR REPLACE INTO suggestions
+        (meeting_id, batch_id, position, intent, script, grounded, level,
+         references_json, evidence_json, adopted, notice, sensitive, category)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const batch of delta.batchesUpsert || []) {
+      const batchId = String(batch.id);
+      deleteBatch.run(String(meeting.id), batchId);
+      upsertBatch.run(
+        String(meeting.id), batchId, Number(batch.elapsed || 0),
+        Number(batch.at || meeting.startedAt), JSON.stringify(batch.hits || []),
+        batch.parseError ? JSON.stringify(batch.parseError) : null,
+        batch.context ? JSON.stringify(batch.context) : null,
+        batch.runtime ? JSON.stringify(batch.runtime) : null,
+      );
+      (batch.suggestions || []).forEach((suggestion, position) => {
+        insertSuggestion.run(
+          String(meeting.id), batchId, position, String(suggestion.intent || ""),
+          String(suggestion.script || ""), suggestion.grounded == null ? null : suggestion.grounded ? 1 : 0,
+          suggestion.level || null, JSON.stringify(suggestion.references || []),
+          JSON.stringify(suggestion.evidence || []), suggestion.adopted ? 1 : null,
+          suggestion.notice || null, suggestion.sensitive || null, suggestion.category || null,
+        );
+      });
+    }
+
+    if (Array.isArray(delta.speakers)) {
+      db.prepare("DELETE FROM meeting_speakers WHERE meeting_id = ?").run(String(meeting.id));
+      const insertSpeaker = db.prepare(`
+        INSERT OR REPLACE INTO meeting_speakers (meeting_id, speaker_id, name, is_me)
+        VALUES (?, ?, ?, ?)
+      `);
+      for (const speaker of delta.speakers) {
+        insertSpeaker.run(String(meeting.id), String(speaker.id), String(speaker.name || ""), speaker.isMe ? 1 : null);
+      }
+    }
+    db.exec("COMMIT");
+    return { ok: true };
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
 /**
  * 把桥接层已经落盘的录音直接关联到会议。
  *
@@ -1613,6 +1729,67 @@ function listMeetingRecords(databasePath) {
     .map((row) => loadMeetingRecord(databasePath, row.id));
 }
 
+function listMeetingSummaries(databasePath, options = {}) {
+  const db = getDatabase(databasePath);
+  const limit = Math.max(1, Math.min(Number(options.limit) || 50, 200));
+  const query = String(options.query || "").trim();
+  const escaped = `%${query.replace(/[\\%_]/g, "\\$&")}%`;
+  const cursor = options.cursor && typeof options.cursor === "object" ? options.cursor : null;
+  const where = [];
+  const params = [];
+  if (query) {
+    where.push(`(
+      m.title LIKE ? ESCAPE '\\'
+      OR EXISTS (SELECT 1 FROM transcripts t WHERE t.meeting_id = m.id AND (t.text LIKE ? ESCAPE '\\' OR t.speaker LIKE ? ESCAPE '\\'))
+      OR EXISTS (
+        SELECT 1 FROM suggestion_batches b
+        JOIN suggestions s ON s.meeting_id = b.meeting_id AND s.batch_id = b.id
+        WHERE b.meeting_id = m.id AND (s.intent LIKE ? ESCAPE '\\' OR s.script LIKE ? ESCAPE '\\')
+      )
+    )`);
+    params.push(escaped, escaped, escaped, escaped, escaped);
+  }
+  if (cursor && Number.isFinite(Number(cursor.startedAt)) && cursor.id) {
+    where.push("(m.started_at < ? OR (m.started_at = ? AND m.id < ?))");
+    params.push(Number(cursor.startedAt), Number(cursor.startedAt), String(cursor.id));
+  }
+  const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+  const rows = db.prepare(`
+    SELECT m.id, m.title, m.started_at, m.ended_at, m.status, m.scene,
+           m.meeting_mode, m.project_id, m.audio_path, m.audio_seconds,
+           m.mic_audio_path, m.mic_audio_seconds, m.system_audio_path,
+           m.system_audio_seconds, m.transcript_mode,
+           (SELECT COUNT(*) FROM transcripts t WHERE t.meeting_id = m.id AND t.is_final = 1) AS transcript_count,
+           (SELECT COUNT(DISTINCT COALESCE(t.speaker_id, t.speaker)) FROM transcripts t WHERE t.meeting_id = m.id AND t.is_final = 1) AS speaker_count,
+           (SELECT COUNT(*) FROM suggestions s WHERE s.meeting_id = m.id) AS suggestion_count
+    FROM meetings m
+    ${clause}
+    ORDER BY m.started_at DESC, m.id DESC
+    LIMIT ?
+  `).all(...params, limit + 1);
+  const hasMore = rows.length > limit;
+  const records = rows.slice(0, limit).map((row) => ({
+    id: String(row.id), title: String(row.title || "未命名会议"),
+    startedAt: Number(row.started_at), endedAt: row.ended_at == null ? undefined : Number(row.ended_at),
+    status: row.status || "completed", scene: row.scene || "general",
+    meetingMode: row.meeting_mode || "in_person", projectId: row.project_id || null,
+    transcript: [], batches: [], transcriptVersion: row.transcript_mode || "realtime",
+    audioPath: row.audio_path || null, audioSeconds: row.audio_seconds ?? null,
+    micAudioPath: row.mic_audio_path || null, micAudioSeconds: row.mic_audio_seconds ?? null,
+    systemAudioPath: row.system_audio_path || null, systemAudioSeconds: row.system_audio_seconds ?? null,
+    summary: {
+      transcriptCount: Number(row.transcript_count || 0),
+      speakerCount: Number(row.speaker_count || 0),
+      suggestionCount: Number(row.suggestion_count || 0),
+    },
+  }));
+  const last = records.at(-1);
+  return {
+    records,
+    nextCursor: hasMore && last ? { startedAt: last.startedAt, id: last.id } : null,
+  };
+}
+
 function deleteMeetingRecords(databasePath, meetingIds) {
   const ids = Array.from(
     new Set(
@@ -1653,9 +1830,11 @@ module.exports = {
   markMeetingCompleted,
   finalizeOrphanedMeetings,
   listMeetingRecords,
+  listMeetingSummaries,
   deleteMeetingRecords,
   loadMeetingRecord,
   saveMeetingRecord,
+  saveMeetingDelta,
   saveMeetingNotes,
   attachMeetingAudio,
   attachMeetingHotwords,

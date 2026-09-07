@@ -3,7 +3,7 @@
 维护者与 Agent：打包、同步或发布前请阅读 [发布流程](docs/RELEASING.md)。
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Release-v0.1.8-blue.svg" alt="Release v0.1.8">
+  <img src="https://img.shields.io/badge/Release-v0.1.9-blue.svg" alt="Release v0.1.9">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-green.svg" alt="Platform">
   <img src="https://img.shields.io/badge/Electron-43.2.0-indigo.svg" alt="Electron">
   <img src="https://img.shields.io/badge/Python-3.10%2B-yellow.svg" alt="Python">
@@ -86,8 +86,8 @@
 ### 方式一：下载开箱即用的安装包 (Windows)
 
 访问 [Releases 页面](../../releases) 下载最新版本的安装程序：
-* `realtime-meeting-assistant-V0.1.8-x64.exe`
-* 本地构建产物位于 `release/V0.1.8/`，附 `SHA256SUMS.txt`，安装前可核对文件校验值。
+* `realtime-meeting-assistant-V0.1.9-x64.exe`
+* 本地构建产物位于 `release/V0.1.9/`，附 `SHA256SUMS.txt`，安装前可核对文件校验值。
 
 下载后直接双击安装，并在应用的【设置】页面填入你的大模型与 ASR API Key 即可使用。
 
@@ -129,7 +129,7 @@ npm run dev
 cd ..
 .\package.ps1
 ```
-打包产物将自动输出至 `release/V0.1.8/` 目录。
+打包产物将自动输出至 `release/V0.1.9/` 目录。
 
 ---
 
@@ -139,8 +139,8 @@ cd ..
 * 📐 [系统架构设计](docs/ARCHITECTURE.md)：双轨音频采集、桥接协议、说话人区分算法与状态机。
 * ❓ [常见问题解答 (FAQ)](docs/FAQ.md)：收音调优、云厂商计费比较、快捷键冲突。
 * 🔒 [隐私与数据安全说明](docs/PRIVACY.md)：本地安全存储机制与传输策略。
-* 🆕 [V0.1.8 发布说明](docs/release/V0.1.8-发布说明.md)：会议笔记、升级兼容和验证范围。
-* 📜 [版本更新日志](CHANGELOG.md)：从 v0.1.0 到 v0.1.8 的完整演进历程。
+* 🆕 [V0.1.9 发布说明](docs/release/V0.1.9-发布说明.md)：启动、保存、长会议和历史规模优化及验证范围。
+* 📜 [版本更新日志](CHANGELOG.md)：从 v0.1.0 到 v0.1.9 的完整演进历程。
 
 ---
 

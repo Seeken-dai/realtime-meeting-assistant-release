@@ -96,6 +96,8 @@ $pythonTests = @(
     @{ Name = "Python / PCM recording clock"; Module = "tests.test_audio_clock" },
     @{ Name = "Python / bridge timestamp mapping"; Module = "tests.test_bridge_timing" },
     @{ Name = "Python / meeting warmup and recording gate"; Module = "tests.test_meeting_startup" },
+    @{ Name = "Python / anonymous startup stage timing"; Module = "tests.test_startup_timing" },
+    @{ Name = "Python / voiceprint feature cache"; Module = "tests.test_voiceprint_cache" },
     @{ Name = "Python / Aliyun hotword vocabulary"; Module = "tests.test_asr_hotwords" },
     @{ Name = "Python / hotword real-recall scorer"; Module = "tests.test_hotword_recall" },
     @{ Name = "Python / long-meeting and timeline metrics"; Module = "tests.test_long_meeting_eval" },
@@ -128,6 +130,12 @@ Invoke-RegressionStep `
     -Arguments @("run", "test:store")
 
 Invoke-RegressionStep `
+    -Name "SQLite / incremental long meeting and paged history scale" `
+    -WorkingDirectory $appRoot `
+    -FilePath $npmCommand.Source `
+    -Arguments @("run", "test:optimization-store")
+
+Invoke-RegressionStep `
     -Name "Electron / meeting notes persistence and concurrent editing" `
     -WorkingDirectory $appRoot `
     -FilePath $npmCommand.Source `
@@ -144,6 +152,12 @@ Invoke-RegressionStep `
     -WorkingDirectory $appRoot `
     -FilePath $npmCommand.Source `
     -Arguments @("run", "test:playback")
+
+Invoke-RegressionStep `
+    -Name "Electron / long recording range streaming" `
+    -WorkingDirectory $appRoot `
+    -FilePath $npmCommand.Source `
+    -Arguments @("run", "test:audio-stream")
 
 Invoke-RegressionStep `
     -Name "Electron renderer / timeline merge and speaker distribution" `

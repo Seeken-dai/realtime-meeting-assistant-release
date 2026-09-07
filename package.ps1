@@ -85,7 +85,7 @@ $runtimePythonFiles = @(
     "diarize_offline.py", "document_extract.py", "enroll_voice.py", "generate_minutes.py",
     "knowledge_base.py", "mic_stream.py", "model_catalog.py",
     "online_audio_stream.py", "providers.py", "service_check.py", "speaker_me.py",
-    "suggest.py", "turn_split.py", "warmup_meeting.py"
+    "startup_timing.py", "suggest.py", "turn_split.py", "warmup_meeting.py"
 )
 foreach ($file in $runtimePythonFiles) { Copy-RuntimeFile $file }
 Copy-Item -LiteralPath (Join-Path $pocRoot "config.example.py") -Destination (Join-Path $runtimePocRoot "config.py") -Force

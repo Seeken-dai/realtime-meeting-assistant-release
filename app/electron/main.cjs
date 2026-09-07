@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, shell, protocol } = require("electron");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs/promises");
 const fsSync = require("node:fs");
@@ -9,9 +9,11 @@ const {
   markMeetingCompleted,
   finalizeOrphanedMeetings,
   listMeetingRecords,
+  listMeetingSummaries,
   deleteMeetingRecords,
   loadMeetingRecord,
   saveMeetingRecord,
+  saveMeetingDelta,
   saveMeetingNotes,
   attachMeetingAudio,
   attachMeetingHotwords,
@@ -42,6 +44,16 @@ const {
   resolveStaleWarmupVocabularyId,
 } = require("./meeting-startup.cjs");
 const { recommendMeetingScene } = require("./meeting-scene.cjs");
+const { SettingsStore } = require("./settings-store.cjs");
+const { StartupRun, createJsonlWriter } = require("./startup-metrics.cjs");
+const { createMeetingAudioHandler } = require("./meeting-audio-protocol.cjs");
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: "meeting-audio",
+    privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true },
+  },
+]);
 
 let notesRendererReady = false;
 let notesClosePending = false;
@@ -57,6 +69,8 @@ function flushNotesBeforeClose(event) {
 let mainWindow;
 let floatingWindow;
 let bridgeProcess;
+let preparedBridge = null;
+let bridgeCloseWaiters = [];
 let deviceTestProcess;
 let bridgeBuffer = "";
 let bridgeStderr = "";
@@ -69,6 +83,10 @@ let meetingWarmupCache = null;
 let latestStrategyEvent = null;
 let activeMeetingRecordId = null;
 let activeMeetingHotwordContext = null;
+let activeStartupRun = null;
+let settingsQuitPending = false;
+let startupMeetingOrdinal = 0;
+const PREPARED_BRIDGE_IDLE_MS = 10 * 60 * 1000;
 const pendingMeetingHotwords = new Map();
 
 // Keep the data directory stable across development, unpacked, and installed builds.
@@ -80,6 +98,21 @@ const stableUserDataPath = path.join(
   "meeting-copilot-desktop",
 );
 app.setPath("userData", stableUserDataPath);
+const settingsStore = new SettingsStore(
+  path.join(stableUserDataPath, "meeting-copilot-state.json"),
+);
+const startupMetricsWriter = createJsonlWriter(
+  path.join(stableUserDataPath, "startup-metrics.jsonl"),
+);
+
+function finalizeStartupRun(status, details = {}) {
+  if (!activeStartupRun) return;
+  const record = activeStartupRun.finish(status, details);
+  activeStartupRun = null;
+  void startupMetricsWriter.append(record).catch((error) => {
+    console.error("写入匿名启动计时失败：", error);
+  });
+}
 
 // recording_file 可能先于渲染层的首个 records:save 到达；先暂存三路路径，
 // 由首个档案快照合并，避免启动阶段的事件竞态丢掉音轨关联。
@@ -180,6 +213,10 @@ const REVIEW_ENHANCEMENT_TIMEOUT_MS =
 
 function voiceprintDir() {
   return path.join(app.getPath("userData"), "voiceprint");
+}
+
+function voiceprintFeatureCacheDir() {
+  return path.join(app.getPath("userData"), "voiceprint-feature-cache");
 }
 
 function defaultEnrollWavPath() {
@@ -546,10 +583,49 @@ function consumeBridgeOutput(chunk) {
     if (!line.trim()) continue;
     try {
       const payload = JSON.parse(line);
+      if (activeStartupRun) {
+        if (!activeStartupRun.events.some((item) => item.stage === "bridge_first_event")) {
+          activeStartupRun.mark("bridge_first_event");
+        }
+        if (payload.type === "startup_timing" && payload.stage) {
+          activeStartupRun.mark(`bridge_${String(payload.stage)}`, {
+            localElapsedMs: Number(payload.localElapsedMs),
+            durationMs: Number(payload.durationMs),
+            documentCount: Number(payload.documentCount),
+            chunkCount: Number(payload.chunkCount),
+            enrollSamples: Number(payload.enrollSamples),
+            enrollSegments: Number(payload.enrollSegments),
+            hotwordCount: Number(payload.hotwordCount),
+            cacheHit:
+              typeof payload.cacheHit === "boolean" ? payload.cacheHit : undefined,
+          });
+          if (payload.stage === "first_final") finalizeStartupRun("completed");
+        }
+        if (payload.type === "error" && payload.fatal === true) {
+          finalizeStartupRun("failed", { errorStage: String(payload.stage || "bridge") });
+        } else if (payload.type === "status" && payload.stage === "cancelled") {
+          finalizeStartupRun("cancelled");
+        } else if (payload.type === "ended") {
+          finalizeStartupRun("completed");
+        }
+      }
       if (payload.type === "suggestions") latestStrategyEvent = payload;
       if (payload.type === "ended") bridgeReportedEnded = true;
       if (payload.type === "error" && payload.fatal === true) {
         bridgeReportedFatalError = true;
+      }
+      if (preparedBridge && !preparedBridge.activated) {
+        if (payload.type === "status" && payload.stage === "ready") {
+          preparedBridge.ready = true;
+        }
+        preparedBridge.events.push(payload);
+        if (preparedBridge.events.length > 100) preparedBridge.events.shift();
+        sendMeetingEvent({
+          ...payload,
+          preparation: true,
+          preparationKey: preparedBridge.key,
+        });
+        continue;
       }
       persistBridgeAudio(payload);
       persistBridgeHotwords(payload);
@@ -559,6 +635,38 @@ function consumeBridgeOutput(chunk) {
       sendMeetingEvent({ type: "diagnostic", message: line });
     }
   }
+}
+
+function waitForBridgeClose(timeoutMs = 10_000) {
+  if (!bridgeProcess) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const waiter = (closed) => {
+      clearTimeout(timer);
+      resolve(closed);
+    };
+    const timer = setTimeout(() => {
+      bridgeCloseWaiters = bridgeCloseWaiters.filter((item) => item !== waiter);
+      resolve(false);
+    }, timeoutMs);
+    bridgeCloseWaiters.push(waiter);
+  });
+}
+
+async function discardPreparedBridge() {
+  if (!bridgeProcess || !preparedBridge || preparedBridge.activated) return false;
+  const meetingId = preparedBridge.meetingId;
+  try {
+    bridgeProcess.stdin.write(`${JSON.stringify({ command: "stop" })}\n`);
+  } catch {
+    try { bridgeProcess.kill(); } catch { /* already closed */ }
+  }
+  const closed = await waitForBridgeClose();
+  if (meetingId) {
+    for (const audioPath of Object.values(meetingRecordingPaths(meetingId))) {
+      fsSync.rmSync(audioPath, { force: true });
+    }
+  }
+  return closed;
 }
 
 function loadRenderer(window, mode) {
@@ -702,13 +810,23 @@ function extractDocument(filePath, maxChars = 0) {
 }
 
 app.whenReady().then(() => {
+  protocol.handle(
+    "meeting-audio",
+    createMeetingAudioHandler({
+      recordingsRoot: path.join(app.getPath("userData"), "recordings"),
+      lookup: (id) => loadMeetingRecord(meetingDatabasePath(), id),
+    }),
+  );
   ipcMain.handle("runtime:status", async () => ({
     desktop: true,
     appVersion: app.getVersion(),
     pythonReady: await pathExists(pythonPath),
     bridgeReady: await pathExists(bridgePath),
     configPresent: await pathExists(path.join(pocRoot, "config.py")),
-    activeMeetingId: bridgeProcess ? activeMeetingRecordId : null,
+    activeMeetingId:
+      bridgeProcess && (!preparedBridge || preparedBridge.activated)
+        ? activeMeetingRecordId
+        : null,
   }));
 
   ipcMain.handle("app:version", async () => ({
@@ -722,8 +840,11 @@ app.whenReady().then(() => {
   }));
 
   ipcMain.handle("meeting:get-active", async () => ({
-    active: Boolean(bridgeProcess),
-    meetingId: bridgeProcess ? activeMeetingRecordId : null,
+    active: Boolean(bridgeProcess && (!preparedBridge || preparedBridge.activated)),
+    meetingId:
+      bridgeProcess && (!preparedBridge || preparedBridge.activated)
+        ? activeMeetingRecordId
+        : null,
   }));
 
   ipcMain.handle("floating:open", async () => {
@@ -769,6 +890,9 @@ app.whenReady().then(() => {
   });
 
   ipcMain.handle("meeting:test-input-device", async (_event, device) => {
+    if (preparedBridge && !preparedBridge.activated) {
+      await discardPreparedBridge();
+    }
     if (bridgeProcess) throw new Error("请先结束当前会议再测试麦克风");
     if (deviceTestProcess) throw new Error("麦克风测试正在进行");
     return new Promise((resolve, reject) => {
@@ -998,22 +1122,49 @@ app.whenReady().then(() => {
 
   ipcMain.handle("meeting:begin-recording", async () => {
     if (!bridgeProcess) return { ok: false, reason: "no-bridge" };
+    if (preparedBridge && !preparedBridge.activated) {
+      return { ok: false, reason: "preparation-not-activated" };
+    }
     try {
       bridgeProcess.stdin.write(
         `${JSON.stringify({ command: "begin_recording" })}\n`,
       );
+      activeStartupRun?.mark("begin_command_sent");
       return { ok: true };
     } catch (error) {
+      finalizeStartupRun("failed", { errorStage: "begin_command" });
       return { ok: false, reason: error.message || "write-failed" };
     }
   });
 
-  ipcMain.handle("meeting:start", async (_event, options = {}) => {
+  const launchMeetingBridge = async (
+    options = {},
+    { prepared = false, preparationKey = null } = {},
+  ) => {
     if (bridgeProcess) throw new Error("已有会议正在运行");
+    activeStartupRun = new StartupRun({
+      initialStage: prepared ? "preparation_started" : "click_received",
+      metadata: {
+        online: options.meetingMode === "online",
+        documentCount: Array.isArray(options.documents) ? options.documents.length : 0,
+        enrollSamples: options.voiceprint === false ? 0 : enrollSamplePaths().length,
+        warmupElapsedMs: Number(options.warmupElapsedMs),
+        packaged: app.isPackaged,
+        meetingOrdinal: ++startupMeetingOrdinal,
+        prepared,
+      },
+    });
+    if (Number.isFinite(Number(options.warmupElapsedMs))) {
+      activeStartupRun.mark("warmup_completed", {
+        durationMs: Number(options.warmupElapsedMs),
+      });
+    }
+    try {
     latestStrategyEvent = null;
     activeMeetingHotwordContext = null;
     sendMeetingEvent({ type: "strategy_reset" });
     const args = [bridgePath];
+    if (prepared) args.push("--require-begin");
     if (options.me) args.push("--me", String(options.me));
     if (Number.isInteger(options.device)) args.push("--device", String(options.device));
     if (options.meetingMode === "online") {
@@ -1072,6 +1223,7 @@ app.whenReady().then(() => {
     const usable = enrollWavs.filter((p) => p && fsSync.existsSync(p));
     if (usable.length && options.meetingMode !== "online") {
       for (const p of usable) args.push("--enroll-wav", p);
+      args.push("--voiceprint-cache-dir", voiceprintFeatureCacheDir());
       const th = Number(options.meThreshold);
       if (Number.isFinite(th) && th > 0 && th < 1) {
         args.push("--me-threshold", String(th));
@@ -1161,7 +1313,11 @@ app.whenReady().then(() => {
     bridgeStderr = "";
     bridgeReportedFatalError = false;
     bridgeReportedEnded = false;
-    activeMeetingRecordId = options.meetingId ? String(options.meetingId) : null;
+    activeMeetingRecordId = prepared
+      ? null
+      : options.meetingId
+        ? String(options.meetingId)
+        : null;
     if (activeMeetingRecordId) pendingMeetingHotwords.delete(activeMeetingRecordId);
     if (activeMeetingRecordId) pendingMeetingAudio.delete(activeMeetingRecordId);
     if (activeMeetingRecordId) pendingMeetingErrors.delete(activeMeetingRecordId);
@@ -1171,6 +1327,23 @@ app.whenReady().then(() => {
       stdio: ["pipe", "pipe", "pipe"],
       env: pythonProcessEnv(),
     });
+    if (prepared) {
+      preparedBridge = {
+        key: String(preparationKey || ""),
+        meetingId: options.meetingId ? String(options.meetingId) : null,
+        ready: false,
+        activated: false,
+        events: [],
+        idleTimer: null,
+      };
+      preparedBridge.idleTimer = setTimeout(() => {
+        if (preparedBridge && !preparedBridge.activated) {
+          void discardPreparedBridge();
+        }
+      }, PREPARED_BRIDGE_IDLE_MS);
+      preparedBridge.idleTimer.unref?.();
+    }
+    activeStartupRun.mark("spawn");
     bridgeProcess.stdout.on("data", consumeBridgeOutput);
     bridgeProcess.stderr.on("data", (chunk) => {
       const message = chunk.toString("utf8");
@@ -1179,6 +1352,7 @@ app.whenReady().then(() => {
     });
     bridgeProcess.on("error", (error) => {
       bridgeReportedFatalError = true;
+      finalizeStartupRun("failed", { errorStage: "spawn" });
       const message = safePersistedErrorMessage(error.message);
       persistBridgeError({ type: "error", stage: "bridge", message });
       sendMeetingEvent({
@@ -1186,6 +1360,8 @@ app.whenReady().then(() => {
         stage: "bridge",
         message: error.message,
         fatal: true,
+        preparation: Boolean(preparedBridge && !preparedBridge.activated),
+        preparationKey: preparedBridge?.key,
       });
       try {
         recoverExpectedMeetingAudio(activeMeetingRecordId);
@@ -1199,7 +1375,14 @@ app.whenReady().then(() => {
       // start 请求，旧 close 会误把新会议的 activeMeetingRecordId 清掉。
     });
     bridgeProcess.on("close", (code) => {
+      const closingPreparation = preparedBridge;
+      if (closingPreparation?.idleTimer) clearTimeout(closingPreparation.idleTimer);
       const closingMeetingRecordId = activeMeetingRecordId;
+      if (activeStartupRun) {
+        finalizeStartupRun(code === 0 ? "completed" : "failed", {
+          errorStage: code === 0 ? undefined : "bridge_closed",
+        });
+      }
       try {
         // recording_file 可能早于渲染层首次建档，ended 也可能因窗口刷新而无人消费。
         // 进程退出时用确定性的文件名再补一次，保证 WAV 与会议档案最终一致。
@@ -1226,6 +1409,8 @@ app.whenReady().then(() => {
           stage: "bridge",
           message,
           fatal: true,
+          preparation: Boolean(closingPreparation && !closingPreparation.activated),
+          preparationKey: closingPreparation?.key,
         });
       }
       if (closingMeetingRecordId && !bridgeReportedFatalError) {
@@ -1238,8 +1423,14 @@ app.whenReady().then(() => {
           });
         }
       }
-      sendMeetingEvent({ type: "bridge_closed", code });
+      sendMeetingEvent({
+        type: "bridge_closed",
+        code,
+        preparation: Boolean(closingPreparation && !closingPreparation.activated),
+        preparationKey: closingPreparation?.key,
+      });
       bridgeProcess = undefined;
+      preparedBridge = null;
       activeMeetingRecordId = null;
       activeMeetingHotwordContext = null;
       bridgeStderr = "";
@@ -1251,8 +1442,78 @@ app.whenReady().then(() => {
         fsSync.rmSync(currentHotwordsFile, { force: true });
         currentHotwordsFile = undefined;
       }
+      const waiters = bridgeCloseWaiters;
+      bridgeCloseWaiters = [];
+      for (const resolve of waiters) resolve(true);
     });
     return { ok: true };
+    } catch (error) {
+      finalizeStartupRun("failed", { errorStage: "main_prepare" });
+      throw error;
+    }
+  };
+
+  ipcMain.handle("meeting:prepare", async (_event, options = {}) => {
+    const preparationKey = String(options.preparationKey || "");
+    if (!preparationKey || !options.meetingId) {
+      return { ok: false, reason: "invalid-preparation" };
+    }
+    if (bridgeProcess) {
+      if (
+        preparedBridge &&
+        !preparedBridge.activated &&
+        preparedBridge.key === preparationKey
+      ) {
+        return { ok: true, reused: true, ready: preparedBridge.ready };
+      }
+      if (preparedBridge && !preparedBridge.activated) {
+        await discardPreparedBridge();
+      } else {
+        return { ok: false, reason: "meeting-active" };
+      }
+    }
+    const result = await launchMeetingBridge(options, {
+      prepared: true,
+      preparationKey,
+    });
+    return { ...result, reused: false, ready: false };
+  });
+
+  ipcMain.handle("meeting:discard-preparation", async (_event, preparationKey) => {
+    if (
+      !preparedBridge ||
+      preparedBridge.activated ||
+      (preparationKey && preparedBridge.key !== String(preparationKey))
+    ) {
+      return { ok: true, discarded: false };
+    }
+    const closed = await discardPreparedBridge();
+    return { ok: closed, discarded: true };
+  });
+
+  ipcMain.handle("meeting:start", async (_event, options = {}) => {
+    const preparationKey = String(options.preparationKey || "");
+    if (bridgeProcess && preparedBridge && !preparedBridge.activated) {
+      if (preparedBridge.key !== preparationKey) {
+        await discardPreparedBridge();
+      } else {
+        preparedBridge.activated = true;
+        if (preparedBridge.idleTimer) clearTimeout(preparedBridge.idleTimer);
+        activeMeetingRecordId = options.meetingId ? String(options.meetingId) : null;
+        activeStartupRun?.mark("click_received");
+        latestStrategyEvent = null;
+        sendMeetingEvent({ type: "strategy_reset" });
+        const replay = preparedBridge.events.slice();
+        for (const event of replay) {
+          persistBridgeAudio(event);
+          persistBridgeHotwords(event);
+          persistBridgeError(event);
+          sendMeetingEvent({ ...event, replayed: true });
+        }
+        return { ok: true, reused: true, ready: preparedBridge.ready };
+      }
+    }
+    return launchMeetingBridge(options);
   });
 
   ipcMain.handle("meeting:stop", async () => {
@@ -1398,6 +1659,7 @@ app.whenReady().then(() => {
   ipcMain.handle("voiceprint:clear", async () => {
     try {
       for (const p of enrollSamplePaths()) fsSync.rmSync(p, { force: true });
+      fsSync.rmSync(voiceprintFeatureCacheDir(), { recursive: true, force: true });
       return { ok: true };
     } catch (error) {
       return { ok: false, message: String(error.message || error) };
@@ -1410,6 +1672,7 @@ app.whenReady().then(() => {
       const paths = enrollSamplePaths();
       if (!paths.length) return { ok: false, message: "没有可删除的样本" };
       fsSync.rmSync(paths[paths.length - 1], { force: true });
+      fsSync.rmSync(voiceprintFeatureCacheDir(), { recursive: true, force: true });
       return { ok: true, remaining: enrollSamplePaths().length };
     } catch (error) {
       return { ok: false, message: String(error.message || error) };
@@ -1708,21 +1971,22 @@ app.whenReady().then(() => {
   ipcMain.handle("projects:documents:set", async (_event, projectId, docIds) =>
     setProjectDocuments(meetingDatabasePath(), projectId, docIds));
 
-  // MTG-3：把录音读成 data URL 交给渲染进程播放。
-  // 不直接暴露 file:// 路径，避免渲染进程获得任意文件读取能力。
+  // 只返回按会议 ID 受限的流式协议 URL；协议层支持 Range，不经 IPC 搬运整段 Base64。
   ipcMain.handle("records:audio", async (_event, id) => {
     const record = loadMeetingRecord(meetingDatabasePath(), id);
     if (!record?.audioPath) return { ok: false, message: "本场会议没有录音" };
-    try {
-      const buffer = await fs.readFile(record.audioPath);
-      return {
-        ok: true,
-        dataUrl: `data:audio/wav;base64,${buffer.toString("base64")}`,
-        seconds: record.audioSeconds,
-      };
-    } catch (error) {
-      return { ok: false, message: `录音文件已丢失：${error.message}` };
+    const recordingsRoot = path.resolve(app.getPath("userData"), "recordings");
+    const resolved = path.resolve(String(record.audioPath));
+    const relative = path.relative(recordingsRoot, resolved);
+    if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
+      return { ok: false, message: "录音路径不在应用目录内" };
     }
+    if (!fsSync.existsSync(resolved)) return { ok: false, message: "录音文件已丢失" };
+    return {
+      ok: true,
+      audioUrl: `meeting-audio://record/${encodeURIComponent(String(id))}`,
+      seconds: record.audioSeconds,
+    };
   });
 
 
@@ -2265,6 +2529,10 @@ app.whenReady().then(() => {
     return listMeetingRecords(meetingDatabasePath());
   });
 
+  ipcMain.handle("records:summaries", async (_event, options = {}) => {
+    return listMeetingSummaries(meetingDatabasePath(), options);
+  });
+
   ipcMain.handle("records:delete", async (_event, rawIds) => {
     const ids = Array.from(
       new Set(
@@ -2505,20 +2773,18 @@ app.whenReady().then(() => {
   });
 
   ipcMain.handle("storage:load", async () => {
-    const target = path.join(app.getPath("userData"), "meeting-copilot-state.json");
-    try {
-      return JSON.parse(await fs.readFile(target, "utf8"));
-    } catch {
-      return null;
-    }
+    return settingsStore.load();
+  });
+
+  ipcMain.handle("records:save-delta", async (_event, delta) => {
+    recordWriteQueue = recordWriteQueue
+      .catch(() => undefined)
+      .then(() => saveMeetingDelta(meetingDatabasePath(), delta));
+    return recordWriteQueue;
   });
 
   ipcMain.handle("storage:save", async (_event, state) => {
-    const target = path.join(app.getPath("userData"), "meeting-copilot-state.json");
-    const temp = `${target}.tmp`;
-    await fs.writeFile(temp, JSON.stringify(state, null, 2), "utf8");
-    await fs.rename(temp, target);
-    return { ok: true };
+    return settingsStore.save(state);
   });
 
   // ── API 凭证（仅主进程存明文；渲染进程只见打码预览）────────
@@ -2590,13 +2856,21 @@ app.whenReady().then(() => {
   // 这样即使应用在 bridge close 回调之前突然退出，下一次启动仍能把已写 WAV
   // 关联回档案；必须赶在窗口加载前，否则渲染进程会先读到无录音/僵尸记录。
   try {
-    for (const record of listMeetingRecords(meetingDatabasePath())) {
-      try {
-        recoverExpectedMeetingAudio(record.id);
-      } catch (error) {
-        console.error(`回挂会议 ${record.id} 的录音失败：`, error);
+    let recoveryCursor = null;
+    do {
+      const page = listMeetingSummaries(meetingDatabasePath(), {
+        limit: 200,
+        cursor: recoveryCursor,
+      });
+      for (const record of page.records) {
+        try {
+          recoverExpectedMeetingAudio(record.id);
+        } catch (error) {
+          console.error(`回挂会议 ${record.id} 的录音失败：`, error);
+        }
       }
-    }
+      recoveryCursor = page.nextCursor;
+    } while (recoveryCursor);
   } catch (error) {
     console.error("启动扫描会议录音失败：", error);
   }
@@ -2615,6 +2889,20 @@ app.whenReady().then(() => {
 app.on("before-quit", (event) => {
   flushNotesBeforeClose(event);
   if (event.defaultPrevented) return;
+  if (!settingsQuitPending) {
+    settingsQuitPending = true;
+    event.preventDefault();
+    Promise.allSettled([
+      settingsStore.flush(),
+      startupMetricsWriter.flush(),
+      recordWriteQueue.catch(() => undefined),
+    ]).then(() => {
+      notesCloseAllowed = true;
+      app.quit();
+    });
+    fsSync.rmSync(voiceprintFeatureCacheDir(), { recursive: true, force: true });
+    return;
+  }
   if (bridgeProcess) bridgeProcess.kill();
   if (deviceTestProcess) deviceTestProcess.kill();
 });

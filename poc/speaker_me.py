@@ -15,12 +15,18 @@
 from __future__ import annotations
 
 import os
+import hashlib
+import json
 import threading
+import time
+import tempfile
 import wave
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+ENROLL_CACHE_VERSION = 1
 
 try:
     import sherpa_onnx as so
@@ -183,6 +189,77 @@ def _embed_waveform(extractor, samples: np.ndarray) -> Optional[np.ndarray]:
     return vec / (np.linalg.norm(vec) + 1e-9)
 
 
+def _sha256_file(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _enroll_cache_key(sample_path: str, speaker_model_hash: str, vad_model_hash: str) -> str:
+    payload = {
+        "version": ENROLL_CACHE_VERSION,
+        "sample": _sha256_file(sample_path),
+        "speakerModel": speaker_model_hash,
+        "vadModel": vad_model_hash,
+        "sampleRate": SAMPLE_RATE,
+        "minSegmentSec": MIN_SEG_SEC,
+        "vadMinSilence": 0.5,
+        "vadMaxSpeech": 20.0,
+        "format": "float32-unit-vector",
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf8")
+    ).hexdigest()
+
+
+def _read_cached_vectors(cache_path: str) -> Optional[List[np.ndarray]]:
+    try:
+        with np.load(cache_path, allow_pickle=False) as cached:
+            if int(cached["version"][0]) != ENROLL_CACHE_VERSION:
+                return None
+            matrix = np.asarray(cached["vectors"], dtype=np.float32)
+        if matrix.ndim != 2 or matrix.shape[0] == 0 or matrix.shape[1] == 0:
+            return None
+        if not np.isfinite(matrix).all():
+            return None
+        return [row.copy() for row in matrix]
+    except Exception:
+        return None
+
+
+def _write_cached_vectors(cache_path: str, vectors: List[np.ndarray]) -> None:
+    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(
+        prefix="enroll-cache-", suffix=".tmp", dir=os.path.dirname(cache_path)
+    )
+    try:
+        with os.fdopen(fd, "wb") as output:
+            np.savez_compressed(
+                output,
+                version=np.array([ENROLL_CACHE_VERSION], dtype=np.int32),
+                vectors=np.stack(vectors).astype(np.float32),
+            )
+        last_error = None
+        for attempt in range(20):
+            try:
+                os.replace(temp_path, cache_path)
+                last_error = None
+                break
+            except PermissionError as exc:
+                last_error = exc
+                time.sleep(0.01 * (attempt + 1))
+        if last_error is not None:
+            raise last_error
+    except Exception:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
+
+
 def _vad_segment_samples(vad_model: str, samples: np.ndarray) -> List[np.ndarray]:
     vad, window = _make_vad(vad_model)
     out: List[np.ndarray] = []
@@ -207,6 +284,8 @@ def enroll_from_wav(
     spk_model: str = DEFAULT_SPK_MODEL,
     vad_model: str = DEFAULT_VAD_MODEL,
     num_threads: int = 2,
+    on_timing=None,
+    cache_dir: Optional[str] = None,
 ) -> Tuple["so.SpeakerEmbeddingExtractor", "so.SpeakerEmbeddingManager", int]:
     """从注册 wav 构建 extractor + manager。返回 (extractor, manager, n_segs)。
 
@@ -226,22 +305,62 @@ def enroll_from_wav(
     if not os.path.isfile(vad_model):
         raise FileNotFoundError(f"找不到 VAD 模型：{vad_model}")
 
+    model_started = time.perf_counter()
     extractor = so.SpeakerEmbeddingExtractor(
         so.SpeakerEmbeddingExtractorConfig(model=spk_model, num_threads=num_threads)
     )
+    if on_timing:
+        on_timing("model_loaded", (time.perf_counter() - model_started) * 1000)
+    enroll_started = time.perf_counter()
     vectors = []
+    cache_hits = 0
+    active_cache_files = set()
+    speaker_model_hash = _sha256_file(spk_model) if cache_dir else ""
+    vad_model_hash = _sha256_file(vad_model) if cache_dir else ""
     for path in paths:
-        samples = read_wav_mono16k(path)
-        for seg in _vad_segment_samples(vad_model, samples):
-            vec = _embed_waveform(extractor, seg)
-            if vec is not None:
-                vectors.append(vec)
+        cache_path = None
+        sample_vectors = None
+        if cache_dir:
+            key = _enroll_cache_key(path, speaker_model_hash, vad_model_hash)
+            cache_path = os.path.join(cache_dir, f"enroll-{key}.npz")
+            active_cache_files.add(os.path.abspath(cache_path))
+            sample_vectors = _read_cached_vectors(cache_path)
+            if sample_vectors:
+                cache_hits += 1
+        if sample_vectors is None:
+            samples = read_wav_mono16k(path)
+            sample_vectors = []
+            for seg in _vad_segment_samples(vad_model, samples):
+                vec = _embed_waveform(extractor, seg)
+                if vec is not None:
+                    sample_vectors.append(vec)
+            if sample_vectors and cache_path:
+                try:
+                    _write_cached_vectors(cache_path, sample_vectors)
+                except OSError:
+                    pass
+        vectors.extend(sample_vectors)
+    if cache_dir and os.path.isdir(cache_dir):
+        for name in os.listdir(cache_dir):
+            candidate = os.path.abspath(os.path.join(cache_dir, name))
+            if name.startswith("enroll-") and name.endswith(".npz") and candidate not in active_cache_files:
+                try:
+                    os.unlink(candidate)
+                except OSError:
+                    pass
     if not vectors:
         raise RuntimeError(
             "注册音频未检出有效语音（请用同一支开会麦克风连续说满 15–20 秒）"
         )
     manager = so.SpeakerEmbeddingManager(int(vectors[0].shape[0]))
     manager.add("我", [v.tolist() for v in vectors])
+    if on_timing:
+        on_timing(
+            "enroll_processed",
+            (time.perf_counter() - enroll_started) * 1000,
+            len(vectors),
+            cache_hits == len(paths),
+        )
     return extractor, manager, len(vectors)
 
 
@@ -258,6 +377,8 @@ class MeIdentifier:
         num_threads: int = 2,
         on_segment: Optional[Callable[[MeSegment], None]] = None,
         adaptive: bool = True,
+        on_timing=None,
+        cache_dir: Optional[str] = None,
     ):
         self.threshold = float(threshold)
         self.adaptive = bool(adaptive)
@@ -279,6 +400,8 @@ class MeIdentifier:
                 spk_model=spk,
                 vad_model=vad_path,
                 num_threads=num_threads,
+                on_timing=on_timing,
+                cache_dir=cache_dir,
             )
             self._enroll_segments = n
             # 会中切会议音频用细粒度；注册（enroll_from_wav 内部）仍用默认值
