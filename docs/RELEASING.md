@@ -171,3 +171,10 @@ git status --short
 - 29 项本地回归、5 项 DSP 测试、浏览器与隔离桌面验证通过；详细范围见 [验证记录](release/V0.1.8-验证记录.md)。
 
 发布后的流程文档可以通过新提交更新 main；不移动正式标签，不重新打包或替换同版本安装包。本文在两个仓库保持一致，仓库专属入口和隐私边界分别维护。
+
+## 9. V0.1.9 已完成记录
+
+- 私有仓库发布提交：`0ae00ff`；公开仓库发布提交：`6d67c76`。两个仓库的 `v0.1.9` 标签各自指向对应提交。
+- [正式 Release](https://github.com/Seeken-dai/realtime-meeting-assistant-release/releases/tag/v0.1.9)，2026-09-07 发布为 Latest。
+- 安装文件：`realtime-meeting-assistant-V0.1.9-x64.exe`，237,768,690 字节；SHA-256：`f5158cb4dc1f9690a6cef83fa6fd2882a023ba88ab7c884fdf2825d1161bc96a`。
+- 33 项 M4 回归和 5 项 DSP 测试通过；安装程序解包后的 6,827 个文件与 `win-unpacked` 逐文件哈希一致。未静默安装，未执行可选 Playwright 包内 UI 烟测；详细范围见 [验证记录](release/V0.1.9-验证记录.md)。
