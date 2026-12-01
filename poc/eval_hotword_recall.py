@@ -8,7 +8,7 @@ G6 热词真实召回对照 CLI（本地、无云端）。
     --transcript path/to/meeting-transcript.json
 
   # 直接喂纯文本
-  python eval_hotword_recall.py --terms eval/hotword_targets.example.json --text "我们在 EKP 和 MK 上做蓝凌三快"
+  python eval_hotword_recall.py --terms eval/hotword_targets.example.json --text "我们在 ERP 和 MES 上做集成联调"
 
 默认把 JSON/MD 报告写到 eval/reports/（已 gitignore）。
 """

@@ -54,11 +54,24 @@ class TranscriptCleanupError(RuntimeError):
         super().__init__(message)
 
 
-def format_time(at: Any, started_at: float) -> str:
-    try:
-        seconds = max(0.0, (float(at or started_at) - started_at) / 1000.0)
-    except (TypeError, ValueError):
-        seconds = 0.0
+def format_time(at: Any, started_at: float, audio_start_ms: Any = None) -> str:
+    """格式化 MM:SS；条目带有效 audioStartMs 时优先按录音轴对齐。
+
+    支持百分钟长会：分钟数不足两位自动补零，超过两位（如 105:30）自然展开。
+    """
+    seconds: float | None = None
+    if audio_start_ms is not None:
+        try:
+            value = float(audio_start_ms)
+        except (TypeError, ValueError):
+            value = None
+        if value is not None and value == value and -float("inf") < value < float("inf") and value >= 0:
+            seconds = value / 1000.0
+    if seconds is None:
+        try:
+            seconds = max(0.0, (float(at or started_at) - started_at) / 1000.0)
+        except (TypeError, ValueError):
+            seconds = 0.0
     whole = int(seconds)
     return f"{whole // 60:02d}:{whole % 60:02d}"
 
@@ -136,7 +149,7 @@ def _semantic_drift_reason(
 def format_item(item: Dict[str, Any], started_at: float) -> str:
     transcript_id = str(item.get("id") or "unknown")
     speaker = str(item.get("speaker") or "未知说话人")
-    stamp = format_time(item.get("at"), started_at)
+    stamp = format_time(item.get("at"), started_at, item.get("audioStartMs"))
     return f"id={transcript_id} t={stamp} speaker={speaker} text={_text(item)}"
 
 
@@ -364,6 +377,8 @@ def clean_transcript(
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", required=True)
     parser.add_argument("--out", required=True)

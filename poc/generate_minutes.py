@@ -22,53 +22,15 @@ from suggest import (
     scene_config,
 )
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8")
 
 # 纪要是会后低频任务，不应复用会中建议的 12 秒截止时间。
 # 讯飞 X2-Flash 对 8 分钟左右会议的最终汇总偶尔超过 30 秒；
 # 纪要请求允许更长的单次响应时间，避免“已有旧纪要但重新生成失败”。
 MINUTES_LLM_TIMEOUT_SECONDS = 90.0
-MINUTES_LLM_RETRY_ATTEMPTS = 2
-EVIDENCE_CATALOG_MAX_CHARS = 48_000
-
-
-PART_SYSTEM = """你是严谨的会议记录员。请把这一部分会议转写压缩成事实笔记。
-只记录明确出现的内容，不推断负责人、期限、数字或结论；不确定就写“未明确”。
-保留：讨论主题、已确认结论、待办、需求/约束、风险和待确认问题。使用简洁中文。
-每条事实后必须保留输入中对应的完整证据标记，原样复制
-`[证据 id=转写ID t=MM:SS]`，不得改写 id 或时间；合并多条事实时可以附多个证据标记。
-没有明确支持材料时才写 `[证据 待确认]`，不要为了省字删掉证据标记。"""
-
-FINAL_SYSTEM = """你是严谨的产品需求会议记录员。请根据提供的会议事实笔记生成 Markdown 纪要。
-必须使用以下结构：
-# 会议纪要
-## 一句话摘要
-## 已确认结论
-## 待办事项
-## 需求与约束
-## 风险与待确认
-
-规则：
-1. 只能写材料中明确出现的事实，不补造负责人、期限、数字、客户立场或最终决定。
-2. 待办事项尽量写成“- [ ] 事项｜负责人：…｜期限：…”，未明确就如实标注。
-3. 合并重复内容，保留分歧与未决问题。
-4. 每条已确认结论、待办、风险或待确认事项末尾附上材料中的证据标记，格式为
-   `[证据 id=转写ID t=MM:SS]`。证据标记必须从输入材料中逐字复制，尤其是 id 和 t
-   不得改写、翻译或替换成“待确认”；只有找不到明确证据时才使用 `[证据 待确认]`。
-5. 长会议的分块事实笔记可能遗漏证据标记；如果输入末尾提供了“完整证据目录”，
-   必须优先从目录中选择与事实对应的原始标记，不要凭空编造 id 或时间。
-6. 不要输出代码块，不要解释生成过程。"""
-
-REQUIRED_HEADINGS = (
-    "## 一句话摘要",
-    "## 已确认结论",
-    "## 待办事项",
-    "## 需求与约束",
-    "## 风险与待确认",
-)
-
-
-class MinutesGenerationError(RuntimeError):
-    """让 Electron 收到可展示、可落库的纪要失败诊断。"""
 MINUTES_LLM_RETRY_ATTEMPTS = 2
 EVIDENCE_CATALOG_MAX_CHARS = 48_000
 
@@ -207,11 +169,25 @@ def build_evidence_catalog(lines, max_chars=EVIDENCE_CATALOG_MAX_CHARS):
     return "\n".join(marker_lines)
 
 
-def format_evidence_time(at, started_at):
-    try:
-        total_seconds = max(0.0, (float(at or started_at) - started_at) / 1000.0)
-    except (TypeError, ValueError):
-        total_seconds = 0.0
+def format_evidence_time(at, started_at, audio_start_ms=None):
+    """格式化 MM:SS 时间戳；支持 ≥100 分钟会议（三位分钟自动放宽）。
+
+    条目带有效 audioStartMs（有限非负数）时优先按录音轴计算，
+    仅在缺失或非法时回退 (at - started_at) / 1000.0。
+    """
+    total_seconds = None
+    if audio_start_ms is not None:
+        try:
+            value = float(audio_start_ms)
+        except (TypeError, ValueError):
+            value = None
+        if value is not None and value == value and -float("inf") < value < float("inf") and value >= 0:
+            total_seconds = value / 1000.0
+    if total_seconds is None:
+        try:
+            total_seconds = max(0.0, (float(at or started_at) - started_at) / 1000.0)
+        except (TypeError, ValueError):
+            total_seconds = 0.0
     whole_seconds = int(total_seconds)
     return f"{whole_seconds // 60:02d}:{whole_seconds % 60:02d}"
 
@@ -219,8 +195,9 @@ def format_evidence_time(at, started_at):
 EVIDENCE_MARKER_RE = re.compile(
     r"\[证据\s+id=(?P<id>[^\]\s]+)(?:\s+t=[^\]]*)?\]"
 )
+# t 允许 2～3 位分钟：百分钟长会的时间轴是 105:30 这样的三位分钟
 CANONICAL_EVIDENCE_MARKER_RE = re.compile(
-    r"\[证据\s+id=[^\]\s]+\s+t=\d{2}:\d{2}\]"
+    r"\[证据\s+id=[^\]\s]+\s+t=\d{2,3}:\d{2}\]"
 )
 
 
@@ -246,7 +223,9 @@ def normalize_evidence_markers(content, transcript, started_at):
         item = evidence_by_id.get(transcript_id)
         if not item:
             return "[证据 待确认]"
-        timestamp = format_evidence_time(item.get("at"), started_at)
+        timestamp = format_evidence_time(
+            item.get("at"), started_at, item.get("audioStartMs")
+        )
         return f"[证据 id={transcript_id} t={timestamp}]"
 
     return EVIDENCE_MARKER_RE.sub(replace, str(content or ""))
@@ -290,7 +269,7 @@ def main():
     lines = [
         (
             f"[证据 id={item.get('id') or 'unknown'} "
-            f"t={format_evidence_time(item.get('at'), started_at)}] "
+            f"t={format_evidence_time(item.get('at'), started_at, item.get('audioStartMs'))}] "
             f"[{item.get('speaker') or '未知说话人'}] "
             f"{str(item.get('text') or '').strip()}"
         )
@@ -361,8 +340,10 @@ def main():
             format_llm_error(diagnostic, "会议纪要服务"),
             diagnostic,
         ) from exc
-    content = normalize_evidence_markers(
-        ensure_minutes_sections(content), transcript, started_at
+    content = normalize_evidence_tags(content)
+    content = ensure_minutes_sections(content)
+    content = normalize_evidence_tags(
+        normalize_evidence_markers(content, transcript, started_at)
     )
     evidence_stats = evidence_marker_stats(content)
     result = {

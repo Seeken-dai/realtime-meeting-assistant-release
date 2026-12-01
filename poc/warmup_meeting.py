@@ -1,5 +1,7 @@
-"""会议开始前预热：导入重模块 + 可选预同步阿里热词。
+"""开会前的轻量预检：导入核心依赖 + 可选预同步阿里热词。
 
+只 import providers 等轻量入口模块做依赖完整性自检（不预热重模型、
+不加载声纹 ONNX，那些由 desktop_bridge 按需加载并有独立计时上报）。
 输出一行 JSON 到 stdout，供 Electron 解析。不打开麦克风、不写录音。
 """
 
@@ -10,6 +12,12 @@ import json
 import os
 import sys
 import time
+
+# Windows 控制台默认 GBK，设备名/词条含特殊字符时 print 直接编码失败
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8")
 
 
 def main() -> int:
@@ -57,7 +65,7 @@ def main() -> int:
         try:
             from asr_hotwords import ensure_aliyun_vocabulary_id, load_hotwords_file
             import asr_hotwords
-            from providers import _cfg
+            from providers import _cfg, DEFAULT_ALIYUN_ASR_MODEL
 
             terms = load_hotwords_file(hotwords_path)
             term_count = len(terms)
@@ -76,7 +84,13 @@ def main() -> int:
                     api_key = _cfg("ALIYUN_ASR_KEY", "ALIYUN_API_KEY")
                     resolved_model = (
                         (args.asr_model or "").strip()
-                        or str(_cfg("ALIYUN_ASR_MODEL", default="paraformer-realtime-v2") or "paraformer-realtime-v2").strip()
+                        or str(
+                            _cfg(
+                                "ALIYUN_ASR_MODEL",
+                                default=DEFAULT_ALIYUN_ASR_MODEL,
+                            )
+                            or DEFAULT_ALIYUN_ASR_MODEL
+                        ).strip()
                     )
                     vocabulary_id = ensure_aliyun_vocabulary_id(
                         terms,

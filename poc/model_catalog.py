@@ -20,7 +20,7 @@ FALLBACK_MODEL_CANDIDATES = {
                "gemini-3.6-flash", "gemini-2.5-flash", "gemini-3.5-flash"],
     "zhipu": ["glm-4-flash", "glm-4.7-flash", "glm-4-flashx", "glm-4-air"],
     "deepseek": ["deepseek-chat", "deepseek-reasoner"],
-    "moonshot": ["moonshot-v1-8k", "moonshot-v1-32k"],
+    "moonshot": ["kimi-k2-turbo-preview", "moonshot-v1-32k", "moonshot-v1-8k"],
     "grok": ["grok-4-fast-non-reasoning", "grok-4.3", "grok-4.5", "grok-3",
              "grok-2-latest"],
     "custom": [],

@@ -56,13 +56,6 @@ audio = types.ModuleType("dashscope.audio")
 asr = types.ModuleType("dashscope.audio.asr")
 asr.VocabularyService = FakeVocabularyService
 dashscope.audio = audio
-
-
-dashscope = types.ModuleType("dashscope")
-audio = types.ModuleType("dashscope.audio")
-asr = types.ModuleType("dashscope.audio.asr")
-asr.VocabularyService = FakeVocabularyService
-dashscope.audio = audio
 audio.asr = asr
 sys.modules["dashscope"] = dashscope
 sys.modules["dashscope.audio"] = audio
@@ -70,7 +63,7 @@ sys.modules["dashscope.audio.asr"] = asr
 
 
 vocabulary_id = ensure_aliyun_vocabulary_id(
-    [{"text": "联想文档中台", "weight": 4}],
+    [{"text": "知识文档中台", "weight": 4}],
     "test-key",
     target_model="qwen-audio-3.0-asr-flash-streaming",
     prefix="mc-hot 2026",
@@ -82,26 +75,26 @@ assert FakeVocabularyService.created["prefix"] == "mchot2026"
 assert FakeVocabularyService.created["prefix"].isalnum()
 assert FakeVocabularyService.created["target_model"] == "qwen-audio-3.0-asr-flash-streaming"
 assert FakeVocabularyService.created["vocabulary"] == [
-    {"text": "联想文档中台", "weight": 4}
+    {"text": "知识文档中台", "weight": 4}
 ]
 
 asr.VocabularyService = FailingVocabularyService
 assert ensure_aliyun_vocabulary_id(
-    [{"text": "三快", "weight": 5}],
+    [{"text": "智造云", "weight": 5}],
     "test-key",
 ) is None
 assert "quota/network failure" in (asr_hotwords.LAST_SYNC_DIAGNOSTIC or "")
 
 asr.VocabularyService = ExistingButQuotaUpdatingVocabularyService
 assert ensure_aliyun_vocabulary_id(
-    [{"text": "三快", "weight": 5}],
+    [{"text": "智造云", "weight": 5}],
     "test-key",
 ) == "vocab-existing"
 assert "继续复用已有词表" in (asr_hotwords.LAST_SYNC_DIAGNOSTIC or "")
 assert "AllocationQuota" in (asr_hotwords.LAST_SYNC_DIAGNOSTIC or "")
 
 assert ensure_aliyun_vocabulary_id(
-    [{"text": "三快", "weight": 5}],
+    [{"text": "智造云", "weight": 5}],
     "",
 ) is None
 assert asr_hotwords.LAST_SYNC_DIAGNOSTIC == "阿里 ASR 凭证为空"

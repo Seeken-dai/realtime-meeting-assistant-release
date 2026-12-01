@@ -1,5 +1,7 @@
-# Local secrets & configs (Strictly never commit)
+# 本地密钥（严禁提交）
 poc/config.py
+
+# 通用凭证与私钥（严禁提交）
 .env
 .env.*
 !.env.example
@@ -11,46 +13,57 @@ poc/config.py
 **/secrets/
 **/recordings/
 
-# Python runtime & caches
+# Python
 **/__pycache__/
 *.py[cod]
 poc/.venv/
-.venv/
-*.egg-info/
 
-# Node / Electron build
+# Node / Electron
 app/node_modules/
 app/dist/
 app/.vite/
 app/out/
 app/vite.config.js
 app/vite.config.d.ts
-/release/
-artifacts/
-*.tsbuildinfo
-*.asar
 
-# Local databases and logs
+# Local runtime data
 data/
 *.log
 poc/docs/.kb_cache.json
 
-# Local Voiceprint & VAD models (Download instructions in poc/models/README.md)
+# 本地说话人识别模型（数十 MB，从 sherpa-onnx 官方 Release 下载，不入库）
+# 下载命令见 poc/models/README.md
 poc/models/*.onnx
 
-# Evaluation cache
+# 评估用大音频与转码缓存（源 md 可入库；mp3/wav 不入库）
 poc/eval/*.mp3
 poc/eval/*.wav
 poc/eval/_work*
 poc/eval/speaker_regression_runs/
 poc/eval/real_meeting_runs/
+
+# Build caches
+*.tsbuildinfo
+/release/
+/artifacts/
+*.asar
+
+# Evaluation outputs
 poc/eval/reports/
 poc/eval/raw/
+# 评测运行产物：CER 与基准报告只留本地，避免误提交新运行结果
+poc/eval/asr_cer_*.json
+poc/eval/*_benchmark_*.json
 
-# System & IDE files
+# 内部会议转写（仅保留本地，不提交）
+poc/eval/*工作交接*.md
+
+# Local agent / editor
+.claude/
+.agents/
+
+# Editors / OS
 .DS_Store
 Thumbs.db
 .idea/
 .vscode/
-.claude/
-.agents/

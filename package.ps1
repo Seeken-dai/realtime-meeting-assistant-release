@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [switch]$DirOnly
 )
@@ -79,8 +79,7 @@ New-Item -ItemType Directory -Path $runtimePocRoot -Force | Out-Null
 
 # Copy only Python files needed at runtime; never include local config.py or API keys.
 $runtimePythonFiles = @(
-    "asr_aliyun.py", "asr_mimo.py", "asr_tencent.py", "asr_volcano.py",
-    "asr_xfyun.py", "asr_xfyun_llm.py", "asr_hotwords.py", "audio_clock.py", "audio_dsp.py",
+    "asr_aliyun.py", "asr_xfyun.py", "asr_xfyun_llm.py", "asr_hotwords.py", "audio_clock.py", "audio_dsp.py",
     "audio_recorder.py", "base.py", "clean_transcript.py", "desktop_bridge.py",
     "diarize_offline.py", "document_extract.py", "enroll_voice.py", "generate_minutes.py",
     "knowledge_base.py", "mic_stream.py", "model_catalog.py",
@@ -107,41 +106,120 @@ finally {
     Pop-Location
 }
 
-Write-Host "[2/3] Checking staged Python runtime..." -ForegroundColor Cyan
-$stagedPython = Join-Path $runtimePocRoot ".venv\Scripts\python.exe"
-Copy-Item -LiteralPath (Join-Path $pocRoot ".venv") -Destination $runtimePocRoot -Recurse -Force
-Require-Path $stagedPython "Python runtime copy failed."
+Write-Host "[2/3] Assembling a self-contained portable Python runtime..." -ForegroundColor Cyan
 
-# Remove development-only payload from the copied venv. Native DLLs and python.exe
-# remain; pip/setuptools/CLI wrappers, headers and bytecode caches are not needed.
-$stagedVenv = Join-Path $runtimePocRoot ".venv"
-$stagedScripts = Join-Path $stagedVenv "Scripts"
-Get-ChildItem -LiteralPath $stagedScripts -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -notin @("python.exe", "pythonw.exe") -and $_.Extension -ne ".dll" } |
-    Remove-Item -Force
-Remove-StagedPath (Join-Path $stagedVenv "Include")
-$stagedSitePackages = Join-Path $stagedVenv "Lib\site-packages"
-Remove-StagedPath (Join-Path $stagedSitePackages "pip")
-Remove-StagedPath (Join-Path $stagedSitePackages "setuptools")
-Get-ChildItem -LiteralPath $stagedSitePackages -Directory -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -like "pip-*.dist-info" -or $_.Name -like "setuptools-*.dist-info" } |
+# 之前直接整拷 .venv：带 pyvenv.cfg、pip/setuptools 和开发垃圾，且依赖开发机
+# 的绝对路径。这里改为从开发 .venv 解析标准 CPython 安装根（base_prefix），
+# 组装一个真正独立可移植的运行时目录 poc\.python：
+#   根级 python.exe / python3*.dll / vcruntime*.dll + 完整 DLLs + 标准库 Lib
+#   + 开发 .venv 的第三方 site-packages（清理冗余包）。
+# 主进程 main.cjs 优先探测 poc\.python\python.exe，找不到才回落 .venv。
+$devPython = Join-Path $pocRoot ".venv\Scripts\python.exe"
+$basePrefix = (& $devPython -c "import sys; print(sys.base_prefix)").Trim()
+if (-not (Test-Path -LiteralPath $basePrefix)) {
+    throw "Resolved Python base prefix does not exist: $basePrefix"
+}
+
+$stagedPythonDir = Join-Path $runtimePocRoot ".python"
+New-Item -ItemType Directory -Path $stagedPythonDir -Force | Out-Null
+
+# 根级解释器与运行库（libcrypto/libssl 保证 ssl 模块在打包后可用）
+$rootFilePatterns = @(
+    "python.exe", "pythonw.exe", "python3*.dll", "vcruntime*.dll",
+    "libcrypto*.dll", "libssl*.dll", "LICENSE.txt"
+)
+foreach ($pattern in $rootFilePatterns) {
+    Get-ChildItem -LiteralPath $basePrefix -File -Filter $pattern -ErrorAction SilentlyContinue |
+        ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $stagedPythonDir $_.Name) -Force }
+}
+
+# 完整 DLLs 目录（标准库扩展模块 _ssl/_sqlite3 等 .pyd 都在这里）
+Copy-Item -LiteralPath (Join-Path $basePrefix "DLLs") -Destination (Join-Path $stagedPythonDir "DLLs") -Recurse -Force
+
+# 标准库：排除 site-packages 与开发/教学用包
+$stagedLibDir = Join-Path $stagedPythonDir "Lib"
+New-Item -ItemType Directory -Path $stagedLibDir -Force | Out-Null
+$stdlibExclude = @(
+    "site-packages", "test", "tests", "idlelib", "tkinter", "turtledemo",
+    "venv", "ensurepip", "__pycache__"
+)
+Get-ChildItem -LiteralPath (Join-Path $basePrefix "Lib") -Force -ErrorAction SilentlyContinue |
+    Where-Object { $stdlibExclude -notcontains $_.Name } |
+    ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $stagedLibDir -Recurse -Force }
+
+# 开发 .venv 的第三方依赖包按原位拷入 site-packages
+$devSitePackages = Join-Path $pocRoot ".venv\Lib\site-packages"
+$stagedSitePackages = Join-Path $stagedPythonDir "Lib\site-packages"
+New-Item -ItemType Directory -Path $stagedSitePackages -Force | Out-Null
+Get-ChildItem -LiteralPath $devSitePackages -Force -ErrorAction SilentlyContinue |
+    ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $stagedSitePackages -Recurse -Force }
+
+# 清理开发/无关冗余包：包管理器、构建 CLI 及未用到的重依赖。
+$redundantPackagePatterns = @(
+    "pip*", "setuptools*", "winsdk*", "reportlab*", "pygments*", "Pygments*",
+    "rich*", "typer*", "shellingham*", "markdown_it*", "mdurl*"
+)
+foreach ($pattern in $redundantPackagePatterns) {
+    Get-ChildItem -LiteralPath $stagedSitePackages -Filter $pattern -Force -ErrorAction SilentlyContinue |
+        ForEach-Object { Remove-StagedPath $_.FullName }
+}
+
+# 严禁拷贝 pyvenv.cfg：存在它会让解释器把自身当成 venv 并向上回溯 home 路径。
+Get-ChildItem -LiteralPath $runtimePocRoot -Filter "pyvenv.cfg" -Recurse -Force -ErrorAction SilentlyContinue |
     ForEach-Object { Remove-StagedPath $_.FullName }
-Get-ChildItem -LiteralPath $stagedVenv -Directory -Filter "__pycache__" -Recurse -ErrorAction SilentlyContinue |
+
+# 统一清理字节码缓存，减小体积并避免陈旧 .pyc。
+Get-ChildItem -LiteralPath $stagedPythonDir -Directory -Filter "__pycache__" -Recurse -ErrorAction SilentlyContinue |
     Sort-Object FullName -Descending |
     ForEach-Object { Remove-StagedPath $_.FullName }
-Get-ChildItem -LiteralPath $stagedVenv -File -Filter "*.pyc" -Recurse -ErrorAction SilentlyContinue |
+Get-ChildItem -LiteralPath $stagedPythonDir -File -Filter "*.pyc" -Recurse -ErrorAction SilentlyContinue |
     Remove-Item -Force
+
+$stagedPython = Join-Path $stagedPythonDir "python.exe"
+Require-Path $stagedPython "Portable Python runtime assembly failed."
+
+# 自检前的环境护栏：不写字节码、不读用户 site-packages。
+$env:PYTHONDONTWRITEBYTECODE = "1"
+$env:PYTHONNOUSERSITE = "1"
+
+if (-not (Test-Path -Path (Join-Path $stagedPythonDir "python3*.dll"))) {
+    throw "Portable runtime is missing python3*.dll next to python.exe."
+}
+$strayPyvenvCfg = Get-ChildItem -LiteralPath $runtimePocRoot -Filter "pyvenv.cfg" -Recurse -Force -ErrorAction SilentlyContinue
+if ($strayPyvenvCfg) {
+    throw ("Staged runtime must not contain pyvenv.cfg: " + (($strayPyvenvCfg | ForEach-Object { $_.FullName }) -join "; "))
+}
+
+# 隐私自检：任何文本配置或源码文件不得包含当前用户目录路径，防止开发机环境泄露进安装包。
+$stagedUsername = $env:USERNAME
+if ($stagedUsername) {
+    $textExts = @(".cfg", ".pth", ".py", ".json", ".txt", ".ini")
+    $escapedUser = [regex]::Escape($stagedUsername)
+    $userPathPattern = "(?i)([\\/]|^)users[\\/]$escapedUser([\\/]|$)"
+    $leakedFiles = Get-ChildItem -LiteralPath $runtimePocRoot -Recurse -Force -File -ErrorAction SilentlyContinue |
+        Where-Object { $textExts -contains $_.Extension.ToLowerInvariant() } |
+        Where-Object {
+            $rawText = Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue
+            $null -ne $rawText -and $rawText -match $userPathPattern
+        }
+    if ($leakedFiles) {
+        $sample = (($leakedFiles | Select-Object -First 5 | ForEach-Object { $_.FullName }) -join "; ")
+        throw "Staged runtime contains machine user profile path in: $sample"
+    }
+}
 
 Push-Location -LiteralPath $runtimePocRoot
 try {
     $env:PYTHONIOENCODING = "utf-8"
-    & $stagedPython -X utf8 -c "import numpy, sounddevice, sherpa_onnx, pdfplumber; print('staged Python runtime imports: ok')"
+    & $stagedPython -B -X utf8 -c "import os, sys, ssl, sqlite3; assert os.path.normcase(sys.prefix) == os.path.normcase(sys.base_prefix); print('staged portable prefix: ok')"
+    if ($LASTEXITCODE -ne 0) { throw "Staged Python portable prefix/stdlib check failed." }
+    & $stagedPython -B -X utf8 -c "import numpy, sounddevice, sherpa_onnx, pdfplumber; print('staged Python runtime imports: ok')"
     if ($LASTEXITCODE -ne 0) { throw "Staged Python runtime import check failed." }
-    & $stagedPython -X utf8 -c "import config, speaker_me; assert config.SAMPLE_RATE == 16000; print('staged Python config/models: ok')"
+    & $stagedPython -B -X utf8 -c "import config, speaker_me; assert config.SAMPLE_RATE == 16000; print('staged Python config/models: ok')"
     if ($LASTEXITCODE -ne 0) { throw "Staged Python config/model path check failed." }
-    & $stagedPython -X utf8 -c "import desktop_bridge, generate_minutes, mic_stream, online_audio_stream, audio_dsp; print('staged meeting runtime imports: ok')"
+    & $stagedPython -B -X utf8 -c "import desktop_bridge, generate_minutes, mic_stream, online_audio_stream, audio_dsp; print('staged meeting runtime imports: ok')"
     if ($LASTEXITCODE -ne 0) { throw "Staged meeting runtime import check failed." }
-    $serviceStatusJson = & $stagedPython -X utf8 "service_check.py" "--status"
+    $serviceStatusJson = & $stagedPython -B -X utf8 "service_check.py" "--status"
     if ($LASTEXITCODE -ne 0) { throw "Staged service_check.py failed." }
     $serviceStatus = ($serviceStatusJson | Select-Object -Last 1 | ConvertFrom-Json)
     if (-not $serviceStatus.providers -or -not $serviceStatus.retrieval) {

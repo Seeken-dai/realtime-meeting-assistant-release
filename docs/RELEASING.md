@@ -1,6 +1,6 @@
 # 双仓库 Windows 发布流程
 
-最后核验：2026-09-04，正式版本 `v0.1.8`。给接手打包、同步和发布的 Agent 使用。
+流程整理：2026-09-07；当前版本见 `app/package.json`，已完成发布证据见文末索引。下方命令以 v0.1.8 示范，执行时统一替换为目标版本。
 
 ## 1. 先辨认仓库与授权范围
 
@@ -162,19 +162,13 @@ git status --short
 
 最终确认 latest 是本次版本、draft/prerelease 为 false，下载附件存在；两个仓库的远端提交与本地一致，工作区没有遗留的待提交发布改动。向用户提供正式 Release 链接、推送状态和敏感检查的真实范围。
 
-## 8. V0.1.8 已完成记录
+## 8. 已完成发布索引
 
-- 私有仓库发布提交：`2d3a6a3`；公开仓库发布提交：`2b51c01`。两个仓库的 `v0.1.8` 标签各自指向对应提交。
-- [正式 Release](https://github.com/Seeken-dai/realtime-meeting-assistant-release/releases/tag/v0.1.8)，2026-09-04 发布为 Latest。
-- 安装文件：`realtime-meeting-assistant-V0.1.8-x64.exe`，237,752,932 字节。
-- SHA-256：`67b98ac0f2af66c5b0f43ce1ae0d2ebe7902fad1afa1af12f85d3e29e96cc852`。
-- 29 项本地回归、5 项 DSP 测试、浏览器与隔离桌面验证通过；详细范围见 [验证记录](release/V0.1.8-验证记录.md)。
+以下为已有发布记录，本次文档整理未重新核验远端。安装文件大小、哈希和完整验证边界只维护在对应验证记录中。
 
-发布后的流程文档可以通过新提交更新 main；不移动正式标签，不重新打包或替换同版本安装包。本文在两个仓库保持一致，仓库专属入口和隐私边界分别维护。
+| 版本 | 发布日期 | 私有 / 公开提交 | 证据 |
+|---|---|---|---|
+| V0.1.8 | 2026-09-04 | `2d3a6a3` / `2b51c01` | [正式 Release](https://github.com/Seeken-dai/realtime-meeting-assistant-release/releases/tag/v0.1.8) · [验证记录](release/V0.1.8-验证记录.md) |
+| V0.1.9 | 2026-09-07 | `0ae00ff` / `6d67c76` | [正式 Release](https://github.com/Seeken-dai/realtime-meeting-assistant-release/releases/tag/v0.1.9) · [验证记录](release/V0.1.9-验证记录.md) |
 
-## 9. V0.1.9 已完成记录
-
-- 私有仓库发布提交：`0ae00ff`；公开仓库发布提交：`6d67c76`。两个仓库的 `v0.1.9` 标签各自指向对应提交。
-- [正式 Release](https://github.com/Seeken-dai/realtime-meeting-assistant-release/releases/tag/v0.1.9)，2026-09-07 发布为 Latest。
-- 安装文件：`realtime-meeting-assistant-V0.1.9-x64.exe`，237,768,690 字节；SHA-256：`f5158cb4dc1f9690a6cef83fa6fd2882a023ba88ab7c884fdf2825d1161bc96a`。
-- 33 项 M4 回归和 5 项 DSP 测试通过；安装程序解包后的 6,827 个文件与 `win-unpacked` 逐文件哈希一致。未静默安装，未执行可选 Playwright 包内 UI 烟测；详细范围见 [验证记录](release/V0.1.9-验证记录.md)。
+双仓同名版本标签各指向各自发布提交；V0.1.9 发布时已设为 Latest。发布后的文档整理使用后续提交，不移动正式标签、不替换同版本安装包。本文在两个仓库保持一致，仓库专属入口与隐私边界分别维护。

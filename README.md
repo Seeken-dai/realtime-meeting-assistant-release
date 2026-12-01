@@ -3,7 +3,7 @@
 维护者与 Agent：打包、同步或发布前请阅读 [发布流程](docs/RELEASING.md)。
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Release-v0.1.9-blue.svg" alt="Release v0.1.9">
+  <img src="https://img.shields.io/badge/Release-v0.1.10-blue.svg" alt="Release v0.1.10">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-green.svg" alt="Platform">
   <img src="https://img.shields.io/badge/Electron-43.2.0-indigo.svg" alt="Electron">
   <img src="https://img.shields.io/badge/Python-3.10%2B-yellow.svg" alt="Python">
@@ -28,7 +28,7 @@
 ### 2. ⚡ 本地声纹区分 + 低成本流式 ASR
 * **本地声纹识别「我/对方」**：无需向云厂商购买昂贵的实时声纹分离服务，通过本地 `sherpa-onnx` 提取声纹特征，1:1 高精度识别说话人身份，区分「本人发言」与「对方提问」。
 * **极速就绪预热**：会前静默预热 Python 运行时与专有名词 Vocabulary 缓存，实现秒级点击开会。
-* **多云 ASR 适配**：支持阿里云通义百炼实时识别（0.288 元/小时）、腾讯云、火山引擎豆包、讯飞实时转写等多渠道自由配置。
+* **多云 ASR 适配**：正式支持阿里云通义百炼实时识别（0.288 元/小时）与讯飞实时转写（标准版/大模型版）等渠道自由配置。
 
 ### 3. 🧠 实时智能话术与 RAG 知识检索
 * **毫秒级意图判断**：实时分析对方提问中的需求陷阱（如“免费改”、“要求实时同步”、“私有化接口对接”）。
@@ -50,7 +50,7 @@
 ```text
 麦克风 / 系统音频 ─┬─→ 本地声纹模块 (Sherpa-ONNX VAD + Embedding) ──┐
                   │                                                    ├─→ 时间戳对齐与发言归属
-                  └─→ 云端流式 ASR (阿里云 / 腾讯 / 讯飞 / 火山) ──────┘
+                  └─→ 云端流式 ASR (阿里云 / 讯飞) ────────────────────┘
                                           │
                                           ▼
                                 触发规则引擎与 RAG 检索
@@ -86,8 +86,8 @@
 ### 方式一：下载开箱即用的安装包 (Windows)
 
 访问 [Releases 页面](../../releases) 下载最新版本的安装程序：
-* `realtime-meeting-assistant-V0.1.9-x64.exe`
-* 本地构建产物位于 `release/V0.1.9/`，附 `SHA256SUMS.txt`，安装前可核对文件校验值。
+* `realtime-meeting-assistant-V0.1.10-x64.exe`
+* 本地构建产物位于 `release/V0.1.10/`，附 `SHA256SUMS.txt`，安装前可核对文件校验值。
 
 下载后直接双击安装，并在应用的【设置】页面填入你的大模型与 ASR API Key 即可使用。
 
@@ -129,7 +129,7 @@ npm run dev
 cd ..
 .\package.ps1
 ```
-打包产物将自动输出至 `release/V0.1.9/` 目录。
+打包产物将自动输出至 `release/V0.1.10/` 目录。
 
 ---
 
@@ -139,8 +139,8 @@ cd ..
 * 📐 [系统架构设计](docs/ARCHITECTURE.md)：双轨音频采集、桥接协议、说话人区分算法与状态机。
 * ❓ [常见问题解答 (FAQ)](docs/FAQ.md)：收音调优、云厂商计费比较、快捷键冲突。
 * 🔒 [隐私与数据安全说明](docs/PRIVACY.md)：本地安全存储机制与传输策略。
-* 🆕 [V0.1.9 发布说明](docs/release/V0.1.9-发布说明.md)：启动、保存、长会议和历史规模优化及验证范围。
-* 📜 [版本更新日志](CHANGELOG.md)：从 v0.1.0 到 v0.1.9 的完整演进历程。
+* 🆕 [V0.1.10 发布说明](docs/release/V0.1.10-发布说明.md)：凭据静态加密、可移植 Python 打包、音频同步与状态机修复及验证范围。
+* 📜 [版本更新日志](CHANGELOG.md)：从 v0.1.0 到 v0.1.10 的完整演进历程。
 
 ---
 

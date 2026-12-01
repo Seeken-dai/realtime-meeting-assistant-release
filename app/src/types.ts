@@ -351,8 +351,6 @@ export interface PersistedState {
   selectedDevice?: number;
   silenceSeconds: number;
   suggestionCount: number;
-  /** 历史配置遗留字段；新建会议时直接忽略，不再读取或写入 */
-  lastProjectId?: string | null;
   /** UI 选择的供应商（下场会议生效），空则用 config.py 默认 */
   asrProvider?: string;
   /** UI 选择的 ASR 模型名（如阿里云下可选 qwen-audio / fun-asr 等） */

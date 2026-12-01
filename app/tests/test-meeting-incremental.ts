@@ -14,7 +14,7 @@ assert.deepEqual(buildMeetingDelta(null, next).transcriptsUpsert.map((item) => i
 const edited: MeetingRecord = {
   ...next,
   transcript: [{ ...next.transcript[0], text: "edited" }],
-  batches: [{ id: "b", elapsed: 0, at: 3, suggestions: [] }],
+  batches: [{ id: "b", elapsed: 0, at: 3, hits: [], suggestions: [] }],
 };
 const delta = buildMeetingDelta(next, edited);
 assert.deepEqual(delta.transcriptsUpsert.map((item) => item.text), ["edited"]);

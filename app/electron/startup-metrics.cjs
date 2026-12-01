@@ -1,5 +1,6 @@
 const fs = require("node:fs/promises");
 const crypto = require("node:crypto");
+const path = require("node:path");
 
 const SAFE_DETAIL_KEYS = new Set([
   "localElapsedMs",
@@ -72,11 +73,20 @@ class StartupRun {
 
 function createJsonlWriter(target) {
   let queue = Promise.resolve();
+  let directoryReady = null;
   return {
     append(record) {
       queue = queue
         .catch(() => undefined)
-        .then(() => fs.appendFile(target, `${JSON.stringify(record)}\n`, "utf8"));
+        .then(() => {
+          // 首次写入前确保父目录存在（userData 目录可能尚未创建）。
+          if (!directoryReady) {
+            directoryReady = fs.mkdir(path.dirname(target), { recursive: true });
+          }
+          return directoryReady.then(() =>
+            fs.appendFile(target, `${JSON.stringify(record)}\n`, "utf8"),
+          );
+        });
       return queue;
     },
     flush() {

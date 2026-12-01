@@ -198,7 +198,13 @@ def embed_segments(extractor, segments):
 
 
 def cluster(vectors: np.ndarray, threshold: float) -> np.ndarray:
-    """average-linkage 余弦聚类，返回每段簇 id。"""
+    """average-linkage 余弦聚类，返回每段簇 id。
+
+    ⚠️ 合并时直接把被吸收簇 b 的整行整列置为 -inf，下一轮一次
+    np.argmax(sim) 就能找到全局最大相似对 —— 不要再退回
+    `np.where(alive[:, None] & alive[None, :], ...)` 那种每轮分配完整
+    N×N 临时矩阵的写法（大会议几千段时是纯浪费）。
+    """
     n = len(vectors)
     if n == 0:
         return np.empty(0, dtype=int)
@@ -207,19 +213,19 @@ def cluster(vectors: np.ndarray, threshold: float) -> np.ndarray:
     sim = (vectors @ vectors.T).astype(np.float64)
     np.fill_diagonal(sim, -np.inf)
     size = np.ones(n)
-    alive = np.ones(n, dtype=bool)
     members = {i: [i] for i in range(n)}
-    while alive.sum() > 1:
-        masked = np.where(alive[:, None] & alive[None, :], sim, -np.inf)
-        a, b = np.unravel_index(np.argmax(masked), masked.shape)
-        if masked[a, b] < threshold:
+    while True:
+        a, b = np.unravel_index(np.argmax(sim), sim.shape)
+        if sim[a, b] < threshold:
             break
         merged = (sim[a] * size[a] + sim[b] * size[b]) / (size[a] + size[b])
         sim[a, :] = merged
         sim[:, a] = merged
         sim[a, a] = -np.inf
+        # 被吸收的簇 b 整行整列封死，永不参与后续 argmax
+        sim[b, :] = -np.inf
+        sim[:, b] = -np.inf
         size[a] += size[b]
-        alive[b] = False
         members[a].extend(members.pop(b))
     labels = np.empty(n, dtype=int)
     for new_id, group in enumerate(members.values()):
@@ -236,8 +242,15 @@ def merge_small_clusters(
     min_segments: int = 3,
     min_seconds: float = 8.0,
     kept_times: Optional[List[Tuple[float, float]]] = None,
+    min_merge_similarity: float = 0.48,
 ) -> np.ndarray:
-    """把过小的簇并入余弦中心最接近的大簇。"""
+    """把过小的簇并入余弦中心最接近的大簇。
+
+    ⚠️ 最低相似度门槛：小簇与所有大簇质心的最大余弦相似度低于
+    ``min_merge_similarity`` 时保留为独立短簇，不强行吞并 ——
+    会议中只说了两句话的拍板人若被硬并进「我」或别人，
+    会后改派和归档就全错了。宁可多出一个短说话人。
+    """
     labels = np.array(labels, dtype=int).copy()
     if len(labels) == 0:
         return labels
@@ -279,9 +292,13 @@ def merge_small_clusters(
             small = [c for c in ids if c not in big]
         cents = {c: centroid(c) for c in ids}
         for s in small:
-            if s not in cents:
+            if s not in cents or not big:
                 continue
             target = max(big, key=lambda b: float(cents[s] @ cents[b]))
+            best_similarity = float(cents[s] @ cents[target])
+            if best_similarity < min_merge_similarity:
+                # 谁都不像它：保留独立短簇（如只拍板两句话的人）
+                continue
             labels[labels == s] = target
             changed = True
     # 重新压缩 id
@@ -298,26 +315,32 @@ def diarize(
     cluster_th: float = DEFAULT_CLUSTER_TH,
     min_cluster_segments: int = 3,
     min_cluster_seconds: float = 8.0,
+    min_merge_similarity: float = 0.48,
     spk_model: str = DEFAULT_SPK_MODEL,
     vad_model: str = DEFAULT_VAD_MODEL,
     num_threads: int = 2,
     expected_speaker_count: Optional[int] = None,
+    cache_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     t0 = time.time()
     samples = read_wav_mono16k(wav_path)
     duration = len(samples) / SAMPLE_RATE
 
+    # 只加载一次 CAM++：注册样本与会议段的嵌入复用同一个 extractor，
+    # 不要像旧实现那样建两次（模型加载要占好几百毫秒）。
     extractor = so.SpeakerEmbeddingExtractor(
         so.SpeakerEmbeddingExtractorConfig(model=spk_model, num_threads=num_threads)
     )
     me_manager = None
     enroll_segs = 0
     if enroll_wav:
-        extractor, me_manager, enroll_segs = enroll_from_wav(
+        _, me_manager, enroll_segs = enroll_from_wav(
             enroll_wav,
             spk_model=spk_model,
             vad_model=vad_model,
             num_threads=num_threads,
+            extractor=extractor,
+            cache_dir=cache_dir,
         )
 
     raw_segs = segment_speech(samples, vad_model)
@@ -353,6 +376,7 @@ def diarize(
         min_segments=min_cluster_segments,
         min_seconds=min_cluster_seconds,
         kept_times=kept,
+        min_merge_similarity=min_merge_similarity,
     )
     cluster_ids = sorted(set(int(c) for c in clabels))
 
@@ -588,6 +612,7 @@ def diarize_online(
     cluster_th: float = DEFAULT_CLUSTER_TH,
     min_cluster_segments: int = 3,
     min_cluster_seconds: float = 8.0,
+    min_merge_similarity: float = 0.48,
     spk_model: str = DEFAULT_SPK_MODEL,
     vad_model: str = DEFAULT_VAD_MODEL,
 ) -> Dict[str, Any]:
@@ -600,6 +625,7 @@ def diarize_online(
         cluster_th=cluster_th,
         min_cluster_segments=min_cluster_segments,
         min_cluster_seconds=min_cluster_seconds,
+        min_merge_similarity=min_merge_similarity,
         spk_model=spk_model,
         vad_model=vad_model,
     )
@@ -947,6 +973,18 @@ def main():
     ap.add_argument("--min-cluster-segments", type=int, default=3)
     ap.add_argument("--min-cluster-seconds", type=float, default=8.0)
     ap.add_argument(
+        "--min-merge-similarity",
+        dest="min_merge_similarity",
+        type=float,
+        default=0.48,
+        help="小簇并入大簇的最低质心余弦相似度；低于该值保留独立短簇",
+    )
+    ap.add_argument(
+        "--voiceprint-cache-dir",
+        dest="voiceprint_cache_dir",
+        help="注册特征缓存目录（复用会前注册生成的声纹特征缓存）",
+    )
+    ap.add_argument(
         "--no-split",
         action="store_true",
         help="只重新打标签，不按说话人边界切开过长的 final",
@@ -971,6 +1009,7 @@ def main():
                 cluster_th=args.cluster_th,
                 min_cluster_segments=args.min_cluster_segments,
                 min_cluster_seconds=args.min_cluster_seconds,
+                min_merge_similarity=args.min_merge_similarity,
                 spk_model=args.model,
                 vad_model=args.vad,
             )
@@ -982,8 +1021,10 @@ def main():
                 cluster_th=args.cluster_th,
                 min_cluster_segments=args.min_cluster_segments,
                 min_cluster_seconds=args.min_cluster_seconds,
+                min_merge_similarity=args.min_merge_similarity,
                 spk_model=args.model,
                 vad_model=args.vad,
+                cache_dir=getattr(args, "voiceprint_cache_dir", None),
             )
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))

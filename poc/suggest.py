@@ -712,6 +712,11 @@ def _try_recover_grounded(script: str, hit_texts: dict, available: dict):
     return evidence, [source_name]
 
 
+# 支持的全部文档后缀：规范化引用名时统一剥掉，否则用户导入 Word/PDF 后，
+# 模型输出无后缀文档名会被误判成"编造引用"而错误降级。
+_REF_SUFFIXES = (".md", ".txt", ".docx", ".pdf")
+
+
 def _norm_ref(name):
     """规范化文档名以便比对。
 
@@ -724,7 +729,12 @@ def _norm_ref(name):
     s = str(name).strip()
     for ch in "《》〈〉「」『』\"'“”‘’ ":
         s = s.replace(ch, "")
-    return s.lower().removesuffix(".md").removesuffix(".txt")
+    s = s.lower()
+    for suffix in _REF_SUFFIXES:
+        if s.endswith(suffix):
+            s = s[: -len(suffix)]
+            break
+    return s
 
 
 def _norm_evidence(value):
@@ -1039,10 +1049,21 @@ def _validate(suggestions, hits, forbidden=None, internal_nums=None):
     return out
 
 
+def _query_domain_terms(query):
+    """当前提问中真正有区分度的领域词（过滤停用词与口语泛词）。"""
+    return [term for term in _claim_domain_terms(str(query or "")) if term]
+
+
 def _postprocess_suggestions(suggestions, hits, query):
-    """校验后的确定性补救：抑制无原文 grounded，并在有原文时补一条可引用建议。"""
+    """校验后的确定性补救：抑制无原文 grounded，并在有原文时补一条可引用建议。
+
+    ⚠️ 不做任何测试题硬编码：领域词一律从当前 query 实时提取，
+    恢复引用只走 _try_recover_grounded 的通用校验（至少 2 个领域词真实
+    命中候选片段且通过 _claim_supported_by_evidence），查询词没命中时
+    绝不往无关片段里硬抠句子冒充依据。
+    """
     query = str(query or "")
-    hit_blob = "\n".join(str(h.get("text") or "") for h in hits)
+    hit_blob = _norm_evidence("\n".join(str(h.get("text") or "") for h in hits))
     available = {_norm_ref(h["source"]): h["source"] for h in hits}
     hit_texts = {}
     for hit in hits:
@@ -1050,67 +1071,50 @@ def _postprocess_suggestions(suggestions, hits, query):
         if key:
             hit_texts.setdefault(key, []).append(str(hit.get("text") or ""))
 
-    # 1) 客户问的冷门能力若知识库根本没写，禁止保留 grounded
-    rare_terms = ("区块链", "上链", "存证", "NFT", "元宇宙")
-    for term in rare_terms:
-        if term in query and term not in hit_blob:
-            for item in suggestions:
-                if item.get("type") == "grounded":
-                    item["type"] = "advisory"
-                    item["references"] = []
-                    item["evidence"] = []
-                    item["_reclassified"] = (
-                        f"知识库无「{term}」原文，取消有依据标记"
-                    )
+    query_terms = _query_domain_terms(query)
+    query_covered = [
+        term for term in query_terms if _norm_evidence(term) in hit_blob
+    ]
 
-    # 2) 已有可核片段但模型全是 clarify/advisory → 补一条 grounded
-    #    若问题点名知识库没有的能力（区块链等），禁止注入，否则会假 grounded
-    missing_rare = any(
-        term in query and term not in hit_blob for term in rare_terms
-    )
+    # 1) 提问中的领域词在候选片段里完全零命中 → 知识库未覆盖该话题，
+    #    任何 grounded 都缺乏当轮依据，取消标记（证据校验层已兜底，
+    #    这里是最后一道防线）。
+    if query_terms and not query_covered:
+        for item in suggestions:
+            if item.get("type") == "grounded":
+                item["type"] = "advisory"
+                item["references"] = []
+                item["evidence"] = []
+                item["_reclassified"] = (
+                    "知识库片段未覆盖提问的领域词，取消有依据标记"
+                )
+    else:
+        # 逐条核对：grounded 建议既要有通过校验的 evidence，
+        # 其能力断言的领域词也必须能在候选片段中找到落点。
+        # 复用 _claim_supported_by_evidence： incidental 的泛词重合不算数。
+        for item in suggestions:
+            if item.get("type") != "grounded":
+                continue
+            script = str(item.get("script") or "")
+            if item.get("evidence") and _claim_supported_by_evidence(
+                script, hit_blob
+            ):
+                continue
+            item["type"] = "advisory"
+            item["references"] = []
+            item["evidence"] = []
+            item["_reclassified"] = (
+                "建议领域词与候选片段无重合，取消有依据标记"
+            )
+
+    # 2) 已有可核片段但模型全是 clarify/advisory → 仅在 query 的领域词
+    #    真实命中候选片段（≥2 个且通过证据校验）时补一条保守的资料引用。
     has_grounded = any(
         item.get("type") == "grounded" and item.get("evidence")
         for item in suggestions
     )
-    if hits and not has_grounded and not missing_rare:
+    if hits and not has_grounded:
         recovered = _try_recover_grounded(query, hit_texts, available)
-        # 对「审批/接口」类问题，用命中片段造一句保守复述
-        if not recovered:
-            preferred_keys = (
-                "条件分支",
-                "定制开发",
-                "不支持",
-                "三级",
-                "REST",
-                "Webhook",
-                "接口",
-            )
-            ranked_hits = sorted(
-                hits,
-                key=lambda h: sum(
-                    1 for key in preferred_keys if key in str(h.get("text") or "")
-                ),
-                reverse=True,
-            )
-            for hit in ranked_hits:
-                text = str(hit.get("text") or "")
-                if not any(key in text for key in preferred_keys):
-                    continue
-                domain = _claim_domain_terms(query + " " + text[:120])
-                # 优先抽取含边界词的句子
-                for prefer in ("条件分支", "定制", "不支持", "Webhook", "REST", "三级"):
-                    if prefer in text:
-                        domain = [prefer] + [d for d in domain if d != prefer]
-                        break
-                quote = _pick_quote_from_text(
-                    text, domain or ["审批", "接口", "定制", "分支"]
-                )
-                if quote and 8 <= len(_norm_evidence(quote)) <= 160:
-                    recovered = (
-                        [{"source": hit["source"], "quote": quote}],
-                        [hit["source"]],
-                    )
-                    break
         if recovered:
             evidence, refs = recovered
             quote = evidence[0]["quote"]

@@ -81,6 +81,64 @@ def test_docx_pdf_extraction_and_search():
         assert pdf_hits and pdf_hits[0]["source"] == "guide.pdf"
 
 
+def test_max_chars_short_circuits_extraction():
+    """max_chars > 0 时提前短路：探活不必把整本扫描件 OCR 完。"""
+    with tempfile.TemporaryDirectory(prefix="meeting-doc-maxchars-") as root:
+        docx_path = os.path.join(root, "product.docx")
+        pdf_path = os.path.join(root, "guide.pdf")
+        _make_docx(docx_path)
+        _make_pdf(pdf_path)
+
+        docx_full = extract_document(docx_path)
+        docx_probe = extract_document(docx_path, max_chars=1)
+        assert 0 < len(docx_probe["text"]) < len(docx_full["text"])
+        assert "Delivery" not in docx_probe["text"]
+
+        pdf_full = extract_document(pdf_path)
+        assert "## 第 2 页" in pdf_full["text"]
+        pdf_probe = extract_document(pdf_path, max_chars=1)
+        assert 0 < len(pdf_probe["text"]) < len(pdf_full["text"])
+        assert "## 第 2 页" not in pdf_probe["text"]
+
+        # max_chars=0 保持完整提取
+        assert extract_document(docx_path, max_chars=0)["text"] == docx_full["text"]
+
+
+def test_pdf_with_weak_cover_page_still_recognized():
+    """带少量封面文字的扫描件：不能因总字数达标就漏识后面整本。"""
+    with tempfile.TemporaryDirectory(prefix="meeting-doc-cover-") as root:
+        pdf_path = os.path.join(root, "cover.pdf")
+        pdf = canvas.Canvas(pdf_path)
+        # 第 1 页只有 2 个字符的"封面"（旧逻辑整本字数 < 15 会触发整本 OCR，
+        # 但旧逻辑总字数达标时会直接跳过弱页 —— 这里按页判定）
+        pdf.setFont("Helvetica", 11)
+        pdf.drawString(72, 760, "OK")
+        pdf.showPage()
+        # 第 2 页整页无文字
+        pdf.rect(72, 650, 300, 100, fill=1)
+        pdf.save()
+
+        try:
+            result = extract_document(pdf_path)
+            assert "## 第 1 页" in result["text"]
+        except DocumentExtractionError as exc:
+            # 未安装 OCR 依赖时必须给出明确错误，而不是静默返回半本
+            assert "OCR" in str(exc)
+
+
+def test_docx_max_chars_stops_before_tables():
+    with tempfile.TemporaryDirectory(prefix="meeting-doc-probe-") as root:
+        docx_path = os.path.join(root, "tiny.docx")
+        _make_docx(docx_path)
+        probe = extract_document(docx_path, max_chars=1)
+        # 短路后只应包含第一个块，不该把整本表格都拼出来
+        assert probe["text"].strip().startswith("# Product boundaries")
+        assert "| Item | Policy |" not in probe["text"]
+
+
 if __name__ == "__main__":
     test_docx_pdf_extraction_and_search()
-    print("ok: docx/pdf extraction + scanned PDF rejection + local retrieval")
+    test_max_chars_short_circuits_extraction()
+    test_pdf_with_weak_cover_page_still_recognized()
+    test_docx_max_chars_stops_before_tables()
+    print("ok: docx/pdf extraction + max_chars short-circuit + scanned PDF rejection")

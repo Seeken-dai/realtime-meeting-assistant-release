@@ -7,10 +7,12 @@ const {
   deleteMeetingRecords,
   loadMeetingRecord,
   saveMeetingRecord,
+  saveMeetingDelta,
   attachMeetingAudio,
   attachMeetingHotwords,
   attachMeetingError,
   clearMeetingError,
+  isBenignAsrShutdownError,
   listGlossaryTerms,
   saveGlossaryTerm,
   deleteGlossaryTerm,
@@ -206,6 +208,28 @@ const staleSnapshot = saveMeetingRecord(dbPath, {
 assert.equal(staleSnapshot.minutes.content, loaded.minutes.content);
 assert.equal(staleSnapshot.audioSeconds, 10);
 assert.equal(loadMeetingRecord(dbPath, "meeting-playback-test").minutes.content, loaded.minutes.content);
+saveMeetingDelta(dbPath, {
+  meeting: {
+    id: "meeting-playback-test",
+    title: "playback timing",
+    startedAt,
+    endedAt: startedAt + 10_000,
+    status: "completed",
+    meetingMode: "online",
+    audioPath: loaded.audioPath,
+    audioSeconds: 0,
+  },
+  transcriptsUpsert: [],
+  transcriptDeleteIds: [],
+  batchesUpsert: [],
+  batchDeleteIds: [],
+  speakersUpsert: [],
+  speakerDeleteIds: [],
+});
+assert.equal(
+  loadMeetingRecord(dbPath, "meeting-playback-test").audioSeconds,
+  10,
+);
 assert.deepEqual(loaded.batches[0].suggestions[0].evidence, [
   {
     source: "产品能力.md",
@@ -338,6 +362,15 @@ assert.equal(
 assert.equal(loadMeetingRecord(dbPath, "meeting-audio-recovery").lastError, undefined);
 assert.equal(
   attachMeetingError(dbPath, "meeting-audio-recovery", {
+    stage: "bridge",
+    message: "aiohttp.client_exceptions.ClientConnectionResetError: Cannot write to closing transport",
+    at: startedAt + 14_500,
+  }).updated,
+  true,
+);
+assert.equal(loadMeetingRecord(dbPath, "meeting-audio-recovery").lastError, undefined);
+assert.equal(
+  attachMeetingError(dbPath, "meeting-audio-recovery", {
     stage: "final",
     message: "会议纪要服务请求超时",
     at: startedAt + 15_000,
@@ -346,6 +379,39 @@ assert.equal(
 );
 assert.equal(
   clearMeetingError(dbPath, "meeting-audio-recovery", ["minutes", "facts", "final"]).updated,
+  true,
+);
+assert.equal(loadMeetingRecord(dbPath, "meeting-audio-recovery").lastError, undefined);
+// ── 良性告警 + 真实 Traceback 绝不能被整条判定为良性（逐行校验）──
+const mixedShutdownError =
+  "[sounddevice] 状态告警: 设备暂时不可用\n" +
+  "Traceback (most recent call last):\n" +
+  '  File "desktop_bridge.py", line 1, in <module>\n' +
+  "RuntimeError: bridge crashed";
+assert.equal(
+  isBenignAsrShutdownError(
+    { stage: "bridge", message: mixedShutdownError },
+    "completed",
+  ),
+  false,
+  "benign warning lines mixed with a real traceback must not be exempted",
+);
+assert.equal(
+  attachMeetingError(dbPath, "meeting-audio-recovery", {
+    stage: "bridge",
+    message: mixedShutdownError,
+    at: startedAt + 16_000,
+  }).updated,
+  true,
+);
+const mixedErrorRecord = loadMeetingRecord(dbPath, "meeting-audio-recovery");
+assert.ok(
+  mixedErrorRecord.lastError,
+  "benign warning + real traceback must survive as a persisted error",
+);
+assert.match(mixedErrorRecord.lastError.message, /RuntimeError: bridge crashed/);
+assert.equal(
+  clearMeetingError(dbPath, "meeting-audio-recovery", ["bridge"]).updated,
   true,
 );
 assert.equal(loadMeetingRecord(dbPath, "meeting-audio-recovery").lastError, undefined);
@@ -404,19 +470,19 @@ assert.equal(loadMeetingRecord(dbPath, "meeting-review-test").runtimeConfig.mode
 assert.equal(deleteMeetingRecords(dbPath, ["meeting-review-test"]).deleted, 1);
 
 // ── 专有名词：通用 + 项目，开会合并时项目覆盖通用 ──
-const generalA = saveGlossaryTerm(dbPath, { term: "三快", weight: 3 });
+const generalA = saveGlossaryTerm(dbPath, { term: "智造云", weight: 3 });
 const generalB = saveGlossaryTerm(dbPath, { term: "Webhook", weight: 4 });
 assert.equal(listGlossaryTerms(dbPath, "general").length, 2);
 const project = saveProject(dbPath, { name: "名词库项目" });
 const projectTerm = saveGlossaryTerm(dbPath, {
-  term: "三快",
+  term: "智造云",
   weight: 5,
   projectId: project.id,
 });
 assert.equal(listGlossaryTerms(dbPath, project.id).length, 1);
 const merged = listGlossaryTermsForMeeting(dbPath, project.id);
 assert.equal(merged.length, 2);
-const sankuai = merged.find((item) => item.term === "三快");
+const sankuai = merged.find((item) => item.term === "智造云");
 assert.equal(sankuai.weight, 5);
 assert.equal(sankuai.scope, "project");
 assert.equal(merged.find((item) => item.term === "Webhook").scope, "general");
@@ -500,6 +566,71 @@ assert.notEqual(loadedDuplicate.transcript[0].id, loadedDuplicate.transcript[1].
 assert.equal(loadedDuplicate.batches.length, 2);
 assert.notEqual(loadedDuplicate.batches[0].id, loadedDuplicate.batches[1].id);
 assert.equal(loadedDuplicate.speakers.length, 1);
+
+// ── runtimeConfig（asrModel / responseTone / customTonePrompt）跨保存链路完整保留 ──
+const toneRecordId = "meeting-tone-test";
+saveMeetingRecord(dbPath, {
+  id: toneRecordId,
+  title: "语气与模型保留",
+  startedAt,
+  status: "completed",
+  scene: "general",
+  runtimeConfig: {
+    provider: "zhipu",
+    model: "glm-test",
+    asrProvider: "aliyun",
+    asrModel: "paraformer-v3",
+    asrLang: "zh",
+    responseTone: "challenger",
+    customTonePrompt: "语气克制但敢于追问",
+    timeoutSeconds: 12,
+    suggestionCount: 3,
+    silenceSeconds: 3,
+    glossaryStatus: "loaded",
+    glossaryCount: 1,
+  },
+  transcript: [],
+  batches: [],
+});
+const toneLoaded = loadMeetingRecord(dbPath, toneRecordId);
+assert.equal(toneLoaded.runtimeConfig.asrModel, "paraformer-v3");
+assert.equal(toneLoaded.responseTone, "challenger");
+assert.equal(toneLoaded.customTonePrompt, "语气克制但敢于追问");
+assert.equal(toneLoaded.runtimeConfig.responseTone, "challenger");
+
+// 增量保存（切换语气）后同样不能丢
+saveMeetingDelta(dbPath, {
+  meeting: {
+    id: toneRecordId,
+    title: "语气与模型保留",
+    startedAt,
+    status: "completed",
+    scene: "general",
+    runtimeConfig: {
+      provider: "zhipu",
+      model: "glm-test",
+      asrProvider: "aliyun",
+      asrModel: "paraformer-v3",
+      asrLang: "zh",
+      responseTone: "business",
+      customTonePrompt: "改为商务语气",
+      timeoutSeconds: 12,
+      suggestionCount: 3,
+      silenceSeconds: 3,
+      glossaryStatus: "loaded",
+      glossaryCount: 1,
+    },
+  },
+  transcriptsUpsert: [],
+  transcriptDeleteIds: [],
+  batchesUpsert: [],
+  batchDeleteIds: [],
+});
+const toneAfterDelta = loadMeetingRecord(dbPath, toneRecordId);
+assert.equal(toneAfterDelta.responseTone, "business");
+assert.equal(toneAfterDelta.customTonePrompt, "改为商务语气");
+assert.equal(toneAfterDelta.runtimeConfig.asrModel, "paraformer-v3");
+assert.equal(deleteMeetingRecords(dbPath, [toneRecordId]).deleted, 1);
 
 console.log(
   "ok: meeting store migration + transcript versions + suggestion context + evidence + cascade delete + glossary + conflict resilience",

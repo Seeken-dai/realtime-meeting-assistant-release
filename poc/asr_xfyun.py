@@ -17,7 +17,6 @@ import base64
 import hashlib
 import hmac
 import json
-import ssl
 import threading
 import time
 from urllib.parse import quote
@@ -29,6 +28,14 @@ from base import ASRBase
 _HOST = "rtasr.xfyun.cn"
 _BASE = f"wss://{_HOST}/v1/ws"
 _MAX_RECONNECT = 8      # 指数退避后累计约 2 分钟，超过则判定为长时间断网
+
+# TLS 证书校验：优先用 certifi 的 CA 包，缺包时回退系统默认验证。
+# ⚠️ 绝不允许 CERT_NONE —— 那会关掉证书校验，转写音频在中间人攻击下可被窃听。
+try:
+    import certifi
+    _SSL_OPTIONS = {"ca_certs": certifi.where()}
+except ImportError:  # pragma: no cover - 依赖安装完整时不可达
+    _SSL_OPTIONS = {}
 
 # 常见错误码的排查提示（官方：10105 = illegal access）
 _ERROR_HINTS = {
@@ -105,7 +112,7 @@ class XfyunASR(ASRBase):
     def start(self, on_result):
         self._on_result = on_result
         self._ws = websocket.create_connection(
-            self._build_url(), sslopt={"cert_reqs": ssl.CERT_NONE}
+            self._build_url(), sslopt=dict(_SSL_OPTIONS)
         )
         # 握手响应
         handshake = json.loads(self._ws.recv())
@@ -163,7 +170,7 @@ class XfyunASR(ASRBase):
                 break
             try:
                 ws = websocket.create_connection(
-                    self._build_url(), sslopt={"cert_reqs": ssl.CERT_NONE},
+                    self._build_url(), sslopt=dict(_SSL_OPTIONS),
                     timeout=10)
                 handshake = json.loads(ws.recv())
                 if not self._handshake_ok(handshake):

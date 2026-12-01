@@ -1,57 +1,55 @@
 {
   "title": "G6 阿里热词真实召回 — 示例目标词",
   "asr_provider": "aliyun",
-  "description": "短会口播脚本专用。复制为本场 targets 后按实际词表改 expected_mentions。不要提交含客户真名的词表。",
+  "description": "短会口播脚本专用。复制为本场 targets 后按实际词表改 expected_mentions。不要提交含客户真名或内部项目代号的词表。",
   "pass_rule": "required 专名全部至少命中 1 次；term_recall 默认阈值 100%",
   "spoken_script_zh": [
-    "今天对齐一下蓝凌三快相关的交付节奏。",
-    "EKP 基座和 MK 合同这边的边界要说清楚。",
-    "非三快、非创新的事项先记到其他队列。",
-    "蓝凌侧接口人、EKP 环境、MK 报价器三块分别谁跟。",
-    "请再复述一遍关键词：三快、蓝凌、EKP、MK。"
+    "今天对齐一下智造云项目的交付节奏。",
+    "ERP 基座和 MES 系统这边的边界要说清楚。",
+    "非智造云、非创新的事项先记到其他队列。",
+    "智造云侧接口人、ERP 环境、MES 报表三块分别谁跟。",
+    "SSO 单点登录的对接人下周再确认一次。",
+    "请再复述一遍关键词：智造云、ERP、MES、SSO。"
   ],
   "terms": [
     {
-      "id": "sankuai",
-      "text": "三快",
+      "id": "zhizaoyun",
+      "text": "智造云",
       "weight": 5,
       "expected_mentions": 3,
       "required": true,
       "aliases": []
     },
     {
-      "id": "lanling",
-      "text": "蓝凌",
+      "id": "erp",
+      "text": "ERP",
       "weight": 5,
-      "expected_mentions": 2,
-      "required": true,
-      "aliases": []
-    },
-    {
-      "id": "ekp",
-      "text": "EKP",
-      "weight": 5,
-      "expected_mentions": 2,
+      "expected_mentions": 3,
       "required": true,
       "aliases": [
-        "ekp",
-        "1KP",
-        "1kp",
-        "1 kp",
-        "一KP",
-        "一kp",
-        "一KB",
-        "1KB"
+        "erp",
+        "1RP",
+        "1rp",
+        "一RP",
+        "一rp"
       ],
-      "note": "阿里中文流式常把 EKP 听成 1KP/一KP；严格门禁可只看 text=EKP，诊断可开 aliases"
+      "note": "阿里中文流式常把 ERP 听成 1RP/一RP；严格门禁可只看 text=ERP，诊断可开 aliases"
     },
     {
-      "id": "mk",
-      "text": "MK",
+      "id": "mes",
+      "text": "MES",
       "weight": 5,
-      "expected_mentions": 3,
+      "expected_mentions": 2,
       "required": true,
-      "aliases": ["mk", "MK合同"]
+      "aliases": ["mes", "MES系统"]
+    },
+    {
+      "id": "sso",
+      "text": "SSO",
+      "weight": 5,
+      "expected_mentions": 2,
+      "required": true,
+      "aliases": ["sso", "单点登录"]
     }
   ]
 }

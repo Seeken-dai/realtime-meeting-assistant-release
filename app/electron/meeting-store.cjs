@@ -20,6 +20,8 @@ function getDatabase(databasePath) {
   database.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
+    PRAGMA synchronous = NORMAL;
+    PRAGMA busy_timeout = 5000;
 
     CREATE TABLE IF NOT EXISTS meetings (
       id TEXT PRIMARY KEY,
@@ -29,10 +31,6 @@ function getDatabase(databasePath) {
        status TEXT NOT NULL,
        scene TEXT,
        runtime_config_json TEXT,
-       review_status TEXT,
-       review_generated_at INTEGER,
-       review_enhanced_at INTEGER,
-       review_message TEXT,
        meeting_mode TEXT,
        transcript_mode TEXT,
        transcript_versions_json TEXT,
@@ -164,6 +162,8 @@ function getDatabase(databasePath) {
       ON suggestion_batches(meeting_id, at DESC);
     CREATE INDEX IF NOT EXISTS idx_documents_project
       ON documents(project_id);
+    CREATE INDEX IF NOT EXISTS idx_project_documents_doc
+      ON project_documents(document_id);
 
     -- 专有名词 / ASR 热词。project_id IS NULL = 通用词库；否则绑定到项目。
     -- 开会时合并「通用 + 本场项目」后传给阿里 vocabulary。
@@ -182,6 +182,9 @@ function getDatabase(databasePath) {
     CREATE INDEX IF NOT EXISTS idx_glossary_project
       ON glossary_terms(project_id);
 
+    -- ⚠️ 废弃表：新代码不再读写 meeting_memory_items / meeting_glossary_candidates。
+    -- 仍然创建是为了兼容依赖“旧库结构仍存在”的存量校验（tests/test-meeting-notes.cjs
+    -- 会在新库上模拟旧数据并断言旧表原样保留）；彻底删除需先迁移该测试。
     CREATE TABLE IF NOT EXISTS meeting_memory_items (
       meeting_id TEXT NOT NULL,
       id TEXT NOT NULL,
@@ -241,18 +244,6 @@ function getDatabase(databasePath) {
     if (!columns.some((c) => c.name === name)) {
       database.exec(`ALTER TABLE meetings ADD COLUMN ${name} ${definition}`);
     }
-  }
-  if (!columns.some((c) => c.name === "review_status")) {
-    database.exec("ALTER TABLE meetings ADD COLUMN review_status TEXT");
-  }
-  if (!columns.some((c) => c.name === "review_generated_at")) {
-    database.exec("ALTER TABLE meetings ADD COLUMN review_generated_at INTEGER");
-  }
-  if (!columns.some((c) => c.name === "review_enhanced_at")) {
-    database.exec("ALTER TABLE meetings ADD COLUMN review_enhanced_at INTEGER");
-  }
-  if (!columns.some((c) => c.name === "review_message")) {
-    database.exec("ALTER TABLE meetings ADD COLUMN review_message TEXT");
   }
   if (!columns.some((c) => c.name === "meeting_mode")) {
     database.exec("ALTER TABLE meetings ADD COLUMN meeting_mode TEXT");
@@ -366,16 +357,98 @@ function positiveAudioSeconds(value) {
   return Number.isFinite(seconds) && seconds > 0 ? seconds : null;
 }
 
+const RESPONSE_TONES = ["direct", "business", "challenger", "collaborative", "custom"];
+
+/** runtimeConfig / lastError 的枚举与字段清洗，saveMeetingRecord 与
+ *  saveMeetingDelta 共用，保证两条写入路径落库内容一致。 */
+function sanitizeRuntimeConfig(rawRuntime) {
+  if (!rawRuntime || typeof rawRuntime !== "object") return null;
+  const responseTone = RESPONSE_TONES.includes(rawRuntime.responseTone)
+    ? String(rawRuntime.responseTone)
+    : undefined;
+  const customTonePrompt =
+    rawRuntime.customTonePrompt != null &&
+    String(rawRuntime.customTonePrompt).trim() !== ""
+      ? String(rawRuntime.customTonePrompt).slice(0, 2000)
+      : undefined;
+  return {
+    provider: String(rawRuntime.provider || ""),
+    model: String(rawRuntime.model || ""),
+    asrProvider: String(rawRuntime.asrProvider || ""),
+    // 模型名与应答语气此前没有落库，切换后回看历史会显示成默认值；必须保留。
+    asrModel: String(rawRuntime.asrModel || ""),
+    asrLang: String(rawRuntime.asrLang || "zh_en"),
+    timeoutSeconds: Number(rawRuntime.timeoutSeconds || 12),
+    suggestionCount: Number(rawRuntime.suggestionCount || 3),
+    silenceSeconds: Number(rawRuntime.silenceSeconds || 3),
+    glossaryStatus: String(rawRuntime.glossaryStatus || "unknown"),
+    glossaryCount: Math.max(0, Number(rawRuntime.glossaryCount || 0)),
+    ...(responseTone ? { responseTone } : {}),
+    ...(customTonePrompt ? { customTonePrompt } : {}),
+  };
+}
+
+function sanitizeLastError(rawLastError, status) {
+  if (!rawLastError?.message) return null;
+  let lastError = {
+    stage: String(rawLastError.stage || "meeting").slice(0, 80),
+    message: String(rawLastError.message).slice(0, 500),
+    at: Number.isFinite(Number(rawLastError.at))
+      ? Number(rawLastError.at)
+      : Date.now(),
+  };
+  for (const key of ["provider", "model", "kind", "timeoutStage", "cause"]) {
+    if (rawLastError[key] == null || String(rawLastError[key]).trim() === "") {
+      continue;
+    }
+    lastError[key] = String(rawLastError[key]).slice(0, 160);
+  }
+  for (const key of ["attempts", "timeoutSeconds"]) {
+    if (
+      rawLastError[key] == null ||
+      !Number.isFinite(Number(rawLastError[key]))
+    ) {
+      continue;
+    }
+    lastError[key] = Number(rawLastError[key]);
+  }
+  if (rawLastError.retryable != null) {
+    lastError.retryable = Boolean(rawLastError.retryable);
+  }
+  if (isBenignAsrShutdownError(lastError, status)) return null;
+  return lastError;
+}
+
+/**
+ * 单条已落库的错误是否属于良性 ASR 关闭告警。
+ * 逐行严格校验：消息里任何一行不是已知良性关闭告警（如夹带 Traceback 或
+ * 其它未知异常）就整条不算良性，绝不能因为会议中前期出现过一次良性告警
+ * 就吞掉真正的崩溃信息。
+ */
 function isBenignAsrShutdownError(error, meetingStatus) {
   if (meetingStatus !== "completed") return false;
   const stage = String(error?.stage || "");
-  const message = String(error?.message || "")
-    .replace(/\s+/g, " ")
-    .trim();
-  return (
-    (stage === "bridge" || stage === "asr_stop") &&
-    /^\[(?:阿里云|讯飞|火山引擎|腾讯云)\]\s*连接已关闭[。.]?$/.test(message)
-  );
+  const lines = String(error?.message || "")
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  if (!lines.length) return false;
+  // 真实异常痕迹绝不豁免（Traceback / 源文件帧 / raise）。
+  if (/Traceback|\bFile \"|\braise /i.test(String(error?.message || ""))) {
+    return false;
+  }
+  for (const line of lines) {
+    const benign =
+      (stage === "bridge" || stage === "asr_stop") &&
+      (/^\[(?:阿里云|讯飞|火山引擎|腾讯云)\]\s*连接已关闭[。.]?$/.test(line) ||
+        /^(?:[A-Za-z_][\w.]*\.)?ClientConnectionResetError:\s*Cannot write to closing transport$/i.test(
+          line,
+        )) ||
+      (stage === "bridge" &&
+        /^\[(?:mic|system|sounddevice)\]\s*状态告警:/.test(line));
+    if (!benign) return false;
+  }
+  return true;
 }
 
 // ── 项目 ──────────────────────────────────────────────
@@ -807,6 +880,20 @@ function loadMeetingDocuments(databasePath, meetingId) {
     .map((row) => ({ id: row.document_id, name: row.name, path: row.path }));
 }
 
+/** 知识库登记 + 历史会议快照中出现过的全部本地文档路径。
+ *  documents:preview 的白名单数据源：只放行这两类文件。 */
+function listRegisteredDocumentPaths(databasePath) {
+  const db = getDatabase(databasePath);
+  return db
+    .prepare(`
+      SELECT path FROM documents
+      UNION ALL
+      SELECT path FROM meeting_documents
+    `)
+    .all()
+    .map((row) => String(row.path || ""));
+}
+
 function normalizeRecord(record) {
   assertRecordId(record?.id);
   const scene = ["general", "sales", "requirements"].includes(record.scene)
@@ -815,19 +902,7 @@ function normalizeRecord(record) {
   const rawRuntime = record.runtimeConfig && typeof record.runtimeConfig === "object"
     ? record.runtimeConfig
     : null;
-  const runtimeConfig = rawRuntime
-    ? {
-        provider: String(rawRuntime.provider || ""),
-        model: String(rawRuntime.model || ""),
-        asrProvider: String(rawRuntime.asrProvider || ""),
-        asrLang: String(rawRuntime.asrLang || "zh_en"),
-        timeoutSeconds: Number(rawRuntime.timeoutSeconds || 12),
-        suggestionCount: Number(rawRuntime.suggestionCount || 3),
-        silenceSeconds: Number(rawRuntime.silenceSeconds || 3),
-        glossaryStatus: String(rawRuntime.glossaryStatus || "unknown"),
-        glossaryCount: Math.max(0, Number(rawRuntime.glossaryCount || 0)),
-      }
-    : null;
+  const runtimeConfig = sanitizeRuntimeConfig(rawRuntime);
   const transcriptVersion =
     record.transcriptVersion === "offline" ? "offline" : "realtime";
   const transcriptVersions =
@@ -861,37 +936,7 @@ function normalizeRecord(record) {
     record.lastError && typeof record.lastError === "object"
       ? record.lastError
       : null;
-  let lastError = null;
-  if (rawLastError?.message) {
-    lastError = {
-      stage: String(rawLastError.stage || "meeting").slice(0, 80),
-      message: String(rawLastError.message).slice(0, 500),
-      at: Number.isFinite(Number(rawLastError.at))
-        ? Number(rawLastError.at)
-        : Date.now(),
-    };
-    for (const key of ["provider", "model", "kind", "timeoutStage", "cause"]) {
-      if (rawLastError[key] == null || String(rawLastError[key]).trim() === "") {
-        continue;
-      }
-      lastError[key] = String(rawLastError[key]).slice(0, 160);
-    }
-    for (const key of ["attempts", "timeoutSeconds"]) {
-      if (
-        rawLastError[key] == null ||
-        !Number.isFinite(Number(rawLastError[key]))
-      ) {
-        continue;
-      }
-      lastError[key] = Number(rawLastError[key]);
-    }
-    if (rawLastError.retryable != null) {
-      lastError.retryable = Boolean(rawLastError.retryable);
-    }
-    if (isBenignAsrShutdownError(lastError, record.status)) {
-      lastError = null;
-    }
-  }
+  const lastError = sanitizeLastError(rawLastError, record.status);
   const normalizeContext = (context) => {
     if (!context || typeof context !== "object") return null;
     const toNumber = (value) => {
@@ -1244,6 +1289,18 @@ function saveMeetingDelta(databasePath, delta) {
   try {
     const exists = db.prepare("SELECT 1 AS ok FROM meetings WHERE id = ?").get(String(meeting.id));
     if (!exists) throw new Error(`会议不存在，无法增量保存：${meeting.id}`);
+    // 与整场保存共用同一套枚举/错误字段清洗，避免增量路径绕过校验落脏数据。
+    const sanitizedRuntime = sanitizeRuntimeConfig(
+      meeting.runtimeConfig && typeof meeting.runtimeConfig === "object"
+        ? meeting.runtimeConfig
+        : null,
+    );
+    const sanitizedError = sanitizeLastError(
+      meeting.lastError && typeof meeting.lastError === "object"
+        ? meeting.lastError
+        : null,
+      meeting.status,
+    );
     db.prepare(`
       UPDATE meetings SET
         title = ?, started_at = ?, ended_at = COALESCE(?, ended_at), status = ?,
@@ -1263,22 +1320,26 @@ function saveMeetingDelta(databasePath, delta) {
       String(meeting.title || "未命名会议"),
       Number(meeting.startedAt || Date.now()),
       meeting.endedAt ?? null,
-      String(meeting.status || "active"),
-      meeting.scene || null,
-      meeting.runtimeConfig ? JSON.stringify(meeting.runtimeConfig) : null,
+      ["completed", "interrupted", "active"].includes(meeting.status)
+        ? meeting.status
+        : "active",
+      ["general", "sales", "requirements"].includes(meeting.scene)
+        ? meeting.scene
+        : null,
+      sanitizedRuntime ? JSON.stringify(sanitizedRuntime) : null,
       meeting.meetingMode || null,
       meeting.projectId || null,
       meeting.audioPath || null,
-      meeting.audioSeconds ?? null,
+      positiveAudioSeconds(meeting.audioSeconds),
       meeting.micAudioPath || null,
-      meeting.micAudioSeconds ?? null,
+      positiveAudioSeconds(meeting.micAudioSeconds),
       meeting.systemAudioPath || null,
-      meeting.systemAudioSeconds ?? null,
+      positiveAudioSeconds(meeting.systemAudioSeconds),
       meeting.hotwords?.status || null,
       meeting.hotwords?.count ?? null,
       meeting.hotwords?.vocabularyId || null,
       meeting.hotwords?.reason || null,
-      meeting.lastError ? JSON.stringify(meeting.lastError) : null,
+      sanitizedError ? JSON.stringify(sanitizedError) : null,
       Date.now(),
       String(meeting.id),
     );
@@ -1539,40 +1600,50 @@ function loadMeetingRecord(databasePath, id) {
       SELECT id, elapsed, at, hits_json, error_json, context_json, runtime_json
       FROM suggestion_batches WHERE meeting_id = ? ORDER BY at DESC
     `)
-    .all(id)
-    .map((batch) => ({
-      id: batch.id,
-      elapsed: Number(batch.elapsed),
-      at: Number(batch.at),
-      hits: JSON.parse(batch.hits_json || "[]"),
-      parseError: batch.error_json ? JSON.parse(batch.error_json) : undefined,
-      context: batch.context_json ? JSON.parse(batch.context_json) : undefined,
-      runtime: batch.runtime_json ? JSON.parse(batch.runtime_json) : undefined,
-      suggestions: db
-        .prepare(`
-          SELECT intent, script, grounded, level, references_json, adopted,
-                 evidence_json, notice, sensitive, category
-          FROM suggestions
-          WHERE meeting_id = ? AND batch_id = ?
-          ORDER BY position ASC
-        `)
-        .all(id, batch.id)
-        .map((suggestion) => ({
-          intent: suggestion.intent,
-          script: suggestion.script,
-          grounded:
-            suggestion.grounded == null
-              ? undefined
-              : Boolean(suggestion.grounded),
-          level: suggestion.level || undefined,
-          references: JSON.parse(suggestion.references_json || "[]"),
-          evidence: JSON.parse(suggestion.evidence_json || "[]"),
-          adopted: suggestion.adopted ? true : undefined,
-          notice: suggestion.notice || undefined,
-          sensitive: suggestion.sensitive || undefined,
-          category: suggestion.category || undefined,
-        })),
-    }));
+    .all(id);
+
+  // 一次性取回本场全部建议并在内存按 batch_id 聚合；此前在每个 batch 的
+  // map 里各发一条 SQL，几百批的会议回看就是几百次查询（N+1）。
+  const suggestionsByBatch = new Map();
+  for (const suggestion of db
+    .prepare(`
+      SELECT batch_id, intent, script, grounded, level, references_json, adopted,
+             evidence_json, notice, sensitive, category
+      FROM suggestions
+      WHERE meeting_id = ?
+      ORDER BY batch_id, position ASC
+    `)
+    .all(id)) {
+    const mapped = {
+      intent: suggestion.intent,
+      script: suggestion.script,
+      grounded:
+        suggestion.grounded == null
+          ? undefined
+          : Boolean(suggestion.grounded),
+      level: suggestion.level || undefined,
+      references: JSON.parse(suggestion.references_json || "[]"),
+      evidence: JSON.parse(suggestion.evidence_json || "[]"),
+      adopted: suggestion.adopted ? true : undefined,
+      notice: suggestion.notice || undefined,
+      sensitive: suggestion.sensitive || undefined,
+      category: suggestion.category || undefined,
+    };
+    const list = suggestionsByBatch.get(suggestion.batch_id);
+    if (list) list.push(mapped);
+    else suggestionsByBatch.set(suggestion.batch_id, [mapped]);
+  }
+
+  const batchList = batches.map((batch) => ({
+    id: batch.id,
+    elapsed: Number(batch.elapsed),
+    at: Number(batch.at),
+    hits: JSON.parse(batch.hits_json || "[]"),
+    parseError: batch.error_json ? JSON.parse(batch.error_json) : undefined,
+    context: batch.context_json ? JSON.parse(batch.context_json) : undefined,
+    runtime: batch.runtime_json ? JSON.parse(batch.runtime_json) : undefined,
+    suggestions: suggestionsByBatch.get(batch.id) || [],
+  }));
 
   const speakers = db
     .prepare(`
@@ -1621,6 +1692,10 @@ function loadMeetingRecord(databasePath, id) {
     lastError = undefined;
   }
 
+  const runtimeConfig = meeting.runtime_config_json
+    ? JSON.parse(meeting.runtime_config_json)
+    : null;
+
   return {
     id: meeting.id,
     title: meeting.title,
@@ -1631,9 +1706,11 @@ function loadMeetingRecord(databasePath, id) {
     scene: ["sales", "requirements"].includes(meeting.scene)
       ? meeting.scene
       : "general",
-    runtimeConfig: meeting.runtime_config_json
-      ? JSON.parse(meeting.runtime_config_json)
-      : null,
+    runtimeConfig,
+    // 语气配置存在 runtime_config_json 里；顶层回填便于渲染层直接读取，
+    // 缺失时保持 undefined，不向前端泄漏多余字段。
+    responseTone: runtimeConfig?.responseTone || undefined,
+    customTonePrompt: runtimeConfig?.customTonePrompt || undefined,
     meetingMode:
       meeting.meeting_mode === "online"
         ? "online"
@@ -1658,7 +1735,7 @@ function loadMeetingRecord(databasePath, id) {
       : undefined,
     lastError,
     transcript,
-    batches,
+    batches: batchList,
     documents: loadMeetingDocuments(databasePath, id),
     speakers,
     transcriptVersion:
@@ -1840,6 +1917,7 @@ module.exports = {
   attachMeetingHotwords,
   attachMeetingError,
   clearMeetingError,
+  isBenignAsrShutdownError,
   listProjects,
   saveProject,
   deleteProject,
@@ -1852,6 +1930,7 @@ module.exports = {
   removeMissingDocuments,
   saveMeetingDocuments,
   loadMeetingDocuments,
+  listRegisteredDocumentPaths,
   renameDocument,
   listGlossaryTerms,
   saveGlossaryTerm,

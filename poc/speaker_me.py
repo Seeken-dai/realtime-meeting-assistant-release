@@ -17,6 +17,8 @@ from __future__ import annotations
 import os
 import hashlib
 import json
+import queue
+import sys
 import threading
 import time
 import tempfile
@@ -286,12 +288,16 @@ def enroll_from_wav(
     num_threads: int = 2,
     on_timing=None,
     cache_dir: Optional[str] = None,
+    extractor=None,
 ) -> Tuple["so.SpeakerEmbeddingExtractor", "so.SpeakerEmbeddingManager", int]:
     """从注册 wav 构建 extractor + manager。返回 (extractor, manager, n_segs)。
 
     `enroll_wav` 可以是单个路径，也可以是路径列表 —— 多段注册把所有样本的
     embedding 一起喂给 manager。多次短录（不同时间、不同状态）比一次长录
     更能覆盖你的音色变化，实测单次 20s 只切得出 3 段，样本太少。
+
+    `extractor` 可传入外部已建好的实例（如会后分离里复用同一个模型），
+    避免重复加载两次 ONNX。
     """
     paths = [enroll_wav] if isinstance(enroll_wav, (str, bytes, os.PathLike)) else list(enroll_wav)
     paths = [str(p) for p in paths if p]
@@ -306,9 +312,10 @@ def enroll_from_wav(
         raise FileNotFoundError(f"找不到 VAD 模型：{vad_model}")
 
     model_started = time.perf_counter()
-    extractor = so.SpeakerEmbeddingExtractor(
-        so.SpeakerEmbeddingExtractorConfig(model=spk_model, num_threads=num_threads)
-    )
+    if extractor is None:
+        extractor = so.SpeakerEmbeddingExtractor(
+            so.SpeakerEmbeddingExtractorConfig(model=spk_model, num_threads=num_threads)
+        )
     if on_timing:
         on_timing("model_loaded", (time.perf_counter() - model_started) * 1000)
     enroll_started = time.perf_counter()
@@ -379,6 +386,7 @@ class MeIdentifier:
         adaptive: bool = True,
         on_timing=None,
         cache_dir: Optional[str] = None,
+        extractor=None,
     ):
         self.threshold = float(threshold)
         self.adaptive = bool(adaptive)
@@ -391,6 +399,13 @@ class MeIdentifier:
         self._ready = False
         self._error: Optional[str] = None
         self._enroll_segments = 0
+        # 会中声纹推理异步化：录音线程只负责把 PCM 推入有界队列，
+        # VAD 切段 + CAM++ 嵌入 + 重标全部由单个后台线程执行。
+        # 8s 段的 ONNX 推理绝不能再卡住实时录音循环。
+        self._pcm_q: "queue.Queue[object]" = queue.Queue(maxsize=256)
+        self._worker: Optional[threading.Thread] = None
+        self._closed = False
+        self._FLUSH = object()
 
         try:
             spk = spk_model or DEFAULT_SPK_MODEL
@@ -402,6 +417,7 @@ class MeIdentifier:
                 num_threads=num_threads,
                 on_timing=on_timing,
                 cache_dir=cache_dir,
+                extractor=extractor,
             )
             self._enroll_segments = n
             # 会中切会议音频用细粒度；注册（enroll_from_wav 内部）仍用默认值
@@ -414,6 +430,11 @@ class MeIdentifier:
         except Exception as exc:
             self._error = str(exc)
             self._ready = False
+            return
+        self._worker = threading.Thread(
+            target=self._worker_loop, daemon=True, name="voiceprint-worker"
+        )
+        self._worker.start()
 
     @property
     def ready(self) -> bool:
@@ -498,9 +519,27 @@ class MeIdentifier:
             jobs.append((seg_samples, start_sample, end_sample))
         return jobs
 
-    def feed_pcm(self, pcm: bytes) -> None:
-        if not self._ready or not pcm:
-            return
+    def _worker_loop(self) -> None:
+        """后台声纹线程：VAD 切段 + 嵌入 + 重标都在这里做，绝不碰录音线程。"""
+        while True:
+            item = self._pcm_q.get()
+            try:
+                if item is None:
+                    return
+                if item is self._FLUSH:
+                    with self._lock:
+                        self._vad.flush()
+                        jobs = self._drain_vad_locked()
+                    for seg_samples, start_s, end_s in jobs:
+                        self._finish_segment(seg_samples, start_s, end_s)
+                else:
+                    self._process_pcm(item)  # type: ignore[arg-type]
+            except Exception as exc:
+                print(f"[声纹] 帧处理失败：{exc}", file=sys.stderr)
+            finally:
+                self._pcm_q.task_done()
+
+    def _process_pcm(self, pcm: bytes) -> None:
         samples = pcm16_to_float32(pcm)
         jobs: List[Tuple[np.ndarray, int, int]] = []
         with self._lock:
@@ -514,15 +553,56 @@ class MeIdentifier:
         for seg_samples, start_s, end_s in jobs:
             self._finish_segment(seg_samples, start_s, end_s)
 
-    def flush(self) -> None:
-        if not self._ready:
+    def feed_pcm(self, pcm: bytes) -> None:
+        """录音线程调用：只入队，绝不同步跑 8s 段的 ONNX 嵌入推理。
+
+        队列满时丢弃最旧的未处理声纹帧（声纹是启发式增强，丢帧无害），
+        绝不阻塞实时录音循环。
+        """
+        if not self._ready or self._closed or not pcm:
             return
-        jobs: List[Tuple[np.ndarray, int, int]] = []
-        with self._lock:
-            self._vad.flush()
-            jobs = self._drain_vad_locked()
-        for seg_samples, start_s, end_s in jobs:
-            self._finish_segment(seg_samples, start_s, end_s)
+        try:
+            self._pcm_q.put_nowait(pcm)
+        except queue.Full:
+            try:
+                self._pcm_q.get_nowait()   # 丢最旧
+            except queue.Empty:
+                pass
+            # 被丢弃的那一帧已配额入队计数，task_done 归零，flush() 不悬挂
+            self._pcm_q.task_done()
+            try:
+                self._pcm_q.put_nowait(pcm)
+            except queue.Full:
+                pass
+
+    def flush(self) -> None:
+        """等队列清空后，再把 VAD 缓冲里的尾巴 flush 成最后几段。"""
+        if not self._ready or self._closed:
+            return
+        self._pcm_q.join()
+        try:
+            self._pcm_q.put_nowait(self._FLUSH)
+        except queue.Full:
+            self._pcm_q.get_nowait()
+            self._pcm_q.task_done()
+            self._pcm_q.put_nowait(self._FLUSH)
+        self._pcm_q.join()
+
+    def close(self) -> None:
+        """停止后台线程（flush 完残余段后退出）。重复调用安全。"""
+        if not self._ready or self._closed:
+            return
+        try:
+            self.flush()
+        except Exception:
+            pass
+        self._closed = True
+        try:
+            self._pcm_q.put_nowait(None)
+        except queue.Full:
+            pass
+        if self._worker is not None:
+            self._worker.join(timeout=5.0)
 
     def label_at(self, end_ms: Optional[float] = None) -> Tuple[str, float]:
         """返回 (speakerId, score)。无段时 other/0 —— 宁可漏认自己，勿把对方当我。"""

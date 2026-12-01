@@ -4,6 +4,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# 统一 UTF-8 输出：Windows 控制台默认 GBK 会把中文提示打印成乱码。
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $appRoot = Join-Path $projectRoot "app"
 $pythonPath = Join-Path $projectRoot "poc\.venv\Scripts\python.exe"
@@ -49,7 +52,17 @@ if (-not (Test-Path -LiteralPath $pythonPath)) {
 }
 
 if (-not (Test-Path -LiteralPath $configPath)) {
-    Stop-WithMessage "poc\config.py was not found. Copy config.example.py and add local credentials."
+    $configExamplePath = Join-Path $projectRoot "poc\config.example.py"
+    if (Test-Path -LiteralPath $configExamplePath) {
+        # 桌面端已支持在设置页配置密钥，config.py 缺失不再是硬性错误：
+        # 自动复制空模板，让应用能正常启动，用户随后在设置页填密钥。
+        Copy-Item -LiteralPath $configExamplePath -Destination $configPath
+        Write-Host "[PENDING] poc\config.py 不存在，已自动复制空模板 config.example.py。" -ForegroundColor Yellow
+        Write-Host "桌面端已支持在应用设置页直接配置密钥；config.py 仅作为离线迁移的可选方式。" -ForegroundColor Yellow
+    }
+    else {
+        Stop-WithMessage "poc\config.py and poc\config.example.py were not found."
+    }
 }
 
 Write-Host "[OK] Node.js: $(& $nodeCommand.Source --version)" -ForegroundColor Green

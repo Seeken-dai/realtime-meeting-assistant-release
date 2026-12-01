@@ -10,6 +10,8 @@ export type MeetingDelta = {
 };
 
 function changed<T>(left: T | undefined, right: T): boolean {
+  // 同一引用必然相等：跳过整棵树的序列化比较（长会议里是 O(L+N) 的开销）
+  if (Object.is(left, right)) return false;
   return JSON.stringify(left) !== JSON.stringify(right);
 }
 

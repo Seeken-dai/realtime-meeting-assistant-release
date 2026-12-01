@@ -122,12 +122,18 @@ def compare_reports(paths):
 
 def main():
     parser = argparse.ArgumentParser(description="汇总并重算话术模型横评")
-    parser.add_argument("reports", nargs="*", help="报告 JSON；空则读取 eval/*_r*.json")
+    parser.add_argument("reports", nargs="*",
+                        help="报告 JSON；空则读取 eval 与 eval/reports 下的历史报告")
     parser.add_argument("--output", help="汇总 JSON 输出路径")
     args = parser.parse_args()
     paths = [Path(path) for path in args.reports]
     if not paths:
-        paths = sorted((ROOT / "eval").glob("*_r*.json"))
+        eval_dir = ROOT / "eval"
+        paths = sorted(eval_dir.glob("*_r*.json"))
+        paths += sorted(
+            path for path in (eval_dir / "reports").glob("*.json")
+            if path not in paths
+        )
     if not paths:
         parser.error("没有找到可比较的报告")
 
@@ -153,8 +159,12 @@ def main():
             )
 
     output = Path(args.output) if args.output else (
-        ROOT / "eval" / f"suggestion_model_comparison_{datetime.now():%Y%m%d}.json"
+        ROOT
+        / "eval"
+        / "reports"
+        / f"suggestion_model_comparison_{datetime.now():%Y%m%d}.json"
     )
+    output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(
         json.dumps(comparison, ensure_ascii=False, indent=2), encoding="utf-8"
     )

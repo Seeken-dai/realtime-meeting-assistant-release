@@ -11,7 +11,7 @@ const {
 const { recommendMeetingScene } = require("../electron/meeting-scene.cjs");
 
 const now = 1_000_000;
-const glossary = [{ term: "蓝凌", weight: 8, scope: "project" }];
+const glossary = [{ term: "智造云", weight: 8, scope: "project" }];
 const p1 = createWarmupContext(
   { projectId: "p1", asrProvider: "ALIYUN" },
   glossary,
@@ -54,7 +54,7 @@ assert.equal(
     cache,
     createWarmupContext(
       { projectId: "p1", asrProvider: "aliyun" },
-      [{ term: "EKP", weight: 8, scope: "project" }],
+      [{ term: "ERP", weight: 8, scope: "project" }],
     ),
     now + 1,
   ),
@@ -117,5 +117,70 @@ assert.match(mainSource, /ipcMain\.handle\("meeting:prepare"/);
 assert.match(mainSource, /ipcMain\.handle\("meeting:discard-preparation"/);
 assert.match(mainSource, /if \(prepared\) args\.push\("--require-begin"\)/);
 assert.match(mainSource, /preparedBridge\.events\.slice\(\)/);
+assert.match(
+  mainSource,
+  /!bridgeReportedEnded\s*&&\s*!benignShutdownStderr/,
+  "known ASR shutdown transport errors must not be promoted to fatal startup failures",
+);
+// 良性关闭判定必须逐行严格校验：绝不能把整段多行 stderr 一把正则豁免。
+assert.match(
+  mainSource,
+  /function isBenignAsrShutdownLine\(/,
+  "benign shutdown detection must validate single stderr lines, not multi-line strings",
+);
+assert.match(
+  mainSource,
+  /bridgeStderr\s*\n\s*\.split\(\/\\r\?\\n\/\)/,
+  "the bridge close handler must split stderr into lines before filtering benign shutdown noise",
+);
+assert.match(
+  mainSource,
+  /rawStderrLines\.length > 0 &&[\s\S]{0,200}meaningfulStderrLines\.length === 0/,
+  "stderr is only benign when every line is a known benign shutdown warning",
+);
+assert.doesNotMatch(
+  mainSource,
+  /isBenignAsrShutdownLine\(\s*"bridge"\s*,\s*bridgeStderr\s*\)/,
+  "the accumulated multi-line stderr string must never be matched as a single benign message",
+);
+// 直接在 Node 里执行 main.cjs 中的逐行校验函数，
+// 验证“良性告警 + 真实 Traceback 绝不判为良性”。
+{
+  const benignLineFn = mainSource.match(
+    /function isBenignAsrShutdownLine\(stage, line\) \{[\s\S]*?\n\}/,
+  );
+  assert.ok(benignLineFn, "isBenignAsrShutdownLine must be defined in main.cjs");
+  const evaluate = new Function(
+    "stage",
+    "line",
+    `${benignLineFn[0]}; return isBenignAsrShutdownLine(stage, line);`,
+  );
+  assert.equal(
+    evaluate("bridge", "[sounddevice] 状态告警: 设备暂时不可用"),
+    true,
+    "a known sounddevice status warning line stays benign",
+  );
+  assert.equal(
+    evaluate(
+      "bridge",
+      "aiohttp.client_exceptions.ClientConnectionResetError: Cannot write to closing transport",
+    ),
+    true,
+    "the known transport reset line stays benign",
+  );
+  assert.equal(
+    evaluate("bridge", "Traceback (most recent call last):"),
+    false,
+    "a Python traceback line must never be treated as a benign shutdown warning",
+  );
+  assert.equal(
+    evaluate(
+      "bridge",
+      "[sounddevice] 状态告警: 设备暂时不可用 Traceback (most recent call last): RuntimeError: boom",
+    ),
+    false,
+    "a line mixing a benign warning and an exception must not be exempted",
+  );
+}
 
 console.log("ok: warmup cache scope + scene recommendation + runtime path");

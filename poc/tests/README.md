@@ -17,7 +17,7 @@ cd poc
 - `tests.test_diarize_decision`：会后说话人簇判定。
 - `tests.test_audio_clock`、`tests.test_bridge_timing`：录音时钟和时间戳映射。
 - `tests.test_suggestion_quality`：建议长度和质量规则，不调用网络。
-- `tests.test_document_extract`：DOCX、文本 PDF 和扫描 PDF 边界。
+- `tests.test_document_extract`：DOCX、文本 PDF 和无文字图形拒绝；不等同于真实扫描件 OCR 质量验收。
 
 ## 完整回归
 
@@ -36,3 +36,5 @@ cd poc
 ```
 
 报告写入 `poc/eval/real_meeting_runs/`，该目录已忽略。测试过程中不要提交真实录音、完整转写或含敏感上下文的报告。
+
+部分模块采用函数式自检（如 `tests.test_audio_dsp`），应按本文或回归脚本作为模块直接执行；不能用 unittest 零用例结果宣称通过。启动缓存、设置竞态等完整集合以根目录 `run-m4-regression.ps1` 为准。

@@ -225,12 +225,6 @@ h2 { font-size: 17px; margin-bottom: 4px; letter-spacing: -.01em; }
 .recent-empty svg { color: var(--brass); margin-bottom: 4px; }
 .recent-empty strong { color: var(--graphite); font-size: 13px; }
 .recent-empty span { font-size: 11px; }
-.check-line { display: flex; align-items: center; gap: 11px; padding: 12px 0; border-bottom: 1px solid var(--rule-soft); }
-.check-dot { width: 24px; height: 24px; display: grid; place-items: center; border-radius: 50%; background: var(--warning-soft); color: var(--warning); }
-.check-dot.checked { background: var(--evidence-soft); color: var(--evidence); }
-.check-line strong, .check-line small { display: block; }
-.check-line strong { font-size: 13px; }
-.check-line small { color: var(--graphite-3); font-size: 11px; margin-top: 3px; }
 
 .form-section { border-top: 1px solid var(--rule); padding: 22px 0; display: grid; grid-template-columns: 220px 1fr; gap: 30px; }
 .form-section-label { display: flex; gap: 10px; color: var(--graphite-2); }
@@ -438,7 +432,14 @@ h2 { font-size: 17px; margin-bottom: 4px; letter-spacing: -.01em; }
   flex: 1; min-height: 0; overflow: auto; padding: 22px 20px 40px;
   overscroll-behavior: contain; scrollbar-gutter: stable;
 }
-.utterance { max-width: 82%; margin: 0 0 18px; }
+.utterance {
+  max-width: 82%;
+  margin: 0 0 18px;
+  /* 长会议性能：视口外的气泡跳过布局/绘制；contain-intrinsic-size 给出
+     近似占位高度，滚动条不抖、快速滚动时不闪 */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 76px;
+}
 .utterance.mine { margin-left: auto; }
 .utterance-meta { display: flex; gap: 8px; align-items: center; margin-bottom: 5px; }
 .utterance.mine .utterance-meta { flex-direction: row-reverse; }
@@ -1321,7 +1322,6 @@ h2 { font-size: 17px; margin-bottom: 4px; letter-spacing: -.01em; }
   border-radius: 6px;
   background: var(--inset);
 }
-.utterance-line-row.no-playback .transcript-correction-form { grid-column: 1 / 4; }
 .utterance.mine .transcript-correction-form {
   border-color: color-mix(in srgb, var(--brass) 48%, var(--rule));
 }
@@ -2437,17 +2437,6 @@ h2 { font-size: 17px; margin-bottom: 4px; letter-spacing: -.01em; }
   align-items: center;
   gap: 12px;
   color: var(--warning);
-}
-.scope-snapshot {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--graphite-2);
-  margin-top: 6px;
-}
-.scope-snapshot.muted {
-  color: var(--graphite-3);
 }
 .preview-overlay {
   position: fixed;
@@ -3690,11 +3679,6 @@ h2 { font-size: 17px; margin-bottom: 4px; letter-spacing: -.01em; }
   display: inline-flex; align-items: center; margin-left: 7px; padding: 1px 6px;
   border: 1px solid var(--brass-rule); border-radius: 999px; color: var(--brass);
   background: var(--brass-soft); font-size: 10px; font-weight: 600; vertical-align: 1px;
-}
-.review-tabs em {
-  display: inline-grid; min-width: 16px; height: 16px; place-items: center; margin-left: 4px;
-  padding: 0 4px; border-radius: 999px; background: var(--brass-soft); color: var(--brass);
-  font-size: 9px; font-style: normal; line-height: 1;
 }
 .minutes-evidence-chip { display: inline-flex; align-items: center; gap: 3px; margin: 0 2px; padding: 1px 6px; border: 1px solid var(--rule); border-radius: 999px; background: var(--inset); color: var(--graphite-2); font: inherit; font-size: 10px; line-height: 1.45; vertical-align: 1px; }
 .minutes-evidence-chip.actionable { border-color: var(--brass-rule); background: var(--brass-soft); color: var(--brass); cursor: pointer; }

@@ -16,6 +16,12 @@ import numpy as np
 
 from mic_stream import MicStream
 
+# Windows 控制台默认 GBK，注册提示/事件 JSON 含中文时会编码失败
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8")
+
 try:
     import config
 except ImportError:

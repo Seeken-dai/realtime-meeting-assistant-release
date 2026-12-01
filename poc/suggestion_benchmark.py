@@ -433,7 +433,7 @@ def main():
     parser.add_argument("--case", type=int, help="只跑指定场景（从 1 开始）")
     parser.add_argument("--provider", help="临时指定 LLM 供应商")
     parser.add_argument("--model", help="临时指定模型名")
-    parser.add_argument("--output", help="JSON 报告路径；默认写入 poc/eval")
+    parser.add_argument("--output", help="JSON 报告路径；默认写入 poc/eval/reports")
     parser.add_argument("--no-save", action="store_true", help="不保存 JSON 报告")
     parser.add_argument(
         "--min-pass-rate",
@@ -481,6 +481,7 @@ def main():
         output = Path(args.output) if args.output else (
             ROOT
             / "eval"
+            / "reports"
             / f"suggestion_benchmark_{datetime.now():%Y%m%d_%H%M%S}.json"
         )
         output.parent.mkdir(parents=True, exist_ok=True)

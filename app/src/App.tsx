@@ -36,7 +36,6 @@ import {
   Play,
   Plus,
   Radio,
-  RotateCcw,
   Search,
   Send,
   Settings,
@@ -65,7 +64,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { demoBatch, demoTranscript } from "./demo";
+import { createDemoData, demoBatch } from "./demo";
 import { meetingNotes, downloadNotes, clearNotesDrafts } from "./meeting-notes";
 import { insertNotePrefix } from "./notes-store";
 import { meetingStartupAction } from "./meeting-startup";
@@ -160,6 +159,13 @@ const ASR_GLOSSARY_SUPPORT: Record<
   },
 };
 
+/**
+ * 已达生产标准的 ASR 供应商（完整验证过流式链路）。
+ * ⚠️ volcano / tencent / mimo 尚未达到生产标准，只在后端保留能力，
+ *    前端选项列表不再展示，避免用户选中后踩坑。
+ */
+const PRODUCTION_ASR_PROVIDERS = new Set(["aliyun", "xfyun", "xfyun-llm"]);
+
 const ALIYUN_ASR_MODELS = [
   {
     id: "qwen-audio-3.0-asr-flash-streaming",
@@ -213,6 +219,33 @@ function mergePersistedState(saved: Partial<PersistedState>): PersistedState {
     next.meetingTitle = generateDefaultMeetingTitle();
   }
   return next;
+}
+
+/**
+ * 会议运行时配置快照。
+ *
+ * ⚠️ startMeeting 落库与会中增量保存必须共用这一份：以前增量保存自己拼的
+ *    版本缺 responseTone / customTonePrompt / asrModel，把开场快照里完整
+ *    的配置抹成了残缺版，历史页应答风格也因此显示不出来。
+ */
+function buildRuntimeConfigSnapshot(
+  persisted: PersistedState,
+  hotwordsStatus: MeetingRecord["hotwords"] | null | undefined,
+): RuntimeConfigSnapshot {
+  return {
+    provider: persisted.llmProvider || "config.py 默认",
+    model: persisted.llmModel || "供应商默认模型",
+    asrProvider: persisted.asrProvider || "config.py 默认",
+    asrModel: persisted.asrModel,
+    asrLang: persisted.asrLang || "zh_en",
+    timeoutSeconds: 12,
+    suggestionCount: persisted.suggestionCount,
+    silenceSeconds: persisted.silenceSeconds,
+    responseTone: persisted.responseTone || "direct",
+    customTonePrompt: persisted.customTonePrompt || "",
+    glossaryStatus: hotwordsStatus?.status || "pending",
+    glossaryCount: hotwordsStatus?.count || 0,
+  };
 }
 
 const SCENE_META: Record<
@@ -547,16 +580,22 @@ const Utterance = memo(function Utterance({
   onLocateSuggestion?: (item: DisplayUtterance) => void;
   canLocateSuggestion?: boolean;
   isLocated?: boolean;
-  onRegister?: (node: HTMLElement | null) => void;
+  /** 注册/注销气泡 DOM：按整组 segmentIds 登记，供定位与回放跟随使用 */
+  onRegister?: (segmentIds: string[], node: HTMLElement | null) => void;
 }) {
   const mine = shown === "我";
   const lines = useMemo(() => groupSegmentsByPause(item.segments), [item.segments]);
+  // 每次渲染只创建一次 ref 回调；回调身份稳定后 React 不会反复 detach/attach
+  const registerNode = useCallback(
+    (node: HTMLElement | null) => onRegister?.(item.segmentIds, node),
+    [onRegister, item.segmentIds],
+  );
   return (
     <article
       className={`utterance ${mine ? "mine" : ""} ${item.isFinal ? "" : "interim"} ${
         isLocated ? "is-located" : ""
       }`}
-      ref={onRegister}
+      ref={registerNode}
       style={
         { "--speaker-color": speakerColor(colorKey, mine) } as React.CSSProperties
       }
@@ -1150,6 +1189,13 @@ function FloatingStrategyWindow() {
   const [isHovered, setIsHovered] = useState(false);
   const [hasNewPending, setHasNewPending] = useState(false);
   const [recordingPaused, setRecordingPaused] = useState(false);
+  const [suggestionsPaused, setSuggestionsPaused] = useState(false);
+  // 复制提示定时器：不清前一个的话，旧定时器会把新提示提前清掉
+  const copiedTimerRef = useRef<number | undefined>(undefined);
+  // 正在流式接收的手动提问回答 id；null 表示当前没有进行中的流式回答
+  const floatingAnswerStreamIdRef = useRef<string | null>(null);
+  const suggestionsPausedRef = useRef(suggestionsPaused);
+  suggestionsPausedRef.current = suggestionsPaused;
 
   const hoverRef = useRef(false);
   hoverRef.current = isHovered;
@@ -1209,9 +1255,11 @@ function FloatingStrategyWindow() {
         setSelectedBatchIndex(0);
         setGenerating(false);
         setHasNewPending(false);
+        floatingAnswerStreamIdRef.current = null;
       }
       if (event.type === "controls") {
         setRecordingPaused(Boolean(event.recordingPaused));
+        setSuggestionsPaused(Boolean(event.suggestionsPaused));
       }
       if (event.type === "status") {
         if (event.stage === "ended" || event.stage === "cancelled") {
@@ -1223,6 +1271,107 @@ function FloatingStrategyWindow() {
       }
       if (event.type === "suggestion_status") {
         setGenerating(event.status === "generating");
+      }
+      // 主窗口手动提问的流式回答也要同步到悬浮窗：
+      // 先建占位卡，再逐段追加，answer 完成事件收尾并补上引用
+      if (event.type === "answer_status" && event.status === "generating") {
+        const id = `answer-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        floatingAnswerStreamIdRef.current = id;
+        setGenerating(true);
+        const placeholder: SuggestionBatch = {
+          id,
+          suggestions: [
+            {
+              level: "clarify",
+              grounded: false,
+              intent: `你的问题：${String(event.question || "")}`,
+              script: "",
+              references: [],
+            },
+          ],
+          hits: [],
+          elapsed: 0,
+          at: Date.now(),
+        };
+        setBatches((current) => [placeholder, ...current].slice(0, 10));
+        setSelectedBatchIndex(0);
+        setHasNewPending(false);
+      }
+      if (event.type === "answer_delta") {
+        const id = floatingAnswerStreamIdRef.current;
+        const delta = String(event.delta || "");
+        if (!id || !delta) return;
+        setBatches((current) =>
+          current.map((batch) =>
+            batch.id === id
+              ? {
+                  ...batch,
+                  suggestions: [
+                    {
+                      ...batch.suggestions[0],
+                      script: batch.suggestions[0].script + delta,
+                    },
+                  ],
+                }
+              : batch,
+          ),
+        );
+      }
+      if (event.type === "answer") {
+        const id = floatingAnswerStreamIdRef.current;
+        floatingAnswerStreamIdRef.current = null;
+        setGenerating(false);
+        const refs = ((event.hits || []) as Array<{ source?: string }>)
+          .map((hit) => hit.source)
+          .filter(Boolean) as string[];
+        const hits = (event.hits || []) as ReferenceHit[];
+        // 有检索结果才算"有依据"，否则标 advisory
+        const answerLevel: Suggestion["level"] = hits.length
+          ? "grounded"
+          : "advisory";
+        if (id) {
+          setBatches((current) =>
+            current.map((batch) =>
+              batch.id === id
+                ? {
+                    ...batch,
+                    hits,
+                    elapsed: Number(event.elapsed || 0),
+                    suggestions: [
+                      {
+                        ...batch.suggestions[0],
+                        level: answerLevel,
+                        grounded: hits.length > 0,
+                        script: String(
+                          event.answer || batch.suggestions[0].script,
+                        ),
+                        references: refs,
+                      },
+                    ],
+                  }
+                : batch,
+            ),
+          );
+          setSelectedBatchIndex(0);
+          return;
+        }
+        const answer: SuggestionBatch = {
+          id: `answer-${Date.now()}`,
+          suggestions: [
+            {
+              level: answerLevel,
+              grounded: hits.length > 0,
+              intent: `你的问题：${String(event.question || "")}`,
+              script: String(event.answer || ""),
+              references: refs,
+            },
+          ],
+          hits,
+          elapsed: Number(event.elapsed || 0),
+          at: Date.now(),
+        };
+        setBatches((current) => [answer, ...current].slice(0, 10));
+        setSelectedBatchIndex(0);
       }
       if (event.type === "suggestions") {
         setGenerating(false);
@@ -1281,7 +1430,8 @@ function FloatingStrategyWindow() {
     setRecordingPaused(next);
     await window.meetingCopilot.setMeetingControls({
       recordingPaused: next,
-      suggestionsPaused: next,
+      // 暂停录制时建议同步暂停；恢复录制时保留此前手动暂停建议的状态
+      suggestionsPaused: next ? true : suggestionsPausedRef.current,
     });
   }, [recordingPaused]);
 
@@ -1294,7 +1444,13 @@ function FloatingStrategyWindow() {
   const copyScript = useCallback((script: string, key: string) => {
     void navigator.clipboard.writeText(script);
     setCopiedKey(key);
-    window.setTimeout(() => setCopiedKey(null), 1400);
+    if (copiedTimerRef.current !== undefined) {
+      window.clearTimeout(copiedTimerRef.current);
+    }
+    copiedTimerRef.current = window.setTimeout(() => {
+      copiedTimerRef.current = undefined;
+      setCopiedKey(null);
+    }, 1400);
   }, []);
 
   const toggleCollapsed = useCallback(() => {
@@ -1721,6 +1877,10 @@ function formatMeetingStartupError(event: MeetingEvent) {
       title: "转写服务收尾异常",
       action: "会议记录仍会继续保存；请在历史详情确认音频与最后几段转写。",
     },
+    asr_backpressure: {
+      title: "实时转写发送速度落后",
+      action: "本地录音仍会完整保存；会后可基于录音重新整理转写。",
+    },
     audio: {
       title: "音频通道启动失败",
       action: "请重新测试麦克风；线上会议还需确认 Windows 默认播放设备可用。",
@@ -1837,6 +1997,18 @@ function MainApp() {
   const [meetingEndedAt, setMeetingEndedAt] = useState<number | undefined>();
   const [selectedRecordId, setSelectedRecordId] = useState<string | null>(null);
   const [toast, setToast] = useState("");
+  // toast 定时器：不清掉前一个的话，前序 setTimeout 会把刚弹出的新提示提前清空
+  const toastTimerRef = useRef<number | undefined>(undefined);
+  const notify = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimerRef.current !== undefined) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = undefined;
+      setToast("");
+    }, 1800);
+  }, []);
   // ── 知识范围（项目 / 文档 / 本场选择）──
   const [projects, setProjects] = useState<Project[]>([]);
   const [documents, setDocuments] = useState<KnowledgeDocument[]>([]);
@@ -1890,6 +2062,13 @@ function MainApp() {
     activeMeetingIdRef.current = activeMeetingId;
   }, [activeMeetingId]);
 
+  // onMeetingEvent 只注册一次，但事件处理逻辑必须永远读到最新渲染的
+  // 状态（persisted / activeProjectId / activeMeetingId 等）
+  const handleMeetingEventRef = useRef(handleMeetingEvent);
+  handleMeetingEventRef.current = handleMeetingEvent;
+  // 挂载时恢复了活跃会议 → 初始化流程不得再把项目绑定重置为 null
+  const restoringActiveMeetingRef = useRef(false);
+
   useEffect(() => {
     activeMeetingTitleRef.current = activeMeetingTitle;
   }, [activeMeetingTitle]);
@@ -1917,6 +2096,53 @@ function MainApp() {
     if (!profile) return item.speaker;
     return profile.isMe ? "我" : profile.name;
   }
+
+  // 传给 memo 化子组件的回调必须引用稳定：ref 保住最新实现，useCallback
+  // 保住同一个函数身份（避免长会议里每段转写都触发全列表重渲染）
+  const displaySpeakerRef = useRef(displaySpeaker);
+  displaySpeakerRef.current = displaySpeaker;
+  const resolveSpeakerIdRef = useRef(resolveSpeakerId);
+  resolveSpeakerIdRef.current = resolveSpeakerId;
+  const stableDisplaySpeaker = useCallback(
+    (item: TranscriptItem) => displaySpeakerRef.current(item),
+    [],
+  );
+  const stableResolveSpeakerKey = useCallback(
+    (item: TranscriptItem) =>
+      resolveSpeakerIdRef.current(item.speakerId) || `name:${item.speaker}`,
+    [],
+  );
+  const stableOnOpenSpeakerMenu = useCallback(
+    (
+      speakerId: string,
+      itemId: string,
+      segmentIds: string[],
+      rect: DOMRect,
+      scope: "segment" | "speaker",
+    ) => {
+      const pos = placeFixedMenu(rect, {
+        width: 240,
+        estimatedHeight: scope === "speaker" ? 280 : 220,
+      });
+      setSpeakerMenu({
+        scope,
+        speakerId,
+        itemId,
+        segmentIds,
+        x: pos.x,
+        y: pos.y,
+        openAbove: pos.openAbove,
+      });
+    },
+    [],
+  );
+  const stableOnCopy = useCallback((value: string) => {
+    void navigator.clipboard.writeText(value);
+    notify("话术已复制");
+  }, []);
+  const stableOnOpenFloating = useCallback(() => {
+    void window.meetingCopilot?.openFloatingStrategy();
+  }, []);
 
   const meSpeakerId = useMemo(
     () => Object.values(speakers).find((s) => s.isMe)?.id ?? null,
@@ -2069,6 +2295,13 @@ function MainApp() {
       ),
     );
   }
+  // 稳定引用版：传给 memo 化的建议卡/转写气泡，避免每次渲染都击穿 memo
+  const adoptSuggestionRef = useRef(adoptSuggestion);
+  adoptSuggestionRef.current = adoptSuggestion;
+  const stableAdoptSuggestion = useCallback(
+    (batchId: string, position: number) => adoptSuggestionRef.current(batchId, position),
+    [],
+  );
 
   /**
    * 把选中的发言拆出来，归给一个新建的说话人。
@@ -2225,7 +2458,12 @@ function MainApp() {
   useEffect(() => {
     let active = true;
     if (!window.meetingCopilot) return;
-    const dispose = window.meetingCopilot.onMeetingEvent(handleMeetingEvent);
+    // ⚠️ 必须经 ref 间接调用：handleMeetingEvent 每次渲染都是新闭包，直接
+    //    注册的话引用的 persisted / activeProjectId / activeMeetingId 会永远
+    //    冻结在首帧默认值（"in_person" / "general" / null）。
+    const dispose = window.meetingCopilot.onMeetingEvent((event) =>
+      handleMeetingEventRef.current(event),
+    );
     async function bootstrap() {
       try {
         const [saved, status, meetingRecords] = await Promise.all([
@@ -2242,9 +2480,14 @@ function MainApp() {
       // 若后台有正在进行的活跃会议且前端未连接，自动恢复会中状态
         if (status?.activeMeetingId) {
         const runningId = String(status.activeMeetingId);
+        // ⚠️ 列表接口返回的是空壳摘要（transcript/batches 为空数组）。
+        //    必须无条件加载完整档案，否则窗口重载后会"恢复"出一场
+        //    转写和建议全被清空的假会议。
+        restoringActiveMeetingRef.current = true;
         const currentRecord =
+          (await window.meetingCopilot!.loadMeetingRecord(runningId)) ||
           meetingRecords.find((r) => r.id === runningId) ||
-          (await window.meetingCopilot!.loadMeetingRecord(runningId));
+          null;
         if (currentRecord && active) {
           setActiveMeetingId(runningId);
           const runningTitle = currentRecord.title || "";
@@ -2254,6 +2497,8 @@ function MainApp() {
           setPersisted((cur) => ({
             ...cur,
             meetingTitle: runningTitle || cur.meetingTitle,
+            scene: currentRecord.scene || cur.scene,
+            meetingMode: currentRecord.meetingMode || cur.meetingMode,
           }));
           setMeetingStatus("live");
           setTranscript(currentRecord.transcript || []);
@@ -2262,6 +2507,15 @@ function MainApp() {
             path: currentRecord.audioPath || "",
             seconds: currentRecord.audioSeconds || 0,
           });
+          // 补齐完整会中状态：说话人、项目绑定、热词与最近错误
+          const restoredSpeakers: Record<string, SpeakerProfile> = {};
+          for (const profile of currentRecord.speakers || []) {
+            restoredSpeakers[profile.id] = profile;
+          }
+          setSpeakers(restoredSpeakers);
+          setActiveProjectId(currentRecord.projectId ?? null);
+          setHotwordsStatus(currentRecord.hotwords ?? null);
+          setLastMeetingError(currentRecord.lastError);
           setScreen("meeting");
           setStatusMessage("已自动恢复正在进行的会议");
         }
@@ -2283,6 +2537,7 @@ function MainApp() {
     if (!persistedLoaded) return;
     let cancelled = false;
     let retryTimer: number | undefined;
+    let debounceTimer: number | undefined;
     const save = async () => {
       if (cancelled) return;
       try {
@@ -2297,9 +2552,11 @@ function MainApp() {
         retryTimer = window.setTimeout(() => void save(), 1000);
       }
     };
-    void save();
+    // 300ms 防抖：敲字/连点时不必每按一键就写一次本地存储
+    debounceTimer = window.setTimeout(() => void save(), 300);
     return () => {
       cancelled = true;
+      if (debounceTimer !== undefined) window.clearTimeout(debounceTimer);
       if (retryTimer !== undefined) window.clearTimeout(retryTimer);
     };
   }, [persisted, persistedLoaded]);
@@ -2315,8 +2572,11 @@ function MainApp() {
     }
     void (async () => {
       await refreshKnowledge();
-      // 旧版本保存过 lastProjectId，但新会议不再继承上场项目。
-      // 保留字段以兼容旧配置，读取时直接忽略。
+      // 旧版本配置里可能残留 lastProjectId 字段，读取时直接忽略。
+      // 新会议不再继承上场项目。
+      // ⚠️ 挂载时恢复出了活跃会议（带项目绑定）→ 绝不能把它抹成 null，
+      //    否则恢复的会议会丢失项目归属与项目词库。
+      if (restoringActiveMeetingRef.current || activeMeetingIdRef.current) return;
       setActiveProjectId(null);
       setSelectedDocIds([]);
     })();
@@ -2340,7 +2600,12 @@ function MainApp() {
     if (!persisted.meetingTitle) {
       setPersisted((cur) => ({ ...cur, meetingTitle: generateDefaultMeetingTitle() }));
     }
-    void runMeetingWarmup();
+    // 500ms 防抖：会前预热会强杀并重拉 Bridge 进程，用户在"自定义应答
+    // 风格"输入框敲字或连勾文档时，绝不能每按一键就重拉一次 Python。
+    const timer = window.setTimeout(() => {
+      void runMeetingWarmup();
+    }, 500);
+    return () => window.clearTimeout(timer);
   }, [
     screen,
     activeProjectId,
@@ -2445,92 +2710,21 @@ function MainApp() {
   useEffect(() => {
     if (!activeMeetingId || !meetingStartedAt) return;
     if (meetingStatus === "idle") return;
+    // 流式回答正在吐字时跳过：每来一个 delta 都触发一次全量 diff 太浪费，
+    // 等 answer 完成事件更新 batches 后自然会再保存一次。
+    // ⚠️ 会议已结束/出错时必须放行，否则最终状态（completed/error）
+    //    会被卡住的流式 id 挡住，永远落不了库。
+    if (
+      answerStreamId.current !== null &&
+      meetingStatus !== "ended" &&
+      meetingStatus !== "error"
+    ) {
+      return;
+    }
     const meetingTitleToSave =
       activeMeetingTitle.trim() ||
       persisted.meetingTitle.trim() ||
       "未命名会议";
-    const record: MeetingRecord = {
-      id: activeMeetingId,
-      title: meetingTitleToSave,
-      startedAt: meetingStartedAt,
-      endedAt: meetingEndedAt,
-      status:
-        meetingStatus === "ended" || meetingStatus === "error"
-          ? "completed"
-          : "active",
-      scene: persisted.scene || "general",
-      runtimeConfig: {
-        provider: persisted.llmProvider || "config.py 默认",
-        model: persisted.llmModel || "供应商默认模型",
-        asrProvider: persisted.asrProvider || "config.py 默认",
-        asrLang: persisted.asrLang || "zh_en",
-        timeoutSeconds: 12,
-        suggestionCount: persisted.suggestionCount,
-        silenceSeconds: persisted.silenceSeconds,
-        glossaryStatus: hotwordsStatus?.status || "pending",
-        glossaryCount: hotwordsStatus?.count || 0,
-      },
-      meetingMode: persisted.meetingMode || "in_person",
-      projectId: activeProjectId,
-      // 落库时固化合并链：speakerId 改写到最终归属，名字与会中显示一致。
-      // 落库时固化合并链：speakerId 改写到最终归属，名字与会中显示一致；并确保 ID 唯一防冲突
-      transcript: (() => {
-        const seenIds = new Set<string>();
-        const result: TranscriptItem[] = [];
-        for (const item of transcript) {
-          if (!item.isFinal) continue;
-          const resolvedId = resolveSpeakerId(item.speakerId);
-          let itemId = item.id;
-          if (seenIds.has(itemId)) {
-            itemId = `${itemId}-${result.length + 1}`;
-          }
-          seenIds.add(itemId);
-          result.push({
-            ...item,
-            id: itemId,
-            speakerId: resolvedId,
-            speaker: displaySpeaker({ ...item, speakerId: resolvedId }),
-          });
-        }
-        return result;
-      })(),
-      batches: (() => {
-        const seenIds = new Set<string>();
-        const result: SuggestionBatch[] = [];
-        for (const b of batches) {
-          let bId = b.id;
-          if (seenIds.has(bId)) {
-            bId = `${bId}-${result.length + 1}`;
-          }
-          seenIds.add(bId);
-          result.push({ ...b, id: bId });
-        }
-        return result;
-      })(),
-      speakers: (() => {
-        const seenIds = new Set<string>();
-        const list = Object.values(speakers).filter((profile) => !profile.mergedInto);
-        const result: typeof list = [];
-        for (const sp of list) {
-          const spId = String(sp.id);
-          if (seenIds.has(spId)) continue;
-          seenIds.add(spId);
-          result.push(sp);
-        }
-        return result;
-      })(),
-      audioPath: recordedAudio?.path ?? null,
-      audioSeconds: recordedAudio?.seconds ?? null,
-      micAudioPath: recordedAudio?.tracks?.mic?.path ?? null,
-      micAudioSeconds: recordedAudio?.tracks?.mic?.seconds ?? null,
-      systemAudioPath: recordedAudio?.tracks?.system?.path ?? null,
-      systemAudioSeconds: recordedAudio?.tracks?.system?.seconds ?? null,
-      hotwords: hotwordsStatus || undefined,
-      lastError: lastMeetingError,
-      // 不在此处重复写快照：会中自动保存频繁触发，
-      // 快照已在 startMeeting 时落库，数据层对空数组也不会覆写
-      documents: [],
-    };
     if (lastIncrementalRecordRef.current?.id !== activeMeetingId) {
       lastIncrementalRecordRef.current = null;
       incrementalDirtySinceRef.current = Date.now();
@@ -2543,6 +2737,79 @@ function MainApp() {
       2000 - (Date.now() - incrementalDirtySinceRef.current),
     );
     const timer = window.setTimeout(() => {
+      // ⚠️ record 的构造移进 setTimeout：几百条转写/批次的归一化是
+      //    O(L+N) 的工作，每次状态变化都同步做一遍会拖慢会中 UI。
+      const record: MeetingRecord = {
+        id: activeMeetingId,
+        title: meetingTitleToSave,
+        startedAt: meetingStartedAt,
+        endedAt: meetingEndedAt,
+        status:
+          meetingStatus === "ended" || meetingStatus === "error"
+            ? "completed"
+            : "active",
+        scene: persisted.scene || "general",
+        runtimeConfig: buildRuntimeConfigSnapshot(persisted, hotwordsStatus),
+        meetingMode: persisted.meetingMode || "in_person",
+        projectId: activeProjectId,
+        // 落库时固化合并链：speakerId 改写到最终归属，名字与会中显示一致；并确保 ID 唯一防冲突
+        transcript: (() => {
+          const seenIds = new Set<string>();
+          const result: TranscriptItem[] = [];
+          for (const item of transcript) {
+            if (!item.isFinal) continue;
+            const resolvedId = resolveSpeakerId(item.speakerId);
+            let itemId = item.id;
+            if (seenIds.has(itemId)) {
+              itemId = `${itemId}-${result.length + 1}`;
+            }
+            seenIds.add(itemId);
+            result.push({
+              ...item,
+              id: itemId,
+              speakerId: resolvedId,
+              speaker: displaySpeaker({ ...item, speakerId: resolvedId }),
+            });
+          }
+          return result;
+        })(),
+        batches: (() => {
+          const seenIds = new Set<string>();
+          const result: SuggestionBatch[] = [];
+          for (const b of batches) {
+            let bId = b.id;
+            if (seenIds.has(bId)) {
+              bId = `${bId}-${result.length + 1}`;
+            }
+            seenIds.add(bId);
+            result.push({ ...b, id: bId });
+          }
+          return result;
+        })(),
+        speakers: (() => {
+          const seenIds = new Set<string>();
+          const list = Object.values(speakers).filter((profile) => !profile.mergedInto);
+          const result: typeof list = [];
+          for (const sp of list) {
+            const spId = String(sp.id);
+            if (seenIds.has(spId)) continue;
+            seenIds.add(spId);
+            result.push(sp);
+          }
+          return result;
+        })(),
+        audioPath: recordedAudio?.path ?? null,
+        audioSeconds: recordedAudio?.seconds ?? null,
+        micAudioPath: recordedAudio?.tracks?.mic?.path ?? null,
+        micAudioSeconds: recordedAudio?.tracks?.mic?.seconds ?? null,
+        systemAudioPath: recordedAudio?.tracks?.system?.path ?? null,
+        systemAudioSeconds: recordedAudio?.tracks?.system?.seconds ?? null,
+        hotwords: hotwordsStatus || undefined,
+        lastError: lastMeetingError,
+        // 不在此处重复写快照：会中自动保存频繁触发，
+        // 快照已在 startMeeting 时落库，数据层对空数组也不会覆写
+        documents: [],
+      };
       if (!window.meetingCopilot?.saveMeetingDelta) {
         void saveRecord(record).catch(() => notify("会议记录保存失败"));
         return;
@@ -2553,14 +2820,21 @@ function MainApp() {
         .then(() => {
           lastIncrementalRecordRef.current = record;
           incrementalDirtySinceRef.current = null;
-          setRecords((current) => [
-            {
-              ...record,
-              notesMarkdown: current.find((item) => item.id === record.id)?.notesMarkdown,
-              notesUpdatedAt: current.find((item) => item.id === record.id)?.notesUpdatedAt,
-            },
-            ...current.filter((item) => item.id !== record.id),
-          ].sort((a, b) => b.startedAt - a.startedAt));
+          setRecords((current) => {
+            const existing = current.find((item) => item.id === record.id);
+            return [
+              {
+                ...record,
+                // 增量保存不带笔记 / 纪要 / 知识范围快照；这些字段以
+                // 内存中已有的为准，绝不能被会中保存抹掉
+                documents: existing?.documents || record.documents,
+                minutes: existing?.minutes || record.minutes,
+                notesMarkdown: existing?.notesMarkdown,
+                notesUpdatedAt: existing?.notesUpdatedAt,
+              },
+              ...current.filter((item) => item.id !== record.id),
+            ].sort((a, b) => b.startedAt - a.startedAt);
+          });
         })
         .catch(() => notify("会议记录增量保存失败，将在下次变化时重试"));
     }, Math.min(250, maxDelayRemaining));
@@ -2578,6 +2852,16 @@ function MainApp() {
     hotwordsStatus,
     lastMeetingError,
     persisted.scene,
+    persisted.meetingTitle,
+    persisted.llmProvider,
+    persisted.llmModel,
+    persisted.asrProvider,
+    persisted.asrModel,
+    persisted.asrLang,
+    persisted.suggestionCount,
+    persisted.silenceSeconds,
+    persisted.responseTone,
+    persisted.customTonePrompt,
     speakers,
     transcript,
   ]);
@@ -2762,8 +3046,11 @@ function MainApp() {
         setMeetingStatus("live");
         setRecordingCue(false);
         const mid = activeMeetingIdRef.current;
-        if (mid && window.meetingCopilot?.saveMeetingRecord) {
-          void window.meetingCopilot.saveMeetingRecord({
+        if (mid && window.meetingCopilot) {
+          // ⚠️ 绝不能用 saveMeetingRecord({ transcript: [], batches: [] })
+          //    全量覆写：那会清掉已落库的转写、知识范围快照和配置。
+          //    这里只更新元数据（标题 / 计时起点 / 项目 / 运行时配置）。
+          const startSnapshot: MeetingRecord = {
             id: mid,
             title:
               activeMeetingTitleRef.current ||
@@ -2774,9 +3061,30 @@ function MainApp() {
             meetingMode: persisted.meetingMode || "in_person",
             scene: persisted.scene || "general",
             projectId: activeProjectId,
+            runtimeConfig: buildRuntimeConfigSnapshot(persisted, hotwordsStatus),
             transcript: [],
             batches: [],
-          });
+          };
+          if (window.meetingCopilot.saveMeetingDelta) {
+            void window.meetingCopilot
+              .saveMeetingDelta({
+                meeting: startSnapshot,
+                transcriptsUpsert: [],
+                transcriptDeleteIds: [],
+                batchesUpsert: [],
+                batchDeleteIds: [],
+              })
+              .catch(() => {
+                // 会议档案不存在等异常：退回全量保存兜底
+                void window.meetingCopilot!
+                  .saveMeetingRecord(startSnapshot)
+                  .catch(() => undefined);
+              });
+          } else {
+            void window.meetingCopilot
+              .saveMeetingRecord(startSnapshot)
+              .catch(() => undefined);
+          }
         }
       }
       if (startupAction.cancel) {
@@ -3001,7 +3309,11 @@ function MainApp() {
     }
     if (event.type === "error") {
       const errorMessage = String(event.message || "").trim();
-      if (activeMeetingId && errorMessage && event.stage !== "device_test") {
+      // 挂载注册的事件回调引用的是 ref 里的最新闭包，但恢复出来的活跃
+      // 会议可能先于本轮渲染生效 —— 必须同时看 ref 里的当前会议 id，
+      // 否则会中错误写不进 lastMeetingError。
+      const currentMid = activeMeetingIdRef.current || activeMeetingId;
+      if (currentMid && errorMessage && event.stage !== "device_test") {
         setLastMeetingError({
           stage: String(event.stage || "meeting"),
           message: errorMessage,
@@ -3035,6 +3347,9 @@ function MainApp() {
     }
     if (event.type === "ended" || event.type === "bridge_closed") {
       if (event.type === "bridge_closed" && meetingFatalError.current) return;
+      // 桥接已退出：流式回答不会再有 answer 收尾事件，别让卡住的
+      // 流式 id 挡住最终一次增量保存
+      answerStreamId.current = null;
       setSuggesting(false);
       setMeetingStatus("ended");
       setMeetingEndedAt((current) => current || Date.now());
@@ -3241,6 +3556,7 @@ function MainApp() {
     setActiveMeetingId(recordId);
     lastIncrementalRecordRef.current = null;
     incrementalDirtySinceRef.current = null;
+    answerStreamId.current = null;
     setMeetingStartedAt(null);
     setMeetingEndedAt(undefined);
     setSelectedRecordId(null);
@@ -3266,8 +3582,11 @@ function MainApp() {
       setTimeout(() => {
         const liveAt = Date.now();
         setMeetingStartedAt(liveAt);
-        const timedDemo = demoTranscript.map((item, index) => {
-          const [audioStart, audioEnd] = DEMO_AUDIO_WINDOWS[index];
+        const freshDemo = createDemoData();
+        const timedDemo = freshDemo.transcript.map((item, index) => {
+          // 越界兜底：demo 文案条数变化时不得让解构 undefined 炸掉演示模式
+          const window_ = DEMO_AUDIO_WINDOWS[index] || DEMO_AUDIO_WINDOWS.at(-1)!;
+          const [audioStart, audioEnd] = window_;
           return {
             ...item,
             at: liveAt + audioEnd * 1000,
@@ -3276,7 +3595,7 @@ function MainApp() {
           };
         });
         setTranscript(timedDemo);
-        setBatches([demoBatch]);
+        setBatches([freshDemo.batch]);
         // 演示模式同样登记说话人，保证说话人菜单行为与真实链路一致
         registerSpeakersFrom(timedDemo, "2");
         setMeetingStatus("live");
@@ -3299,20 +3618,12 @@ function MainApp() {
         responseTone: persisted.responseTone || "direct",
         customTonePrompt: persisted.customTonePrompt || "",
         projectId: activeProjectId,
-        runtimeConfig: {
-          provider: persisted.llmProvider || "config.py 默认",
-          model: persisted.llmModel || "供应商默认模型",
-          asrProvider: persisted.asrProvider || "config.py 默认",
-          asrModel: persisted.asrModel,
-          asrLang: persisted.asrLang || "zh_en",
-          timeoutSeconds: 12,
-          suggestionCount: persisted.suggestionCount,
-          silenceSeconds: persisted.silenceSeconds,
-          responseTone: persisted.responseTone || "direct",
-          customTonePrompt: persisted.customTonePrompt || "",
-          glossaryStatus: "pending",
-          glossaryCount: 0,
-        },
+        runtimeConfig: buildRuntimeConfigSnapshot(persisted, {
+          status: "pending",
+          count: 0,
+          vocabularyId: null,
+          reason: null,
+        }),
         hotwords: { status: "pending", count: 0 },
         transcript: [],
         batches: [],
@@ -3500,10 +3811,6 @@ function MainApp() {
     recordId: string,
     recordTitle: string,
     opts: {
-      splitChars?: number;
-      enrollMode?: string;
-      forceReextract?: boolean;
-      cleanup?: boolean;
       meThreshold?: number;
       clusterThreshold?: number;
       provider?: string;
@@ -3550,9 +3857,40 @@ function MainApp() {
         ),
       );
       const s = result.summary;
-      const successMsg = `完成：${s?.speakerCount ?? "?"} 人 · ${
-        s?.segmentCount ?? "?"
-      } 段语音${s?.elapsedSec != null ? ` · ${s.elapsedSec}s` : ""}`;
+      // 离线分离的质量摘要：置信度降级、过长切开、文字整理与质量原因
+      // 都要讲清楚，否则用户不知道该不该信这版归属
+      const confidenceLabel =
+        s?.confidence === "high"
+          ? "高置信"
+          : s?.confidence === "not_recommended"
+            ? "不建议使用"
+            : s?.confidence === "coarse"
+              ? "粗分"
+              : "";
+      const successMsg =
+        `完成：${s?.speakerCount ?? "?"} 人 · ${s?.segmentCount ?? "?"} 段语音` +
+        (s?.splitItems
+          ? ` · ${s.splitItems} 条过长转写已按说话人切开（共 ${s.transcriptItems ?? "?"} 段）`
+          : "") +
+        (s?.enrollUsed
+          ? s?.meDecision === "threshold"
+            ? " · 声纹按固定阈值认「我」（簇判据不成立）"
+            : " · 已用声纹认「我」"
+          : " · 未用声纹") +
+        (s?.systemAudioOnly
+          ? ` · 仅系统音轨${confidenceLabel ? ` · ${confidenceLabel}` : ""}`
+          : "") +
+        (!s?.systemAudioOnly && confidenceLabel ? ` · ${confidenceLabel}` : "") +
+        (s?.cleanupStatus === "ok"
+          ? ` · 已整理 ${s.cleanupChanged ?? 0} 段文字`
+          : s?.cleanupStatus === "failed"
+            ? ` · 文字整理失败，已保留原文${
+                s.cleanupReason ? `（${s.cleanupReason.slice(0, 80)}）` : ""
+              }`
+            : "") +
+        (s?.qualityReasons?.length ? `（${s.qualityReasons.join("；")}）` : "") +
+        (s?.elapsedSec != null ? ` · ${s.elapsedSec}s` : "") +
+        "。点说话人名字改名，点某一段可以单独改派。";
       setBackgroundTasks((prev) => ({
         ...prev,
         [taskKey]: {
@@ -3666,7 +4004,9 @@ function MainApp() {
 
   async function toggleRecording() {
     const nextRecordingPaused = !recordingPaused;
-    const nextSuggestionsPaused = nextRecordingPaused ? true : false;
+    // 暂停录制时建议同步暂停；恢复录制时保留用户此前手动设置的建议暂停状态，
+    // 不能硬编码 false 把"手动暂停建议"也一起解除了。
+    const nextSuggestionsPaused = nextRecordingPaused ? true : suggestionsPaused;
     setRecordingPaused(nextRecordingPaused);
     setSuggestionsPaused(nextSuggestionsPaused);
     if (nextRecordingPaused) audioLevelStore.set(0);
@@ -3739,11 +4079,6 @@ function MainApp() {
       ...current,
     ]);
   }, [meetingStatus]);
-
-  function notify(message: string) {
-    setToast(message);
-    window.setTimeout(() => setToast(""), 1800);
-  }
 
   /** 所有“新建会议”入口都从这里进入，确保本场从不继承上场项目或文档勾选。 */
   function enterPrepare(mode?: "in_person" | "online") {
@@ -3956,37 +4291,16 @@ function MainApp() {
             onAsk={sendQuestion}
             onSuggestNow={suggestNow}
             suggesting={suggesting}
-            onOpenFloating={() =>
-              void window.meetingCopilot?.openFloatingStrategy()
-            }
+            onOpenFloating={stableOnOpenFloating}
             onPauseRecording={toggleRecording}
             onPauseSuggestions={toggleSuggestions}
             onStop={stopMeeting}
-            onCopy={(value) => {
-              void navigator.clipboard.writeText(value);
-              notify("话术已复制");
-            }}
-            onAdopt={adoptSuggestion}
+            onCopy={stableOnCopy}
+            onAdopt={stableAdoptSuggestion}
             asrConnection={asrConnection}
-            resolveSpeakerName={displaySpeaker}
-            resolveSpeakerKey={(item) =>
-              resolveSpeakerId(item.speakerId) || `name:${item.speaker}`
-            }
-            onOpenSpeakerMenu={(speakerId, itemId, segmentIds, rect, scope) => {
-              const pos = placeFixedMenu(rect, {
-                width: 240,
-                estimatedHeight: scope === "speaker" ? 280 : 220,
-              });
-              setSpeakerMenu({
-                scope,
-                speakerId,
-                itemId,
-                segmentIds,
-                x: pos.x,
-                y: pos.y,
-                openAbove: pos.openAbove,
-              });
-            }}
+            resolveSpeakerName={stableDisplaySpeaker}
+            resolveSpeakerKey={stableResolveSpeakerKey}
+            onOpenSpeakerMenu={stableOnOpenSpeakerMenu}
           />
         )}
         {screen === "history" && (
@@ -4002,10 +4316,7 @@ function MainApp() {
           <HistoryDetailScreen
             record={selectedRecord}
             onBack={() => setScreen("history")}
-            onCopy={(value) => {
-              void navigator.clipboard.writeText(value);
-              notify("话术已复制");
-            }}
+            onCopy={stableOnCopy}
             onExport={(format) => void exportRecord(selectedRecord.id, format)}
             onDelete={() => deleteRecords([selectedRecord.id])}
             onNotify={notify}
@@ -4342,28 +4653,6 @@ function StatusPill({ ok, label }: { ok: boolean; label: string }) {
   );
 }
 
-function CheckLine({
-  checked,
-  label,
-  detail,
-}: {
-  checked: boolean;
-  label: string;
-  detail: string;
-}) {
-  return (
-    <div className="check-line">
-      <span className={`check-dot ${checked ? "checked" : ""}`}>
-        {checked ? <Check size={13} /> : <Clock3 size={13} />}
-      </span>
-      <span>
-        <strong>{label}</strong>
-        <small>{detail}</small>
-      </span>
-    </div>
-  );
-}
-
 function PrepareScreen({
   persisted,
   devices,
@@ -4475,7 +4764,7 @@ function PrepareScreen({
               <option value="zh_en">中英混用</option>
             </select>
             <small className="field-hint">
-              本场会议会使用该选择；KMS、EKP、Markdown 等专有名词仍交给热词词表处理。
+              本场会议会使用该选择；KMS、ERP、Markdown 等专有名词仍交给热词词表处理。
             </small>
           </label>
         </div>
@@ -4889,42 +5178,76 @@ function MeetingScreen({
     [transcript, resolveSpeakerKey],
   );
 
-  function locateSuggestionBatch(batch: SuggestionBatch) {
-    const location = findTranscriptIdsForContext(
-      transcript,
-      getSuggestionContext(batch),
-    );
-    if (!location.ids.length) return;
-    setLocatedTranscriptIds(location.ids);
-    setLocatedBatchId(batch.id);
-    window.requestAnimationFrame(() => {
-      transcriptItemRefs.current
-        .get(location.targetId || location.ids.at(-1) || "")
-        ?.scrollIntoView({ block: "center", behavior: "smooth" });
-    });
-  }
+  // 只要有任何一批"有内容"的建议，任何已定稿行都能定位到它最近的一批。
+  // ⚠️ 绝不能在渲染每条转写时调用 findNearestSuggestionBatchForTranscript ——
+  //    那是 O(行数 × 批次数) 的扫描，长会议里几百行直接把会中打字拖卡。
+  const hasLocatableSuggestions = useMemo(
+    () => batches.some((batch) => (batch.suggestions?.length || 0) > 0),
+    [batches],
+  );
 
-  function locateSuggestionFromTranscript(item: DisplayUtterance) {
-    const match = findNearestSuggestionBatchForTranscript(
-      transcript,
-      batches,
-      item.segmentIds,
-    );
-    if (!match) return;
-    const contextSelection = findTranscriptIdsForContext(
-      transcript,
-      match.context,
-    );
-    setLocatedTranscriptIds(
-      contextSelection.ids.length ? contextSelection.ids : item.segmentIds,
-    );
-    setLocatedBatchId(match.batch.id);
-    window.requestAnimationFrame(() => {
-      suggestionBatchRefs.current
-        .get(match.batch.id)
-        ?.scrollIntoView({ block: "center", behavior: "smooth" });
-    });
-  }
+  // 稳定的 ref 注册回调：每次渲染新建箭头函数会让 Utterance /
+  // SuggestionBatchGroup 的 memo 全部失效
+  const registerUtteranceNode = useCallback(
+    (segmentIds: string[], node: HTMLElement | null) => {
+      for (const id of segmentIds) {
+        if (node) transcriptItemRefs.current.set(id, node);
+        else transcriptItemRefs.current.delete(id);
+      }
+    },
+    [],
+  );
+  const registerBatchNode = useCallback(
+    (batchId: string, node: HTMLElement | null) => {
+      if (node) suggestionBatchRefs.current.set(batchId, node);
+      else suggestionBatchRefs.current.delete(batchId);
+    },
+    [],
+  );
+
+  const locateSuggestionBatch = useCallback(
+    (batch: SuggestionBatch) => {
+      const location = findTranscriptIdsForContext(
+        transcript,
+        getSuggestionContext(batch),
+      );
+      if (!location.ids.length) return;
+      setLocatedTranscriptIds(location.ids);
+      setLocatedBatchId(batch.id);
+      window.requestAnimationFrame(() => {
+        transcriptItemRefs.current
+          .get(location.targetId || location.ids.at(-1) || "")
+          ?.scrollIntoView({ block: "center", behavior: "smooth" });
+      });
+    },
+    [transcript],
+  );
+
+  // 真正点击"定位建议"时才做一次最近批次搜索（O(批次) 级别，可接受）
+  const locateSuggestionFromTranscript = useCallback(
+    (item: DisplayUtterance) => {
+      const match = findNearestSuggestionBatchForTranscript(
+        transcript,
+        batches,
+        item.segmentIds,
+      );
+      if (!match) return;
+      const contextSelection = findTranscriptIdsForContext(
+        transcript,
+        match.context,
+      );
+      setLocatedTranscriptIds(
+        contextSelection.ids.length ? contextSelection.ids : item.segmentIds,
+      );
+      setLocatedBatchId(match.batch.id);
+      window.requestAnimationFrame(() => {
+        suggestionBatchRefs.current
+          .get(match.batch.id)
+          ?.scrollIntoView({ block: "center", behavior: "smooth" });
+      });
+    },
+    [transcript, batches],
+  );
 
   useEffect(() => {
     const el = streamRef.current;
@@ -5062,20 +5385,11 @@ function MeetingScreen({
                   isLocated={item.segmentIds.some((id) =>
                     locatedTranscriptIds.includes(id),
                   )}
-                  canLocateSuggestion={Boolean(
-                    findNearestSuggestionBatchForTranscript(
-                      transcript,
-                      batches,
-                      item.segmentIds,
-                    ),
-                  )}
+                  canLocateSuggestion={
+                    hasLocatableSuggestions && item.isFinal !== false
+                  }
                   onLocateSuggestion={locateSuggestionFromTranscript}
-                  onRegister={(node) => {
-                    for (const id of item.segmentIds) {
-                      if (node) transcriptItemRefs.current.set(id, node);
-                      else transcriptItemRefs.current.delete(id);
-                    }
-                  }}
+                  onRegister={registerUtteranceNode}
                   onOpenSpeakerMenu={onOpenSpeakerMenu}
                 />
               ))
@@ -5175,10 +5489,7 @@ function MeetingScreen({
                   onLocateTranscript={locateSuggestionBatch}
                   canLocateTranscript={transcript.length > 0}
                   isLocated={locatedBatchId === batch.id}
-                  batchRef={(node) => {
-                    if (node) suggestionBatchRefs.current.set(batch.id, node);
-                    else suggestionBatchRefs.current.delete(batch.id);
-                  }}
+                  batchRef={registerBatchNode}
                 />
               ))
             )}
@@ -5217,17 +5528,22 @@ const SuggestionBatchGroup = memo(function SuggestionBatchGroup({
   /** 定位到本批建议所依据的转写上下文 */
   onLocateTranscript?: (batch: SuggestionBatch) => void;
   canLocateTranscript?: boolean;
-  batchRef?: (node: HTMLElement | null) => void;
+  /** 注册/注销批次 DOM：供"从转写定位建议"滚动使用 */
+  batchRef?: (batchId: string, node: HTMLElement | null) => void;
   isLocated?: boolean;
 }) {
   // 采纳后同批其余条目降权，让"我当时选了哪条"一眼可见（此前只有边框色差别）
   const adoptedIndex = batch.suggestions.findIndex((s) => s.adopted);
+  const registerBatch = useCallback(
+    (node: HTMLElement | null) => batchRef?.(batch.id, node),
+    [batchRef, batch.id],
+  );
   return (
     <section
       className={`suggestion-batch ${isLatest ? "latest" : ""} ${
         isLocated ? "located" : ""
       }`}
-      ref={batchRef}
+      ref={registerBatch}
     >
       <div className="batch-heading">
         <span className={`batch-marker ${isLatest ? "latest" : ""}`}>
@@ -5506,22 +5822,29 @@ function HistoryScreen({
   const [loading, setLoading] = useState(false);
   const historyRequestRef = useRef(0);
   const normalizedQuery = query.trim().toLowerCase();
-  const filtered = records.filter((record) => {
-    if (!normalizedQuery) return true;
-    return [
-      record.title,
-      ...record.transcript.map((item) => `${item.speaker} ${item.text}`),
-      ...record.batches.flatMap((batch) =>
-        batch.suggestions.map(
-          (suggestion) => `${suggestion.intent} ${suggestion.script}`,
+  // 桌面端分页模式（listMeetingSummaries 可用）下，搜索已在后端完成：
+  // 绝不能每渲染都把全部 records 的转写/建议串起来做一次全量过滤 ——
+  // 这在长会议记录多的时候是一次 O(全部记录×全部正文) 的遍历。
+  const paginated = Boolean(window.meetingCopilot?.listMeetingSummaries);
+  const filtered = useMemo(() => {
+    if (paginated) return [];
+    return records.filter((record) => {
+      if (!normalizedQuery) return true;
+      return [
+        record.title,
+        ...record.transcript.map((item) => `${item.speaker} ${item.text}`),
+        ...record.batches.flatMap((batch) =>
+          batch.suggestions.map(
+            (suggestion) => `${suggestion.intent} ${suggestion.script}`,
+          ),
         ),
-      ),
-    ]
-      .join(" ")
-      .toLowerCase()
-      .includes(normalizedQuery);
-  });
-  const displayed = window.meetingCopilot?.listMeetingSummaries ? pageRecords : filtered;
+      ]
+        .join(" ")
+        .toLowerCase()
+        .includes(normalizedQuery);
+    });
+  }, [paginated, records, normalizedQuery]);
+  const displayed = paginated ? pageRecords : filtered;
   const selectableIds = displayed
     .filter((record) => record.id !== liveMeetingId)
     .map((record) => record.id);
@@ -6137,196 +6460,203 @@ function stripMinutesEvidenceMarkers(source: string): string {
  * 纪要内容来自受控提示词，但仍按普通文本解析而不是注入 HTML。
  * 这里覆盖纪要会实际产出的标题、列表、任务项、表格、引用和分隔线；
  * 复制按钮复制过滤证据标记后的纯净文本。
+ *
+ * memo + useMemo：解析结果随 source 缓存，笔记编辑器每敲一键
+ * （或父组件重渲染）都不再重复整篇 Markdown 解析。
  */
-function MarkdownDocument({
+const MarkdownDocument = memo(function MarkdownDocument({
   source,
   onEvidenceClick,
 }: {
   source: string;
   onEvidenceClick?: (transcriptId: string) => void;
 }) {
-  const lines = source.replace(/\r\n?/g, "\n").split("\n");
-  const blocks: React.ReactNode[] = [];
-  const isBlockStart = (line: string, next = "") =>
-    /^(#{1,6})\s+/.test(line) ||
-    /^\s*([-*_])(?:\s*\1){2,}\s*$/.test(line) ||
-    /^\s*[-*]\s+/.test(line) ||
-    /^\s*\d+\.\s+/.test(line) ||
-    /^\s*>\s?/.test(line) ||
-    /^```/.test(line) ||
-    (line.includes("|") && /^\s*\|?[\s:|-]+\|\s*$/.test(next));
+  const blocks: React.ReactNode[] = useMemo(() => {
+    const lines = source.replace(/\r\n?/g, "\n").split("\n");
+    const built: React.ReactNode[] = [];
+    const isBlockStart = (line: string, next = "") =>
+      /^(#{1,6})\s+/.test(line) ||
+      /^\s*([-*_])(?:\s*\1){2,}\s*$/.test(line) ||
+      /^\s*[-*]\s+/.test(line) ||
+      /^\s*\d+\.\s+/.test(line) ||
+      /^\s*>\s?/.test(line) ||
+      /^```/.test(line) ||
+      (line.includes("|") && /^\s*\|?[\s:|-]+\|\s*$/.test(next));
 
-  for (let index = 0; index < lines.length; ) {
-    const line = lines[index];
-    if (!line.trim()) {
-      index += 1;
-      continue;
-    }
-
-    if (line.startsWith("```")) {
-      const code: string[] = [];
-      index += 1;
-      while (index < lines.length && !lines[index].startsWith("```")) {
-        code.push(lines[index]);
+    for (let index = 0; index < lines.length; ) {
+      const line = lines[index];
+      if (!line.trim()) {
         index += 1;
+        continue;
       }
-      index += 1;
-      blocks.push(
-        <pre className="markdown-code-block" key={`code-${index}`}>
-          <code>{code.join("\n")}</code>
-        </pre>,
-      );
-      continue;
-    }
 
-    const heading = line.match(/^(#{1,6})\s+(.+)$/);
-    if (heading) {
-      const level = Math.min(4, heading[1].length);
-      const content = renderMarkdownInline(heading[2], onEvidenceClick);
-      if (level === 1) blocks.push(<h1 key={`h-${index}`}>{content}</h1>);
-      if (level === 2) blocks.push(<h2 key={`h-${index}`}>{content}</h2>);
-      if (level === 3) blocks.push(<h3 key={`h-${index}`}>{content}</h3>);
-      if (level === 4) blocks.push(<h4 key={`h-${index}`}>{content}</h4>);
-      index += 1;
-      continue;
-    }
-
-    if (/^\s*([-*_])(?:\s*\1){2,}\s*$/.test(line)) {
-      blocks.push(<hr key={`hr-${index}`} />);
-      index += 1;
-      continue;
-    }
-
-    if (
-      line.includes("|") &&
-      index + 1 < lines.length &&
-      /^\s*\|?[\s:|-]+\|\s*$/.test(lines[index + 1])
-    ) {
-      const cells = (value: string) =>
-        value
-          .trim()
-          .replace(/^\||\|$/g, "")
-          .split("|")
-          .map((cell) => cell.trim());
-      const header = cells(line);
-      const rows: string[][] = [];
-      index += 2;
-      while (index < lines.length && lines[index].includes("|")) {
-        rows.push(cells(lines[index]));
+      if (line.startsWith("```")) {
+        const code: string[] = [];
         index += 1;
+        while (index < lines.length && !lines[index].startsWith("```")) {
+          code.push(lines[index]);
+          index += 1;
+        }
+        index += 1;
+        built.push(
+          <pre className="markdown-code-block" key={`code-${index}`}>
+            <code>{code.join("\n")}</code>
+          </pre>,
+        );
+        continue;
       }
-      blocks.push(
-        <div className="markdown-table-wrap" key={`table-${index}`}>
-          <table>
-            <thead>
-              <tr>
-                {header.map((cell, cellIndex) => (
-                  <th key={cellIndex}>{renderMarkdownInline(cell, onEvidenceClick)}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((row, rowIndex) => (
-                <tr key={rowIndex}>
-                  {header.map((_, cellIndex) => (
-                    <td key={cellIndex}>
-                      {renderMarkdownInline(row[cellIndex] || "", onEvidenceClick)}
-                    </td>
+
+      const heading = line.match(/^(#{1,6})\s+(.+)$/);
+      if (heading) {
+        const level = Math.min(4, heading[1].length);
+        const content = renderMarkdownInline(heading[2], onEvidenceClick);
+        if (level === 1) built.push(<h1 key={`h-${index}`}>{content}</h1>);
+        if (level === 2) built.push(<h2 key={`h-${index}`}>{content}</h2>);
+        if (level === 3) built.push(<h3 key={`h-${index}`}>{content}</h3>);
+        if (level === 4) built.push(<h4 key={`h-${index}`}>{content}</h4>);
+        index += 1;
+        continue;
+      }
+
+      if (/^\s*([-*_])(?:\s*\1){2,}\s*$/.test(line)) {
+        built.push(<hr key={`hr-${index}`} />);
+        index += 1;
+        continue;
+      }
+
+      if (
+        line.includes("|") &&
+        index + 1 < lines.length &&
+        /^\s*\|?[\s:|-]+\|\s*$/.test(lines[index + 1])
+      ) {
+        const cells = (value: string) =>
+          value
+            .trim()
+            .replace(/^\||\|$/g, "")
+            .split("|")
+            .map((cell) => cell.trim());
+        const header = cells(line);
+        const rows: string[][] = [];
+        index += 2;
+        while (index < lines.length && lines[index].includes("|")) {
+          rows.push(cells(lines[index]));
+          index += 1;
+        }
+        built.push(
+          <div className="markdown-table-wrap" key={`table-${index}`}>
+            <table>
+              <thead>
+                <tr>
+                  {header.map((cell, cellIndex) => (
+                    <th key={cellIndex}>{renderMarkdownInline(cell, onEvidenceClick)}</th>
                   ))}
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>,
-      );
-      continue;
-    }
-
-    if (/^\s*[-*]\s+/.test(line)) {
-      const items: Array<{ text: string; task: boolean; checked: boolean }> = [];
-      while (index < lines.length) {
-        const match = lines[index].match(/^\s*[-*]\s+(.+)$/);
-        if (!match) break;
-        const task = match[1].match(/^\[([ xX])\]\s*(.*)$/);
-        items.push({
-          text: task ? task[2] : match[1],
-          task: Boolean(task),
-          checked: task ? task[1].toLowerCase() === "x" : false,
-        });
-        index += 1;
+              </thead>
+              <tbody>
+                {rows.map((row, rowIndex) => (
+                  <tr key={rowIndex}>
+                    {header.map((_, cellIndex) => (
+                      <td key={cellIndex}>
+                        {renderMarkdownInline(row[cellIndex] || "", onEvidenceClick)}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>,
+        );
+        continue;
       }
-      blocks.push(
-        <ul
-          className={items.some((item) => item.task) ? "markdown-task-list" : ""}
-          key={`ul-${index}`}
-        >
-          {items.map((item, itemIndex) => (
-            <li key={itemIndex}>
-              {item.task && (
-                <span
-                  className={`markdown-checkbox ${item.checked ? "checked" : ""}`}
-                  aria-hidden="true"
-                >
-                  {item.checked && <Check size={10} />}
-                </span>
-              )}
-              <span>{renderMarkdownInline(item.text, onEvidenceClick)}</span>
-            </li>
-          ))}
-        </ul>,
-      );
-      continue;
-    }
 
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const items: string[] = [];
-      while (index < lines.length) {
-        const match = lines[index].match(/^\s*\d+\.\s+(.+)$/);
-        if (!match) break;
-        items.push(match[1]);
-        index += 1;
+      if (/^\s*[-*]\s+/.test(line)) {
+        const items: Array<{ text: string; task: boolean; checked: boolean }> = [];
+        while (index < lines.length) {
+          const match = lines[index].match(/^\s*[-*]\s+(.+)$/);
+          if (!match) break;
+          const task = match[1].match(/^\[([ xX])\]\s*(.*)$/);
+          items.push({
+            text: task ? task[2] : match[1],
+            task: Boolean(task),
+            checked: task ? task[1].toLowerCase() === "x" : false,
+          });
+          index += 1;
+        }
+        built.push(
+          <ul
+            className={items.some((item) => item.task) ? "markdown-task-list" : ""}
+            key={`ul-${index}`}
+          >
+            {items.map((item, itemIndex) => (
+              <li key={itemIndex}>
+                {item.task && (
+                  <span
+                    className={`markdown-checkbox ${item.checked ? "checked" : ""}`}
+                    aria-hidden="true"
+                  >
+                    {item.checked && <Check size={10} />}
+                  </span>
+                )}
+                <span>{renderMarkdownInline(item.text, onEvidenceClick)}</span>
+              </li>
+            ))}
+          </ul>,
+        );
+        continue;
       }
-      blocks.push(
-        <ol key={`ol-${index}`}>
-          {items.map((item, itemIndex) => (
-            <li key={itemIndex}>{renderMarkdownInline(item, onEvidenceClick)}</li>
-          ))}
-        </ol>,
-      );
-      continue;
-    }
 
-    if (/^\s*>\s?/.test(line)) {
-      const quote: string[] = [];
-      while (index < lines.length && /^\s*>\s?/.test(lines[index])) {
-        quote.push(lines[index].replace(/^\s*>\s?/, ""));
-        index += 1;
+      if (/^\s*\d+\.\s+/.test(line)) {
+        const items: string[] = [];
+        while (index < lines.length) {
+          const match = lines[index].match(/^\s*\d+\.\s+(.+)$/);
+          if (!match) break;
+          items.push(match[1]);
+          index += 1;
+        }
+        built.push(
+          <ol key={`ol-${index}`}>
+            {items.map((item, itemIndex) => (
+              <li key={itemIndex}>{renderMarkdownInline(item, onEvidenceClick)}</li>
+            ))}
+          </ol>,
+        );
+        continue;
       }
-      blocks.push(
-        <blockquote key={`quote-${index}`}>
-          {renderMarkdownInline(quote.join(" "), onEvidenceClick)}
-        </blockquote>,
-      );
-      continue;
-    }
 
-    const paragraph = [line.trim()];
-    index += 1;
-    while (
-      index < lines.length &&
-      lines[index].trim() &&
-      !isBlockStart(lines[index], lines[index + 1] || "")
-    ) {
-      paragraph.push(lines[index].trim());
+      if (/^\s*>\s?/.test(line)) {
+        const quote: string[] = [];
+        while (index < lines.length && /^\s*>\s?/.test(lines[index])) {
+          quote.push(lines[index].replace(/^\s*>\s?/, ""));
+          index += 1;
+        }
+        built.push(
+          <blockquote key={`quote-${index}`}>
+            {renderMarkdownInline(quote.join(" "), onEvidenceClick)}
+          </blockquote>,
+        );
+        continue;
+      }
+
+      const paragraph = [line.trim()];
       index += 1;
+      while (
+        index < lines.length &&
+        lines[index].trim() &&
+        !isBlockStart(lines[index], lines[index + 1] || "")
+      ) {
+        paragraph.push(lines[index].trim());
+        index += 1;
+      }
+      built.push(
+        <p key={`p-${index}`}>{renderMarkdownInline(paragraph.join(" "), onEvidenceClick)}</p>,
+      );
     }
-    blocks.push(
-      <p key={`p-${index}`}>{renderMarkdownInline(paragraph.join(" "), onEvidenceClick)}</p>,
-    );
-  }
+
+    return built;
+  }, [source, onEvidenceClick]);
 
   return <div className="markdown-document">{blocks}</div>;
-}
+});
 
 function HistoryDetailScreen({
   record,
@@ -6353,15 +6683,11 @@ function HistoryDetailScreen({
   llmProvider?: string;
   llmModel?: string;
   backgroundTasks?: Record<string, BackgroundTaskInfo>;
-  onGenerateMinutes?: (recordId: string, recordTitle: string) => void;
-  onDiarizeMeeting?: (
+  onGenerateMinutes: (recordId: string, recordTitle: string) => void;
+  onDiarizeMeeting: (
     recordId: string,
     recordTitle: string,
     opts: {
-      splitChars?: number;
-      enrollMode?: string;
-      forceReextract?: boolean;
-      cleanup?: boolean;
       meThreshold?: number;
       clusterThreshold?: number;
       provider?: string;
@@ -6380,20 +6706,17 @@ function HistoryDetailScreen({
     : null;
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [audioError, setAudioError] = useState("");
-  const [diarizing, setDiarizing] = useState(false);
   const [diarizeMsg, setDiarizeMsg] = useState("");
   const [reviewTab, setReviewTab] = useState<"suggestions" | "minutes" | "notes">(
     record.minutes ? "minutes" : "suggestions",
   );
-  const [generatingMinutes, setGeneratingMinutes] = useState(false);
   const [minutesMsg, setMinutesMsg] = useState("");
 
   const minutesTask = backgroundTasks?.[`minutes:${record.id}`];
   const diarizeTask = backgroundTasks?.[`diarize:${record.id}`];
 
-  const isGeneratingMinutes =
-    minutesTask?.status === "running" || generatingMinutes;
-  const isDiarizing = diarizeTask?.status === "running" || diarizing;
+  const isGeneratingMinutes = minutesTask?.status === "running";
+  const isDiarizing = diarizeTask?.status === "running";
   const effectiveMinutesMsg =
     (minutesTask?.status === "running" ? minutesTask.message : "") || minutesMsg;
   const effectiveDiarizeMsg =
@@ -6583,57 +6906,70 @@ function HistoryDetailScreen({
     [playbackRanges],
   );
 
-  function locateSuggestionBatch(batch: SuggestionBatch) {
-    const location = findTranscriptIdsForContext(
-      record.transcript,
-      getSuggestionContext(batch),
-      playbackRangeById,
-    );
-    if (!location.ids.length) return;
-    setLocatedTranscriptIds(location.ids);
-    setLocatedBatchId(batch.id);
-    setLocatedApproximate(location.approximate);
-    window.requestAnimationFrame(() => {
-      const target =
-        transcriptLineRefs.current.get(location.targetId || location.ids.at(-1) || "");
-      target?.scrollIntoView({ block: "center", behavior: "smooth" });
-    });
-  }
+  const locateSuggestionBatch = useCallback(
+    (batch: SuggestionBatch) => {
+      const location = findTranscriptIdsForContext(
+        record.transcript,
+        getSuggestionContext(batch),
+        playbackRangeById,
+      );
+      if (!location.ids.length) return;
+      setLocatedTranscriptIds(location.ids);
+      setLocatedBatchId(batch.id);
+      setLocatedApproximate(location.approximate);
+      window.requestAnimationFrame(() => {
+        const target =
+          transcriptLineRefs.current.get(location.targetId || location.ids.at(-1) || "");
+        target?.scrollIntoView({ block: "center", behavior: "smooth" });
+      });
+    },
+    [record.transcript, playbackRangeById],
+  );
 
-  function locateSuggestionFromTranscript(ids: string[]) {
-    const match = findNearestSuggestionBatchForTranscript(
-      record.transcript,
-      record.batches,
-      ids,
-      playbackRangeById,
-    );
-    if (!match) return;
-    const contextSelection = findTranscriptIdsForContext(
-      record.transcript,
-      match.context,
-      playbackRangeById,
-    );
-    setLocatedTranscriptIds(contextSelection.ids.length ? contextSelection.ids : ids);
-    setLocatedBatchId(match.batch.id);
-    setLocatedApproximate(match.approximate || contextSelection.approximate);
-    setReviewTab("suggestions");
-    window.requestAnimationFrame(() => {
-      suggestionBatchRefs.current
-        .get(match.batch.id)
-        ?.scrollIntoView({ block: "center", behavior: "smooth" });
-    });
-  }
-
-  function canLocateSuggestionForTranscript(ids: string[]) {
-    return Boolean(
-      findNearestSuggestionBatchForTranscript(
+  // 真正点击"定位建议"时才做一次最近批次搜索；渲染路径只看 hasLocatableSuggestions
+  const locateSuggestionFromTranscript = useCallback(
+    (ids: string[]) => {
+      const match = findNearestSuggestionBatchForTranscript(
         record.transcript,
         record.batches,
         ids,
         playbackRangeById,
-      ),
-    );
-  }
+      );
+      if (!match) return;
+      const contextSelection = findTranscriptIdsForContext(
+        record.transcript,
+        match.context,
+        playbackRangeById,
+      );
+      setLocatedTranscriptIds(contextSelection.ids.length ? contextSelection.ids : ids);
+      setLocatedBatchId(match.batch.id);
+      setLocatedApproximate(match.approximate || contextSelection.approximate);
+      setReviewTab("suggestions");
+      window.requestAnimationFrame(() => {
+        suggestionBatchRefs.current
+          .get(match.batch.id)
+          ?.scrollIntoView({ block: "center", behavior: "smooth" });
+      });
+    },
+    [record.transcript, record.batches, playbackRangeById],
+  );
+
+  // 只要有任何一批"有内容"的建议，任何已定稿行都能定位到最近的一批。
+  // ⚠️ 绝不能在渲染每行时调用 findNearestSuggestionBatchForTranscript ——
+  //    那是 O(行数 × 批次数) 的扫描；历史页长会议里一样会卡。
+  const hasLocatableSuggestions = useMemo(
+    () => record.batches.some((batch) => (batch.suggestions?.length || 0) > 0),
+    [record.batches],
+  );
+  // 停顿分行是纯计算，提前对每条气泡算一次，渲染时不再重复调用
+  const displayTranscriptLines = useMemo(
+    () =>
+      displayTranscript.map((item) => ({
+        item,
+        lines: groupSegmentsByPause(item.segments),
+      })),
+    [displayTranscript],
+  );
   const speakerSegmentCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const item of record.transcript) {
@@ -6651,6 +6987,14 @@ function HistoryDetailScreen({
             (speakerSegmentCounts[b] || 0) - (speakerSegmentCounts[a] || 0),
         ),
     [speakerNames, speakerSegmentCounts],
+  );
+  // 批次 DOM 注册：稳定的回调身份，SuggestionBatchGroup 的 memo 才能生效
+  const registerBatchNode = useCallback(
+    (batchId: string, node: HTMLElement | null) => {
+      if (node) suggestionBatchRefs.current.set(batchId, node);
+      else suggestionBatchRefs.current.delete(batchId);
+    },
+    [],
   );
 
   const speakerTimingRanges = useMemo(
@@ -7000,146 +7344,22 @@ function HistoryDetailScreen({
   }
 
   async function runOfflineDiarize() {
-    if (onDiarizeMeeting) {
-      onDiarizeMeeting(record.id, record.title, {
-        meThreshold: 0.65,
-        clusterThreshold: 0.6,
-        provider: llmProvider,
-        model: llmModel,
-        cleanTranscript: true,
-      });
-      return;
-    }
-    if (!window.meetingCopilot?.diarizeMeeting) {
-      setDiarizeMsg("当前环境不支持离线分离");
-      return;
-    }
-    if (!record.audioPath) {
-      setDiarizeMsg("本场没有录音");
-      return;
-    }
-    if (record.meetingMode === "online" && !record.systemAudioPath) {
-      setDiarizeMsg(
-        "这是一条只有历史混音的线上记录，无法安全分离远端；实时转写仍可正常查看。",
-      );
-      return;
-    }
-    setDiarizing(true);
-    setDiarizeMsg(
-      record.meetingMode === "online"
-        ? "正在只对系统回环音轨分离远端说话人（麦克风固定为我）…"
-        : "正在会后分离说话人并整理转写文字…",
-    );
-    try {
-      const result = await window.meetingCopilot.diarizeMeeting(record.id, {
-        meThreshold: 0.65,
-        clusterThreshold: 0.6,
-        provider: llmProvider,
-        model: llmModel,
-        cleanTranscript: true,
-      });
-      if (!result.ok || !result.record) {
-        setDiarizeMsg(result.message || "分离失败");
-        return;
-      }
-      const s = result.summary;
-      const confidenceLabel =
-        s?.confidence === "high"
-          ? "高置信"
-          : s?.confidence === "not_recommended"
-            ? "不建议使用"
-            : s?.confidence === "coarse"
-              ? "粗分"
-              : "";
-      setDiarizeMsg(
-        `完成：${s?.speakerCount ?? "?"} 人 · ${s?.segmentCount ?? "?"} 段语音` +
-          (s?.splitItems
-            ? ` · ${s.splitItems} 条过长转写已按说话人切开（共 ${s.transcriptItems ?? "?"} 段）`
-            : "") +
-          (s?.enrollUsed
-            ? s?.meDecision === "threshold"
-              ? " · 声纹按固定阈值认「我」（簇判据不成立）"
-              : " · 已用声纹认「我」"
-            : " · 未用声纹") +
-          (s?.systemAudioOnly
-            ? ` · 仅系统音轨${confidenceLabel ? ` · ${confidenceLabel}` : ""}`
-            : "") +
-          (!s?.systemAudioOnly && confidenceLabel ? ` · ${confidenceLabel}` : "") +
-          (s?.cleanupStatus === "ok"
-            ? ` · 已整理 ${s.cleanupChanged ?? 0} 段文字`
-            : s?.cleanupStatus === "failed"
-              ? ` · 文字整理失败，已保留原文${
-                  s.cleanupReason ? `（${s.cleanupReason.slice(0, 80)}）` : ""
-                }`
-              : "") +
-          (s?.qualityReasons?.length ? `（${s.qualityReasons.join("；")}）` : "") +
-          (s?.elapsedSec != null ? ` · ${s.elapsedSec}s` : "") +
-          "。点说话人名字改名，点某一段可以单独改派。",
-      );
-      // 刷新本地名字表
-      const map: Record<string, string> = {};
-      for (const sp of result.record.speakers || []) map[sp.id] = sp.name;
-      for (const item of result.record.transcript) {
-        if (item.speakerId && !(item.speakerId in map)) {
-          map[item.speakerId] = item.speaker;
-        }
-      }
-      setSpeakerNames(map);
-      onPersist(result.record);
-    } catch (error) {
-      setDiarizeMsg(error instanceof Error ? error.message : "分离失败");
-    } finally {
-      setDiarizing(false);
-    }
+    // 离线分离统一走后台任务（MainApp.runDiarizeMeeting）：
+    // 任务状态、质量摘要与完成提示都汇聚在背景任务里
+    onDiarizeMeeting(record.id, record.title, {
+      meThreshold: 0.65,
+      clusterThreshold: 0.6,
+      provider: llmProvider,
+      model: llmModel,
+      cleanTranscript: true,
+    });
   }
 
   async function generateMinutes() {
     try { await meetingNotes.flush(record.id); }
     catch { setMinutesMsg("笔记保存失败，请重试后再生成纪要"); return; }
-    if (onGenerateMinutes) {
-      setReviewTab("minutes");
-      onGenerateMinutes(record.id, record.title);
-      return;
-    }
-    if (!window.meetingCopilot?.generateMeetingMinutes) {
-      setMinutesMsg("当前环境不支持自动生成会议纪要");
-      return;
-    }
     setReviewTab("minutes");
-    setGeneratingMinutes(true);
-    setMinutesMsg("正在梳理结论、待办和风险…");
-    try {
-      const result = await window.meetingCopilot.generateMeetingMinutes(
-        record.id,
-        { provider: llmProvider, model: llmModel },
-      );
-      if (!result.ok || !result.record) {
-        if (result.record) onPersist(result.record);
-        setMinutesMsg(result.message || "会议纪要生成失败");
-        return;
-      }
-      onPersist(result.record);
-      const elapsed = result.summary?.elapsedSec;
-      const evidenceMarkerCount = result.summary?.evidenceMarkerCount;
-      const pendingEvidenceCount = result.summary?.pendingEvidenceCount;
-      setMinutesMsg(
-        `已基于${
-          result.record.minutes?.sourceVersion === "offline"
-            ? "会后整理"
-            : "实时转写"
-        }生成${elapsed != null ? ` · ${elapsed}s` : ""}${
-          evidenceMarkerCount != null
-            ? ` · 证据 ${evidenceMarkerCount} 条${
-                pendingEvidenceCount ? ` · 待确认 ${pendingEvidenceCount}` : ""
-              }`
-            : ""
-        }`,
-      );
-    } catch (error) {
-      setMinutesMsg(error instanceof Error ? error.message : "会议纪要生成失败");
-    } finally {
-      setGeneratingMinutes(false);
-    }
+    onGenerateMinutes(record.id, record.title);
   }
 
   const minutesSourceEditedAt = record.minutes
@@ -7176,9 +7396,13 @@ function HistoryDetailScreen({
             <div className="eyebrow">
               会议档案 · 本机保存
               {` · ${SCENE_META[record.scene || "general"].label}`}
-              {record.responseTone
-                ? ` · ${RESPONSE_TONE_META[record.responseTone]?.short || record.responseTone}`
-                : ""}
+              {(() => {
+                const effectiveTone =
+                  record.responseTone || record.runtimeConfig?.responseTone;
+                return effectiveTone
+                  ? ` · ${RESPONSE_TONE_META[effectiveTone]?.short || effectiveTone}`
+                  : "";
+              })()}
               {record.projectName ? ` · ${record.projectName}` : ""}
             </div>
             <div className="history-title-row">
@@ -7463,7 +7687,7 @@ function HistoryDetailScreen({
                 detail="会议可能在产生第一段最终结果前结束。"
               />
             ) : (
-              displayTranscript.map((item) => {
+              displayTranscriptLines.map(({ item, lines }) => {
                 const shown = nameOf(item);
                 const mine = shown === "我";
                 return (
@@ -7509,7 +7733,7 @@ function HistoryDetailScreen({
                       <time>{formatTime(item.at)}</time>
                     </div>
                     <div className="utterance-body">
-                      {groupSegmentsByPause(item.segments).map((line) => {
+                      {lines.map((line) => {
                         const lineIsPlaying =
                           playbackActiveId != null &&
                           line.ids.includes(playbackActiveId);
@@ -7519,9 +7743,7 @@ function HistoryDetailScreen({
                         const lineHasApproximateTime = line.ids.some(
                           (id) => playbackRangeById.get(id)?.approximate,
                         );
-                        const hasRelatedSuggestion = canLocateSuggestionForTranscript(
-                          line.ids,
-                        );
+                        const hasRelatedSuggestion = hasLocatableSuggestions;
                         return (
                           <div
                             className={`utterance-line-row ${
@@ -7774,10 +7996,7 @@ function HistoryDetailScreen({
                     onLocateTranscript={locateSuggestionBatch}
                     canLocateTranscript={record.transcript.length > 0}
                     isLocated={locatedBatchId === batch.id}
-                    batchRef={(node) => {
-                      if (node) suggestionBatchRefs.current.set(batch.id, node);
-                      else suggestionBatchRefs.current.delete(batch.id);
-                    }}
+                    batchRef={registerBatchNode}
                   />
                 ))
               )
@@ -8071,7 +8290,7 @@ function GlossaryPanel({
           <div className="glossary-input-wrap">
             <input
               value={draft}
-              placeholder="输入专有名词 / 黑话 / 缩写，例如：三快、CAM++、SaaS网关"
+              placeholder="输入专有名词 / 黑话 / 缩写，例如：智造云、CAM++、SaaS网关"
               maxLength={20}
               onChange={(event) => setDraft(event.target.value)}
               onKeyDown={(event) => {
@@ -9471,7 +9690,11 @@ function SettingsScreen({
 
   const asrProvider = persisted.asrProvider || status?.asr.provider || "";
   const llmProvider = persisted.llmProvider || status?.llm.provider || "";
-  const asrOptions = status?.asr.options || [];
+  // 只展示已达生产标准的供应商；旧配置若停在未验证的供应商上，
+  // 仍把它保留在下拉里，用户能看见并主动切换走。
+  const asrOptions = (status?.asr.options || []).filter(
+    (id) => PRODUCTION_ASR_PROVIDERS.has(id) || id === asrProvider,
+  );
   const llmOptions = status?.providers || [];
   const ASR_LABELS: Record<string, string> = {
     xfyun: "讯飞 RTASR（标准版）",
@@ -9922,7 +10145,7 @@ function SettingsScreen({
   const displayVersion =
     appVersionInfo?.version ||
     runtimeStatus?.appVersion ||
-    (typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.1.7");
+    __APP_VERSION__;
   const isDesktop = Boolean(bridge);
   const isPackaged = appVersionInfo?.isPackaged;
 

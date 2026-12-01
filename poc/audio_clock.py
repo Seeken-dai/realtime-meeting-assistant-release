@@ -37,11 +37,21 @@ class RecordingSampleClock:
             self._runs.clear()
             self._accepting_audio = True
 
-    def advance(self, pcm: bytes, *, recorded: bool) -> None:
+    def advance(
+        self,
+        pcm: bytes,
+        *,
+        recorded: bool,
+        submitted: Optional[bool] = None,
+    ) -> None:
         """登记一块 PCM。
 
         recorded=True 表示该块已写入 WAV。暂停时仍可能给 ASR 发送等长静音，
         此时 recorded=False，映射会自动压掉暂停区间。
+
+        submitted=False 表示录音已经写入，但该块因 ASR 发送队列过载而没有
+        交给供应商。它只在这一块上覆盖接收状态，不能把断线回调设置的全局
+        ``_accepting_audio`` 重新打开。
         """
         frames = len(pcm) // self._bytes_per_frame
         if frames <= 0:
@@ -49,7 +59,8 @@ class RecordingSampleClock:
         with self._lock:
             submitted_start = self._session_submitted_frames
             recorded_start = self._recorded_frames
-            if self._accepting_audio:
+            accepting = self._accepting_audio and submitted is not False
+            if accepting:
                 submitted_end = submitted_start + frames
                 if recorded:
                     if (

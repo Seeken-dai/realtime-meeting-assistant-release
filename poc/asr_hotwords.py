@@ -15,6 +15,7 @@ from pathlib import Path
 
 
 LAST_SYNC_DIAGNOSTIC: str | None = None
+LAST_SKIP_DIAGNOSTIC: str | None = None
 
 
 def _safe_diagnostic(value: object) -> str:
@@ -53,6 +54,7 @@ def load_hotwords_file(path: str | None) -> list[dict]:
         return []
     out = []
     seen = set()
+    skipped_long = []
     for item in items:
         if isinstance(item, str):
             text, weight = item, 4
@@ -64,14 +66,28 @@ def load_hotwords_file(path: str | None) -> list[dict]:
         text = re.sub(r"\s+", " ", text).strip()
         if not text or text in seen:
             continue
-        # Paraformer：含非 ASCII 合计 ≤15；纯英文按空格切分后片段数也有限
+        # Paraformer 热词条目上限 15 字符。超过时【跳过并明说原因】，
+        # 绝不硬截断 [:15] —— 截断产生的残词（如 "国际化文档中"）会以
+        # 正经词条的身份持续干扰识别，比没有热词更糟。
         if len(text) > 15:
-            text = text[:15]
+            print(
+                f"[热词] 跳过超长词条（{len(text)} 字符 > 15 上限）：{text}",
+                flush=True,
+            )
+            skipped_long.append(text)
+            continue
         weight = max(1, min(5, weight))
         seen.add(text)
         out.append({"text": text, "weight": weight})
         if len(out) >= 500:
             break
+    if skipped_long:
+        global LAST_SKIP_DIAGNOSTIC
+        LAST_SKIP_DIAGNOSTIC = (
+            f"跳过 {len(skipped_long)} 个超长词条（上限 15 字符）："
+            + "；".join(skipped_long[:3])
+            + ("…" if len(skipped_long) > 3 else "")
+        )
     return out
 
 
@@ -102,6 +118,15 @@ def ensure_aliyun_vocabulary_id(
 
     dashscope.api_key = api_key
     service = VocabularyService()
+
+    def _call(method, *args, **kwargs):
+        """DashScope 调用优先显式传 api_key（避免依赖进程级全局被并发改写）；
+        旧版 SDK 不认该参数时回退全局 key。"""
+        try:
+            return method(*args, api_key=api_key, **kwargs)
+        except TypeError:
+            return method(*args, **kwargs)
+
     vocabulary = [
         {"text": t["text"], "weight": int(t.get("weight") or 4)}
         for t in terms
@@ -114,7 +139,7 @@ def ensure_aliyun_vocabulary_id(
         # 复用本应用固定 prefix 的列表，避免占满 10 个配额
         existing_id = None
         try:
-            listed = service.list_vocabularies() or []
+            listed = _call(service.list_vocabularies) or []
             # SDK 可能返回 list / dict
             rows = listed if isinstance(listed, list) else (
                 listed.get("vocabularies")
@@ -148,7 +173,8 @@ def ensure_aliyun_vocabulary_id(
         if existing_id:
             try:
                 try:
-                    service.update_vocabulary(
+                    _call(
+                        service.update_vocabulary,
                         vocabulary_id=existing_id,
                         vocabulary=vocabulary,
                     )
@@ -171,7 +197,8 @@ def ensure_aliyun_vocabulary_id(
                 print(f"[热词] {LAST_SYNC_DIAGNOSTIC}", flush=True)
                 return existing_id
 
-        result = service.create_vocabulary(
+        result = _call(
+            service.create_vocabulary,
             prefix=prefix,
             target_model=target_model,
             vocabulary=vocabulary,

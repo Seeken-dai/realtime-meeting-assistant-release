@@ -1,13 +1,16 @@
 """Pure structure checks for generated minutes post-processing."""
 
 from generate_minutes import (
+    CANONICAL_EVIDENCE_MARKER_RE,
     FINAL_SYSTEM,
     PART_SYSTEM,
     build_evidence_catalog,
     build_final_prompt,
     ensure_minutes_sections,
     evidence_marker_stats,
+    format_evidence_time,
     normalize_evidence_markers,
+    normalize_evidence_tags,
 )
 
 
@@ -47,6 +50,33 @@ def main() -> None:
         "evidenceMarkerCount": 1,
         "pendingEvidenceCount": 1,
     }
+
+    # 全角【证据 …】与嵌套 [[证据 …], [证据 …]] 都要被规范化为标准单层格式
+    ragged = normalize_evidence_tags(
+        "结论【证据 id=a-1 t=01:02】待办[[证据 id=a-2 t=03:04], [证据 id=a-3 t=05:06]]"
+    )
+    assert "【" not in ragged and "】" not in ragged
+    assert "[[证据" not in ragged
+    assert "[证据 id=a-1 t=01:02]" in ragged
+    assert "[证据 id=a-2 t=03:04]" in ragged
+    assert "[证据 id=a-3 t=05:06]" in ragged
+    assert "[证据 id=a-2 t=03:04] [证据 id=a-3 t=05:06]" in ragged
+
+    # audioStartMs 有限非负时优先按录音轴计算
+    assert format_evidence_time(1_012_000, 1_000_000, 3_700_000) == "61:40"
+    assert format_evidence_time(None, 0, 0) == "00:00"
+    # 缺失/非法时回退 (at - started_at) / 1000
+    assert format_evidence_time(1_012_000, 1_000_000, None) == "00:12"
+    assert format_evidence_time(1_012_000, 1_000_000, -5) == "00:12"
+    assert format_evidence_time(1_012_000, 1_000_000, "abc") == "00:12"
+    assert format_evidence_time(1_012_000, 1_000_000, float("inf")) == "00:12"
+    assert format_evidence_time(1_012_000, 1_000_000) == "00:12"
+
+    # 百分钟长会：三位分钟的时间戳必须能匹配标准证据标记
+    assert CANONICAL_EVIDENCE_MARKER_RE.search("[证据 id=live-9 t=105:30]")
+    assert CANONICAL_EVIDENCE_MARKER_RE.search("[证据 id=live-9 t=61:40]")
+    assert not CANONICAL_EVIDENCE_MARKER_RE.search("[证据 id=live-9 t=1:30]")
+    assert format_evidence_time(0, 0, 6_330_000) == "105:30"
 
     evidence_lines = [
         "[证据 id=line-1 t=00:01] [我] 确认采用方案",

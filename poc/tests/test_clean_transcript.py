@@ -46,25 +46,25 @@ def test_parse_accepts_json_fence_but_requires_exact_rows():
 
 
 def test_parse_rejects_semantic_drift():
-    source = [{"id": "a", "text": "818 之后再看 K 跟 K。"}]
+    source = [{"id": "a", "text": "818 之后再看 R 跟 P。"}]
     for invalid in (
         '[{"id":"a","text":"818 之后再看 820。"}]',
-        '[{"id":"a","text":"818 之后再看 K 跟 K..."}]',
-        '[{"id":"a","text":"818 之后再看 MK 跟 EKP。"}]',
+        '[{"id":"a","text":"818 之后再看 R 跟 P..."}]',
+        '[{"id":"a","text":"818 之后再看 MES 跟 ERP。"}]',
     ):
         try:
-            parse_cleaned_items(invalid, source, trusted_terms=["EKP"])
+            parse_cleaned_items(invalid, source, trusted_terms=["ERP"])
         except ValueError:
             pass
         else:
             raise AssertionError("语义漂移没有被拒绝")
 
     parsed = parse_cleaned_items(
-        '[{"id":"a","text":"818 之后再看 EKP。"}]',
+        '[{"id":"a","text":"818 之后再看 ERP。"}]',
         source,
-        trusted_terms=["EKP"],
+        trusted_terms=["ERP"],
     )
-    assert parsed[0]["text"] == "818 之后再看 EKP。"
+    assert parsed[0]["text"] == "818 之后再看 ERP。"
 
 
 def test_apply_only_changes_text_and_preserves_non_final_rows():

@@ -6,7 +6,7 @@
 
 用法：
   python eval_asr_accuracy.py --wav eval/_work_16k.wav \\
-      --md "eval/07-21 工作交接与职责梳理.md" \\
+      --md "eval/示例会议对照转写.md" \\
       --vendors aliyun,xfyun --minutes 8
 """
 
@@ -211,7 +211,9 @@ def main():
     ap.add_argument("--speed", type=float, default=1.2,
                     help="推流倍速（过大可能被服务端限流/丢识别）")
     ap.add_argument("--aliyun-model", default="paraformer-realtime-v2")
-    ap.add_argument("--out-dir", default=os.path.join(_HERE, "eval"))
+    ap.add_argument("--out-dir",
+                    default=os.path.join(_HERE, "eval", "reports"),
+                    help="报告输出目录，默认 poc/eval/reports（已 gitignore）")
     args = ap.parse_args()
 
     samples, rate = read_wav_slice(args.wav, args.start, args.minutes)

@@ -1,144 +1,97 @@
-# 评估数据与复现命令
+# 评测数据与复现
 
-本目录保存可复现评测夹具、协议和历史结果。这里记录怎么重跑，产品结论和工程状态统一看 [`docs/engineering/HANDOFF.md`](../../docs/engineering/HANDOFF.md)。
+命令默认从仓库 `poc/` 目录执行，使用项目 `.venv`。模型准备见 [模型说明](../models/README.md)，工程结论和待验范围见 [HANDOFF](../../docs/engineering/HANDOFF.md)。
 
-评测结果要区分工程门禁、与转写对照的一致性和人工听感，不能把某一次录音的结果外推成通用准确率。
+## 数据与口径
 
-## 数据说明
-
-可提交或可审查的内容包括：
-
-| 内容 | 用途 |
+| 内容 | 处理 |
 |---|---|
-| 标注转写 Markdown | CER、声纹注册留出和会后对齐对照 |
-| ASR CER JSON | 记录不同 ASR 与对照文本的一致性 |
-| 热词目标与召回协议 | 复现专有名词召回检查 |
-| JSON 评测夹具 | 运行本地回归和建议质量评分 |
+| 匿名 JSON 夹具、目标词示例、协议 | 可跟踪；保持评测输入稳定 |
+| 历史 CER/建议报告 | 保留当时规则与样本口径，不直接与不同版本横比 |
+| 原始 WAV/MP3、真实标注 Markdown、注册声纹 | 只留本机，不能提交；旧私有历史不向公开仓传播 |
+| `real_meeting_runs/`、`speaker_regression_runs/`、`reports/`、`_work*` | 本机输出，已忽略；可能含短上下文，仍需谨慎处理 |
 
-以下内容只保存在本机，不能提交：
+三份 `../docs/` 是虚构知识库评测输入，不是会议助手的产品功能或报价。真实样本只提交匿名 ID、相对时间、必要标签和指标；不提交标题、正文、姓名、录音或凭据。
 
-```text
-*.mp3 / *.wav / _work*       # 原始音频和中间 WAV
-../models/*.onnx             # 本地声纹与 VAD 模型
-real_meeting_runs/           # 真实录音匿名评测报告
-reports/                     # 热词和会后运行报告
-```
+工程门禁、与参考转写的一致性、人工听感分开记录。单场结果不外推为通用准确率，聚类生成的标签不是独立人工精标。
 
-真实会议资料可能包含姓名、业务内容和声音信息。提交前应脱敏，必要时只保留匿名 ID、时间区间和指标。
+## 1. CER 与声纹对照
 
-## 前置准备
-
-所有命令从 `poc/` 目录执行。长音频先转成 16 kHz 单声道 WAV，只处理标注覆盖的区间即可：
+准备本机已授权音频和标注，按标注范围转换；以下占位符替换为实际本地路径，输出不得提交：
 
 ```powershell
-cd poc
-ffmpeg -y -i "eval/07-21 工作交接与职责梳理.mp3" `
-  -t 7500 -ar 16000 -ac 1 -c:a pcm_s16le `
-  "eval/_work_16k.wav"
+ffmpeg -i <源音频> -t 7500 -ar 16000 -ac 1 -c:a pcm_s16le eval/_work_16k.wav
+
+# 调用所配置 ASR，可能联网/计费；明确输入、窗口与输出目录
+./.venv/Scripts/python.exe eval_asr_accuracy.py `
+  --wav eval/_work_16k.wav --md <本地标注.md> `
+  --start 10 --minutes 8 --out-dir eval/reports
+
+# 以下为本地模型评测
+./.venv/Scripts/python.exe eval_labeled_enroll.py `
+  --wav eval/_work_16k.wav --md <本地标注.md> --me <标注中的本人标签>
+./.venv/Scripts/python.exe verify_speaker.py --wav eval/_work_16k.wav
+./.venv/Scripts/python.exe eval_vad_granularity.py --wav eval/_work_16k.wav
+./.venv/Scripts/python.exe diarize_offline.py --wav eval/_work_16k.wav --cluster-th 0.60
 ```
 
-需要的模型下载方法见 [`poc/models/README.md`](../models/README.md)。
+原 CER 对照窗口为 10～490 秒、约 2408 字，参考 Markdown 本身是转写产物，不能称为人工精标绝对 CER。声纹留出将我的前半段注册、后半段测试；跨信道材料不能替代正式麦克风多段注册验收。会后保留小簇合并，结果定位为粗分加人工修正。
 
-## 1. ASR 字准对照
+## 2. 真实会议“我/非我”回归
 
-窗口为标注文件中的 10 到 490 秒，对照文本约 2408 字。运行：
+`speaker_regression_20260729_1503.json` 保存 ID、时间、isMe，不含正文或录音；用于防止同一个我被拆分，不证明其他参会者多人分离准确率。输入由工具从本机应用数据读取，输出到 `eval/speaker_regression_runs/`。
 
 ```powershell
-cd poc
-.\.venv\Scripts\python.exe eval_asr_accuracy.py
+./.venv/Scripts/python.exe eval_speaker_regression.py run
+
+# 仅在人工确认标签后更新基准；这是写基准操作，不是普通复测
+./.venv/Scripts/python.exe eval_speaker_regression.py capture --meeting-id <meeting-id>
 ```
 
-结果写入 `poc/eval/asr_cer_<时间戳>.json`。对照 Markdown 本身是转写产物，因此结果表示与对照文本的一致性，不代表人工精标后的绝对 CER。
+## 3. 长会、时间轴与三轨
 
-## 2. 声纹注册留出验证
-
-按标注把「我」的前半段用于注册，后半段用于测试，其他说话人用于观察误纳：
+从仓库根目录执行：
 
 ```powershell
-cd poc
-.\.venv\Scripts\python.exe eval_labeled_enroll.py `
-  --wav "eval/_work_16k.wav" `
-  --md "eval/07-21 工作交接与职责梳理.md" `
-  --me "宸（我）"
+./run-real-regression.ps1
+./run-real-regression.ps1 -RequireTripleTrack
 ```
 
-声纹注册必须使用与正式会议相同的麦克风。该评测的注册段来自会中远场录音，能验证链路，但不能替代使用同一支麦克风录制多段短注册样本的人工验收。
+慢门禁读取本机档案和 WAV 元数据/聚合指标，不调用 ASR/LLM、不复制音频。三轨要求同场 mixed/mic/system 非空、格式一致、时长差 ≤100ms；隔离效果仍需听感复核。旧线上混音不能替代新三轨身份真值。
 
-## 3. 声纹可分性
-
-在已有会议 WAV 上估计同源与异源相似度间隔，并对比两种本地声纹模型：
+如需单项，从 `poc/` 执行：
 
 ```powershell
-cd poc
-.\.venv\Scripts\python.exe verify_speaker.py --wav eval/_work_16k.wav
+./.venv/Scripts/python.exe eval_timeline_axis.py --min-seconds 600 --anchors 15
+./.venv/Scripts/python.exe eval_long_meeting.py --min-seconds 2400 --require-count 2
+./.venv/Scripts/python.exe eval_hotword_from_db.py --min-seconds 300
 ```
 
-## 4. 会后说话人分离
+报告位于 `eval/real_meeting_runs/`；真人单场 90～120 分钟与加速 3 小时测试分开记。历史 7 个已知样本的定位由 `eval_real_meetings.py` 维护，不重复复制录音清单。
+
+## 4. 建议质量与回放
 
 ```powershell
-cd poc
-.\.venv\Scripts\python.exe diarize_offline.py `
-  --wav eval/_work_16k.wav `
-  --cluster-th 0.60
+# 纯本地评分逻辑
+./.venv/Scripts/python.exe -m tests.test_suggestion_quality
+
+# 以下调用配置的服务，不是无网络测试
+./.venv/Scripts/python.exe run_suggest.py --case 4
+./.venv/Scripts/python.exe suggestion_benchmark.py --provider aliyun --model qwen-turbo --runs 3 --min-pass-rate 0.85
+./.venv/Scripts/python.exe replay_meeting.py --wav <会议wav>
 ```
 
-默认需要进行小簇合并，否则一场会议可能被切成过多说话人。会后结果的定位是粗分加人工修正，不能直接视为最终标签。
+回放默认按原时长运行；`--no-suggest` 仅关闭建议，仍调用 ASR。加速会改变静默/冷却节奏，不能用来验收建议延迟。模型目录/空载测试、模型生成耗时和端到端展示延迟须区分；历史 evidence 硬校验前后的报告不可直接横比。
 
-## 5. 真实会议「我 / 非我」回归
+## 5. 热词召回
 
-`speaker_regression_20260729_1503.json` 是匿名基准，只包含条目 ID、时间和 `isMe`，不包含标题、正文、姓名或录音。它主要防止同一个「我」被拆成多个说话人，不等同于多人说话人分离准确率。
-
-录音从 `%APPDATA%/meeting-copilot-desktop/recordings/` 读取，运行结果写入已忽略的 `eval/speaker_regression_runs/`：
+真实短会按 [协议](hotword_recall_protocol.md) 和 [口播脚本](g6-hotword-short-meeting.md) 执行。评分器本地运行、不上传音频；实际短会的 ASR 会联网。
 
 ```powershell
-cd poc
-.\.venv\Scripts\python.exe eval_speaker_regression.py run
-```
-
-如需重新抓取人工确认后的基准：
-
-```powershell
-.\.venv\Scripts\python.exe eval_speaker_regression.py capture `
-  --meeting-id <meeting-id>
-```
-
-## 6. 长会、时间轴和线上三轨
-
-根目录的一键慢门禁会组合执行真实会议匿名评估、线上三轨、时间轴、长会和热词检查：
-
-```powershell
-cd ..
-.\run-real-regression.ps1
-
-# 要求存在同一场线上会议的 mixed / mic / system 三轨
-.\run-real-regression.ps1 -RequireTripleTrack
-```
-
-也可以在 `poc/` 下单独运行：
-
-```powershell
-cd poc
-.\.venv\Scripts\python.exe eval_timeline_axis.py --min-seconds 600 --anchors 15
-.\.venv\Scripts\python.exe eval_long_meeting.py --min-seconds 2400 --require-count 2
-```
-
-自动指标只检查文件生命周期、时间轴和音轨同步。麦克风与系统音频是否真正隔离，仍需要人工听感复核。
-
-## 7. G6 热词召回
-
-协议全文见 [`hotword_recall_protocol.md`](hotword_recall_protocol.md)。评分器不调用 ASR，只对照会后转写和目标专名：
-
-```powershell
-cd poc
-
-# 本地评分器冒烟
-.\.venv\Scripts\python.exe -m tests.test_hotword_recall
-
-# 指定会议转写后评估
-.\.venv\Scripts\python.exe eval_hotword_recall.py `
+./.venv/Scripts/python.exe -m tests.test_hotword_recall
+./.venv/Scripts/python.exe eval_hotword_recall.py `
   --terms eval/hotword_targets.example.json `
-  --transcript <meeting-or-transcript.json> `
-  --label aliyun-short-YYYYMMDD
+  --transcript <会议转写.json> --label aliyun-short-YYYYMMDD
 ```
 
-当前通过口径是会中热词状态为 `loaded`，并且 required 专名至少各命中一次。连读、口音和 ASR 断句仍可能导致专名出现变体，报告需要结合原始音频复核。
+`loaded` 与 required 词命中是不同检查；明确是否使用 aliases，别名诊断命中不能称为精确字符串命中。客户词表与转写只放被忽略的本地目录，报告在 `eval/reports/`。

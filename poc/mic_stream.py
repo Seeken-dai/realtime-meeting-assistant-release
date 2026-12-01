@@ -57,7 +57,9 @@ class MicStream:
             enable_hpf=self.enable_hpf,
             enable_agc=self.enable_agc,
         )
-        self._q = queue.Queue()
+        # 有界队列：PortAudio 回调线程只做「丢最旧帧」的取舍，
+        # 绝不无限膨胀内存（下游卡死时最旧的 40ms 已经没有转写价值）。
+        self._q = queue.Queue(maxsize=64)
         self._stream = None
 
     def _callback(self, indata, frames, time_info, status):
@@ -67,7 +69,18 @@ class MicStream:
         pcm16 = (indata[:, 0] * 32767).astype(np.int16)
         raw_pcm = pcm16.tobytes()
         processed_pcm = self._preprocessor.process_pcm(raw_pcm)
-        self._q.put(processed_pcm)
+        try:
+            self._q.put_nowait(processed_pcm)
+        except queue.Full:
+            # 队列满：丢最旧的一帧，保住最新帧的新鲜度
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._q.put_nowait(processed_pcm)
+            except queue.Full:
+                pass
 
     def __enter__(self):
         self._preprocessor.reset()
@@ -89,9 +102,25 @@ class MicStream:
 
     def frames(self):
         """生成器：持续产出 PCM 音频帧（bytes）。Ctrl+C 时优雅退出。"""
+        consecutive_empty = 0
         try:
             while True:
-                yield self._q.get()
+                try:
+                    frame = self._q.get(timeout=2.0)
+                except queue.Empty:
+                    if self._stream is None or not self._stream.active:
+                        raise RuntimeError(
+                            "麦克风数据流已停止：设备被断开、拔出或被其他程序独占"
+                        )
+                    consecutive_empty += 1
+                    if consecutive_empty >= 2:
+                        raise RuntimeError(
+                            "连续 4 秒没有收到麦克风回调：设备可能已断开、"
+                            "被其他程序独占或驱动异常，请检查系统输入设备"
+                        )
+                    continue
+                consecutive_empty = 0
+                yield frame
         except KeyboardInterrupt:
             return
 

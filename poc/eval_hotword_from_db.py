@@ -90,20 +90,22 @@ def main(argv: list[str] | None = None) -> int:
         help="要求 hotwords_status=loaded，否则记 FAIL",
     )
     parser.add_argument(
-        "--strict-ekp",
+        "--strict-erp",
+        "--strict-exact",
+        dest="strict_exact",
         action="store_true",
-        help="评分时去掉 EKP 的 1KP/一KP 等诊断别名，只认精确 EKP",
+        help="评分时去掉 ERP 的 1RP/一RP 等同音诊断别名，只认大小写精确命中",
     )
     args = parser.parse_args(argv)
 
     terms_raw = json.loads(Path(args.terms).read_text(encoding="utf-8"))
-    if args.strict_ekp and isinstance(terms_raw, dict):
+    if args.strict_exact and isinstance(terms_raw, dict):
         for item in terms_raw.get("terms") or terms_raw.get("targets") or []:
-            if isinstance(item, dict) and str(item.get("text") or "").upper() == "EKP":
+            if isinstance(item, dict) and str(item.get("text") or "").upper() == "ERP":
                 item["aliases"] = [
                     a
                     for a in (item.get("aliases") or [])
-                    if str(a).casefold() == "ekp"
+                    if str(a).casefold() == "erp"
                 ]
     terms = load_terms(terms_raw)
     required = []

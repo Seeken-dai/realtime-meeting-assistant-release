@@ -1,5 +1,6 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, protocol } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, shell, protocol, safeStorage } = require("electron");
 const { spawn } = require("node:child_process");
+const crypto = require("node:crypto");
 const fs = require("node:fs/promises");
 const fsSync = require("node:fs");
 const os = require("node:os");
@@ -28,6 +29,7 @@ const {
   listGlossaryTermsForMeeting,
   listDocuments,
   listLibraryDocuments,
+  listRegisteredDocumentPaths,
   getProjectDocumentIds,
   setProjectDocuments,
   addDocuments,
@@ -58,12 +60,28 @@ protocol.registerSchemesAsPrivileged([
 let notesRendererReady = false;
 let notesClosePending = false;
 let notesCloseAllowed = false;
+let notesCloseTimer = null;
+function releaseNotesClose() {
+  if (notesCloseTimer) {
+    clearTimeout(notesCloseTimer);
+    notesCloseTimer = null;
+  }
+  notesClosePending = false;
+  notesCloseAllowed = true;
+}
 function flushNotesBeforeClose(event) {
   if (notesCloseAllowed || !notesRendererReady || !mainWindow || mainWindow.isDestroyed()) return;
   event.preventDefault();
   if (!notesClosePending) {
     notesClosePending = true;
     mainWindow.webContents.send("notes:flush-before-close");
+    // 渲染进程崩溃/无响应时不能把窗口永久卡死：2 秒后无条件放行关闭。
+    notesCloseTimer = setTimeout(() => {
+      notesCloseTimer = null;
+      if (!notesClosePending) return;
+      releaseNotesClose();
+      app.quit();
+    }, 2000);
   }
 }
 let mainWindow;
@@ -80,7 +98,18 @@ let recordWriteQueue = Promise.resolve();
 let currentScopeFile;
 let currentHotwordsFile;
 let meetingWarmupCache = null;
-let latestStrategyEvent = null;
+// 悬浮窗重放窗口：保留最近 N 条策略/回答相关事件，did-finish-load 后按序补发，
+// 避免窗口晚开错过当前应答状态。高频 audio_level 不进入该窗口。
+const STRATEGY_EVENT_TYPES = new Set([
+  "suggestions",
+  "suggestion_status",
+  "answer_status",
+  "answer",
+  "controls",
+  "asr_connection",
+]);
+const LATEST_STRATEGY_EVENTS_MAX = 10;
+let latestStrategyEvents = [];
 let activeMeetingRecordId = null;
 let activeMeetingHotwordContext = null;
 let activeStartupRun = null;
@@ -88,6 +117,18 @@ let settingsQuitPending = false;
 let startupMeetingOrdinal = 0;
 const PREPARED_BRIDGE_IDLE_MS = 10 * 60 * 1000;
 const pendingMeetingHotwords = new Map();
+// 声纹录制互斥：录制期间禁止再次录制、启动会议或测麦，避免同时抢占麦克风。
+let enrollProcess;
+// 会后处理类子进程（纪要/分离/整理/声纹/诊断/预热）集中跟踪，
+// 退出阶段统一回收，避免遗留孤儿 Python 进程占用录音设备。
+const backgroundChildProcesses = new Set();
+
+function trackBackgroundChild(child) {
+  backgroundChildProcesses.add(child);
+  child.on("close", () => backgroundChildProcesses.delete(child));
+  child.on("error", () => backgroundChildProcesses.delete(child));
+  return child;
+}
 
 // Keep the data directory stable across development, unpacked, and installed builds.
 // Electron otherwise derives userData from productName in packaged builds, which would
@@ -194,7 +235,11 @@ const projectRoot = app.isPackaged
   ? path.join(process.resourcesPath, "runtime")
   : path.resolve(__dirname, "..", "..");
 const pocRoot = path.join(projectRoot, "poc");
-const pythonPath = path.join(pocRoot, ".venv", "Scripts", "python.exe");
+// 打包态优先用 package.ps1 组装的独立可移植运行时 poc/.python/python.exe；
+// 开发态回落到常规 .venv。不存在 python.exe 的 .venv 会被打包流程排除。
+const pythonPath = fsSync.existsSync(path.join(pocRoot, ".python", "python.exe"))
+  ? path.join(pocRoot, ".python", "python.exe")
+  : path.join(pocRoot, ".venv", "Scripts", "python.exe");
 const bridgePath = path.join(pocRoot, "desktop_bridge.py");
 const serviceCheckPath = path.join(pocRoot, "service_check.py");
 const enrollVoicePath = path.join(pocRoot, "enroll_voice.py");
@@ -203,13 +248,6 @@ const cleanTranscriptPath = path.join(pocRoot, "clean_transcript.py");
 const generateMinutesPath = path.join(pocRoot, "generate_minutes.py");
 const documentExtractPath = path.join(pocRoot, "document_extract.py");
 const warmupPath = path.join(pocRoot, "warmup_meeting.py");
-
-// 会后复盘是低频任务，允许模型有完整的结构化输出时间；
-// 这里的外层截止必须覆盖 Python 内部的单次超时 × 重试次数。
-const REVIEW_LLM_TIMEOUT_SECONDS = 30;
-const REVIEW_LLM_RETRY_ATTEMPTS = 2;
-const REVIEW_ENHANCEMENT_TIMEOUT_MS =
-  (REVIEW_LLM_TIMEOUT_SECONDS * REVIEW_LLM_RETRY_ATTEMPTS + 15) * 1000;
 
 function voiceprintDir() {
   return path.join(app.getPath("userData"), "voiceprint");
@@ -335,10 +373,39 @@ function secretsPath() {
   return path.join(app.getPath("userData"), "meeting-copilot-secrets.json");
 }
 
+function isSecretsEncryptionAvailable() {
+  try {
+    return Boolean(safeStorage?.isEncryptionAvailable());
+  } catch {
+    return false;
+  }
+}
+
 function loadSecretsSync() {
   try {
     const raw = JSON.parse(fsSync.readFileSync(secretsPath(), "utf8"));
-    return raw && typeof raw === "object" ? raw : {};
+    if (!raw || typeof raw !== "object") return {};
+    if (raw.__encrypted === true) {
+      const entries = raw.entries && typeof raw.entries === "object" ? raw.entries : {};
+      if (!isSecretsEncryptionAvailable()) {
+        console.warn("[密钥] 系统级加密当前不可用，已加密的密钥暂时无法解密。");
+        return {};
+      }
+      const decrypted = {};
+      for (const [key, cipher] of Object.entries(entries)) {
+        try {
+          decrypted[key] = safeStorage.decryptString(
+            Buffer.from(String(cipher), "base64"),
+          );
+        } catch (error) {
+          // 单条损坏不拖垮其它密钥；坏条目当作未配置。
+          console.warn(`[密钥] 解密 ${key} 失败：`, error.message || error);
+        }
+      }
+      return decrypted;
+    }
+    // 旧版明文 JSON：本次先平顺读取；下次保存会自动升级为加密态。
+    return raw;
   } catch {
     return {};
   }
@@ -350,9 +417,20 @@ function maskSecret(value) {
   return k.length > 10 ? `${k.slice(0, 4)}…${k.slice(-4)}（${k.length}位）` : "****";
 }
 
-/** 启动子进程时注入设置页保存的密钥；覆盖同名环境变量，优先于 config.py */
-function pythonProcessEnv() {
+/**
+ * 启动子进程时注入设置页保存的密钥；覆盖同名环境变量，优先于 config.py。
+ * 按角色收敛：纯本地离线子进程（文档解析、会后分离、声纹注册）传
+ * `includeSecrets: false`，不注入任何云端 API 密钥，缩小密钥暴露面。
+ */
+function pythonProcessEnv(options = {}) {
   const env = { ...process.env, PYTHONIOENCODING: "utf-8" };
+  // 供 Python 侧把模型/缓存写到应用数据目录，而不是 CWD 或用户主目录。
+  try {
+    env.MEETING_COPILOT_USER_DATA = app.getPath("userData");
+  } catch {
+    /* app 未就绪时忽略 */
+  }
+  if (options.includeSecrets === false) return env;
   const secrets = loadSecretsSync();
   for (const [key, value] of Object.entries(secrets)) {
     if (value != null && String(value).trim() !== "") {
@@ -364,14 +442,46 @@ function pythonProcessEnv() {
 
 async function writeSecrets(next) {
   const target = secretsPath();
-  const temp = `${target}.tmp`;
-  await fs.writeFile(temp, JSON.stringify(next, null, 2), "utf8");
-  await fs.rename(temp, target);
+  const temp = `${target}.${process.pid}-${crypto.randomUUID()}.tmp`;
+  let payload;
+  if (isSecretsEncryptionAvailable()) {
+    const entries = {};
+    for (const [key, value] of Object.entries(next || {})) {
+      entries[key] = safeStorage.encryptString(String(value)).toString("base64");
+    }
+    payload = JSON.stringify({ __encrypted: true, entries }, null, 2);
+  } else {
+    payload = JSON.stringify(next || {}, null, 2);
+  }
+  try {
+    await fs.writeFile(temp, payload, "utf8");
+    await fs.rename(temp, target);
+  } catch (error) {
+    try { await fs.rm(temp, { force: true }); } catch { /* 已不存在 */ }
+    throw error;
+  }
 }
 
-/** 从 poc/config.py 读出已填字段（明文仅在主进程短暂使用，不回传渲染进程） */
+/** 从 poc/config.py 读出已填字段（明文仅在主进程短暂使用，不回传渲染进程）。
+ *  按 config.py 的 mtimeMs 做内存缓存：文件未变化时不再重复 spawn Python，
+ *  打开设置页不会每次都付出一次进程启动开销。 */
+let configPyCache = { mtimeMs: null, values: {} };
+let configPyReadInFlight = null;
+
 function readConfigPyValues() {
-  return new Promise((resolve) => {
+  const configPath = path.join(pocRoot, "config.py");
+  let mtimeMs = null;
+  try {
+    mtimeMs = fsSync.statSync(configPath).mtimeMs;
+  } catch {
+    // config.py 不存在：没有可迁移的明文字段。
+    return Promise.resolve({});
+  }
+  if (configPyCache.mtimeMs === mtimeMs) {
+    return Promise.resolve(configPyCache.values);
+  }
+  if (configPyReadInFlight) return configPyReadInFlight;
+  configPyReadInFlight = new Promise((resolve) => {
     const keysJson = JSON.stringify(KNOWN_SECRET_KEYS);
     const code = [
       "import json,sys",
@@ -401,15 +511,35 @@ function readConfigPyValues() {
         resolve({});
       }
     });
-  });
+  }).then(
+    (values) => {
+      configPyCache = { mtimeMs, values };
+      configPyReadInFlight = null;
+      return values;
+    },
+    () => {
+      configPyReadInFlight = null;
+      return {};
+    },
+  );
+  return configPyReadInFlight;
 }
 
 function sendMeetingEvent(payload) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send("meeting:event", payload);
   }
-  if (floatingWindow && !floatingWindow.isDestroyed()) {
+  // 悬浮窗只关心策略/回答；高频 audio_level 对它没有意义，跳过省 IPC。
+  if (floatingWindow && !floatingWindow.isDestroyed() && payload?.type !== "audio_level") {
     floatingWindow.webContents.send("meeting:event", payload);
+  }
+}
+
+function rememberStrategyEvent(payload) {
+  if (!STRATEGY_EVENT_TYPES.has(payload?.type)) return;
+  latestStrategyEvents.push(payload);
+  if (latestStrategyEvents.length > LATEST_STRATEGY_EVENTS_MAX) {
+    latestStrategyEvents.splice(0, latestStrategyEvents.length - LATEST_STRATEGY_EVENTS_MAX);
   }
 }
 
@@ -514,15 +644,30 @@ function safePersistedErrorMessage(value) {
     .slice(0, 500);
 }
 
-function isBenignAsrShutdownMessage(stage, message) {
-  const normalized = String(message || "")
+/**
+ * 单行严格校验：一行 stderr 是否属于已知的良性 ASR 关闭告警。
+ * 只锚定整行（或明确的良性关闭行），绝不匹配含 Traceback 等未知异常的
+ * 多行串 —— 会议中前期出现过良性告警，不能豁免后续真正的崩溃。
+ */
+function isBenignAsrShutdownLine(stage, line) {
+  const normalized = String(line || "")
     .replace(/\s+/g, " ")
     .trim();
-  if (
-    (stage === "bridge" || stage === "asr_stop") &&
-    /^\[(?:阿里云|讯飞|火山引擎|腾讯云)\]\s*连接已关闭[。.]?$/.test(normalized)
-  ) {
-    return true;
+  if (!normalized) return false;
+  // 真实异常痕迹绝不豁免：一行里哪怕混着良性告警前缀，只要带 Traceback /
+  // 源文件帧 / raise，就整行视为未知异常。
+  if (/Traceback|\bFile \"|\braise /i.test(normalized)) return false;
+  if (stage === "bridge" || stage === "asr_stop") {
+    if (/^\[(?:阿里云|讯飞|火山引擎|腾讯云)\]\s*连接已关闭[。.]?$/.test(normalized)) {
+      return true;
+    }
+    if (
+      /^(?:[A-Za-z_][\w.]*\.)?ClientConnectionResetError:\s*Cannot write to closing transport$/i.test(
+        normalized,
+      )
+    ) {
+      return true;
+    }
   }
   if (
     stage === "bridge" &&
@@ -531,6 +676,16 @@ function isBenignAsrShutdownMessage(stage, message) {
     return true;
   }
   return false;
+}
+
+/** 单条错误消息只在「全部非空行都是良性关闭告警」时才算良性。 */
+function isBenignAsrShutdownMessage(stage, message) {
+  const lines = String(message || "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (!lines.length) return false;
+  return lines.every((line) => isBenignAsrShutdownLine(stage, line));
 }
 
 function persistBridgeError(payload) {
@@ -609,8 +764,8 @@ function consumeBridgeOutput(chunk) {
           finalizeStartupRun("completed");
         }
       }
-      if (payload.type === "suggestions") latestStrategyEvent = payload;
       if (payload.type === "ended") bridgeReportedEnded = true;
+      rememberStrategyEvent(payload);
       if (payload.type === "error" && payload.fatal === true) {
         bridgeReportedFatalError = true;
       }
@@ -682,6 +837,30 @@ function loadRenderer(window, mode) {
   }
 }
 
+// 渲染进程只应加载本地前端：开发态的 Vite 服务、打包态的 file://。
+// 其余一律拒绝，防止被注入的页面把用户带去任意远端。
+function isAllowedNavigationUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl));
+    if (parsed.protocol === "file:") return true;
+    if (parsed.protocol !== "http:") return false;
+    const allowedOrigins = new Set(["http://127.0.0.1:5173"]);
+    if (process.env.VITE_DEV_SERVER_URL) {
+      allowedOrigins.add(new URL(process.env.VITE_DEV_SERVER_URL).origin);
+    }
+    return allowedOrigins.has(parsed.origin);
+  } catch {
+    return false;
+  }
+}
+
+function hardenWindowContents(webContents) {
+  webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  webContents.on("will-navigate", (event, url) => {
+    if (!isAllowedNavigationUrl(url)) event.preventDefault();
+  });
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1440,
@@ -695,12 +874,20 @@ function createWindow() {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
   });
 
   mainWindow.on("close", flushNotesBeforeClose);
-  mainWindow.webContents.on("render-process-gone", () => { notesRendererReady = false; notesClosePending = false; });
+  mainWindow.webContents.on("render-process-gone", () => {
+    notesRendererReady = false;
+    if (notesCloseTimer) {
+      clearTimeout(notesCloseTimer);
+      notesCloseTimer = null;
+    }
+    notesClosePending = false;
+  });
+  hardenWindowContents(mainWindow.webContents);
   loadRenderer(mainWindow);
 }
 
@@ -728,7 +915,7 @@ function createFloatingWindow() {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
   });
   floatingWindow.setAlwaysOnTop(true, "floating");
@@ -738,10 +925,14 @@ function createFloatingWindow() {
     floatingWindow = undefined;
   });
   floatingWindow.webContents.on("did-finish-load", () => {
-    if (latestStrategyEvent && floatingWindow && !floatingWindow.isDestroyed()) {
-      floatingWindow.webContents.send("meeting:event", latestStrategyEvent);
+    if (floatingWindow && !floatingWindow.isDestroyed()) {
+      // 按序重放最近 N 条策略/回答事件，悬浮窗不会因晚开错过当前应答状态。
+      for (const payload of latestStrategyEvents) {
+        floatingWindow.webContents.send("meeting:event", payload);
+      }
     }
   });
+  hardenWindowContents(floatingWindow.webContents);
   loadRenderer(floatingWindow, "floating");
   return floatingWindow;
 }
@@ -780,22 +971,42 @@ function runBridgeOnce(args) {
   });
 }
 
+const DOCUMENT_EXTRACT_TIMEOUT_MS = 60_000;
+
 function extractDocument(filePath, maxChars = 0) {
   return new Promise((resolve, reject) => {
+    let settled = false;
     const args = [documentExtractPath, String(filePath)];
     if (maxChars > 0) args.push("--max-chars", String(maxChars));
-    const child = spawn(pythonPath, args, {
-      cwd: pocRoot,
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: pythonProcessEnv(),
-    });
+    // 文档解析是纯本地离线任务，不注入云端密钥。
+    const child = trackBackgroundChild(
+      spawn(pythonPath, args, {
+        cwd: pocRoot,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: pythonProcessEnv({ includeSecrets: false }),
+      }),
+    );
     let stdout = "";
     let stderr = "";
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill(); } catch { /* already gone */ }
+      reject(new Error("文档解析超时（60 秒）"));
+    }, DOCUMENT_EXTRACT_TIMEOUT_MS);
     child.stdout.on("data", (chunk) => (stdout += chunk.toString("utf8")));
     child.stderr.on("data", (chunk) => (stderr += chunk.toString("utf8")));
-    child.on("error", reject);
+    child.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    });
     child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       if (code !== 0) {
         reject(new Error(stderr.trim() || `文档解析进程退出（${code}）`));
         return;
@@ -894,6 +1105,7 @@ app.whenReady().then(() => {
       await discardPreparedBridge();
     }
     if (bridgeProcess) throw new Error("请先结束当前会议再测试麦克风");
+    if (enrollProcess) throw new Error("声纹录制正在进行，请先结束录制");
     if (deviceTestProcess) throw new Error("麦克风测试正在进行");
     return new Promise((resolve, reject) => {
       const child = spawn(
@@ -1038,12 +1250,14 @@ app.whenReady().then(() => {
     }
     try {
       const result = await new Promise((resolve) => {
-        const child = spawn(pythonPath, args, {
-          cwd: pocRoot,
-          windowsHide: true,
-          stdio: ["ignore", "pipe", "pipe"],
-          env: pythonProcessEnv(),
-        });
+        const child = trackBackgroundChild(
+          spawn(pythonPath, args, {
+            cwd: pocRoot,
+            windowsHide: true,
+            stdio: ["ignore", "pipe", "pipe"],
+            env: pythonProcessEnv(),
+          }),
+        );
         let stdout = "";
         let stderr = "";
         child.stdout.on("data", (chunk) => {
@@ -1142,6 +1356,7 @@ app.whenReady().then(() => {
     { prepared = false, preparationKey = null } = {},
   ) => {
     if (bridgeProcess) throw new Error("已有会议正在运行");
+    if (enrollProcess) throw new Error("声纹录制正在进行，请先结束录制");
     activeStartupRun = new StartupRun({
       initialStage: prepared ? "preparation_started" : "click_received",
       metadata: {
@@ -1160,7 +1375,7 @@ app.whenReady().then(() => {
       });
     }
     try {
-    latestStrategyEvent = null;
+    latestStrategyEvents = [];
     activeMeetingHotwordContext = null;
     sendMeetingEvent({ type: "strategy_reset" });
     const args = [bridgePath];
@@ -1393,16 +1608,30 @@ app.whenReady().then(() => {
           message: `录音档案关联失败：${error.message || error}`,
         });
       }
-      if (code !== 0 && !bridgeReportedFatalError && !bridgeReportedEnded) {
+      // stderr 是整场会议累加的多行串：必须先按行拆分、逐行过滤良性关闭告警。
+      // 只有全部行都是良性、且会议确实已结束（或处于待激活的准备态）时，
+      // 非零退出码才豁免；夹带任何未知行（如 Traceback）都必须如实上报崩溃。
+      const rawStderrLines = bridgeStderr
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      const meaningfulStderrLines = rawStderrLines.filter(
+        (line) => !isBenignAsrShutdownLine("bridge", line),
+      );
+      const benignShutdownStderr =
+        rawStderrLines.length > 0 &&
+        meaningfulStderrLines.length === 0 &&
+        (bridgeReportedEnded ||
+          Boolean(closingPreparation && !closingPreparation.activated));
+      if (
+        code !== 0 &&
+        !bridgeReportedFatalError &&
+        !bridgeReportedEnded &&
+        !benignShutdownStderr
+      ) {
         bridgeReportedFatalError = true;
-        const stderrLines = bridgeStderr
-          .trim()
-          .split(/\r?\n/)
-          .map((line) => line.trim())
-          .filter(Boolean)
-          .filter((line) => !isBenignAsrShutdownMessage("bridge", line));
         const message =
-          stderrLines.at(-1) || `本地服务异常退出（错误码 ${code}）`;
+          meaningfulStderrLines.at(-1) || `本地服务异常退出（错误码 ${code}）`;
         persistBridgeError({ type: "error", stage: "bridge", message });
         sendMeetingEvent({
           type: "error",
@@ -1413,7 +1642,11 @@ app.whenReady().then(() => {
           preparationKey: closingPreparation?.key,
         });
       }
-      if (closingMeetingRecordId && !bridgeReportedFatalError) {
+      if (
+        closingMeetingRecordId &&
+        !bridgeReportedFatalError &&
+        (code === 0 || bridgeReportedEnded || benignShutdownStderr)
+      ) {
         try {
           markMeetingCompleted(meetingDatabasePath(), closingMeetingRecordId, Date.now());
         } catch (error) {
@@ -1501,7 +1734,7 @@ app.whenReady().then(() => {
         if (preparedBridge.idleTimer) clearTimeout(preparedBridge.idleTimer);
         activeMeetingRecordId = options.meetingId ? String(options.meetingId) : null;
         activeStartupRun?.mark("click_received");
-        latestStrategyEvent = null;
+        latestStrategyEvents = [];
         sendMeetingEvent({ type: "strategy_reset" });
         const replay = preparedBridge.events.slice();
         for (const event of replay) {
@@ -1600,6 +1833,7 @@ app.whenReady().then(() => {
   ipcMain.handle("voiceprint:enroll", async (_event, options = {}) => {
     if (bridgeProcess) throw new Error("请先结束当前会议再录制声纹");
     if (deviceTestProcess) throw new Error("请先结束麦克风测试");
+    if (enrollProcess) throw new Error("声纹录制正在进行，请勿重复录制");
     fsSync.mkdirSync(voiceprintDir(), { recursive: true });
     // append=true 追加一段样本；否则清空重来（旧行为）。
     // 默认改为追加：用户反馈"重复录制会删掉之前的"是反直觉的。
@@ -1615,12 +1849,16 @@ app.whenReady().then(() => {
       args.push("--device", String(options.device));
     }
     return await new Promise((resolve, reject) => {
-      const child = spawn(pythonPath, args, {
-        cwd: pocRoot,
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
-        env: pythonProcessEnv(),
-      });
+      // 声纹录制是纯本地离线任务，不注入云端密钥。
+      enrollProcess = trackBackgroundChild(
+        spawn(pythonPath, args, {
+          cwd: pocRoot,
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "pipe"],
+          env: pythonProcessEnv({ includeSecrets: false }),
+        }),
+      );
+      const child = enrollProcess;
       let stdout = "";
       let stderr = "";
       child.stdout.on("data", (chunk) => {
@@ -1639,8 +1877,12 @@ app.whenReady().then(() => {
       child.stderr.on("data", (chunk) => {
         stderr += chunk.toString("utf8");
       });
-      child.on("error", reject);
+      child.on("error", (error) => {
+        enrollProcess = undefined;
+        reject(error);
+      });
       child.on("close", (code) => {
+        enrollProcess = undefined;
         if (code === 0) {
           resolve({ ok: true, path: outPath });
         } else {
@@ -1683,11 +1925,13 @@ app.whenReady().then(() => {
   function runServiceCheck(flags, timeoutMs) {
     const argv = Array.isArray(flags) ? flags : [flags];
     return new Promise((resolve, reject) => {
-      const child = spawn(pythonPath, [serviceCheckPath, ...argv], {
-        cwd: pocRoot,
-        windowsHide: true,
-        env: pythonProcessEnv(),
-      });
+      const child = trackBackgroundChild(
+        spawn(pythonPath, [serviceCheckPath, ...argv], {
+          cwd: pocRoot,
+          windowsHide: true,
+          env: pythonProcessEnv(),
+        }),
+      );
       let stdout = "";
       let stderr = "";
       const timer = setTimeout(() => {
@@ -1799,6 +2043,9 @@ app.whenReady().then(() => {
 
   let lastDocumentPickDirectory = "";
 
+  const MAX_DOCUMENT_SCAN_DEPTH = 8;
+  const MAX_DISCOVERED_DOCUMENTS = 250;
+
   async function scanPathsForDocuments(inputPaths) {
     const supportedExts = new Set([".md", ".txt", ".docx", ".pdf"]);
     const ignoredDirNames = new Set([
@@ -1814,17 +2061,22 @@ app.whenReady().then(() => {
     ]);
     const discovered = [];
 
-    async function walk(targetPath) {
+    async function walk(targetPath, depth) {
+      if (discovered.length >= MAX_DISCOVERED_DOCUMENTS) return;
       try {
-        const stat = await fs.stat(targetPath);
+        // lstat：符号链接本身不穿透，防止把用户指向系统目录的软链当普通目录递归。
+        const stat = await fs.lstat(targetPath);
+        if (stat.isSymbolicLink()) return;
         if (stat.isDirectory()) {
+          if (depth >= MAX_DOCUMENT_SCAN_DEPTH) return;
           const baseName = path.basename(targetPath);
           if (ignoredDirNames.has(baseName) || baseName.startsWith(".")) {
             return;
           }
           const entries = await fs.readdir(targetPath);
           for (const entry of entries) {
-            await walk(path.join(targetPath, entry));
+            if (discovered.length >= MAX_DISCOVERED_DOCUMENTS) break;
+            await walk(path.join(targetPath, entry), depth + 1);
           }
         } else if (stat.isFile()) {
           const ext = path.extname(targetPath).toLowerCase();
@@ -1839,7 +2091,7 @@ app.whenReady().then(() => {
 
     for (const rawPath of inputPaths || []) {
       if (!rawPath) continue;
-      await walk(String(rawPath));
+      await walk(String(rawPath), 0);
     }
     return discovered;
   }
@@ -1871,15 +2123,24 @@ app.whenReady().then(() => {
       }
     }
 
-    const checked = await Promise.all(
-      discoveredPaths.map(async (filePath) => {
-        try {
-          const parsed = await extractDocument(filePath, 1);
-          return parsed.ok
-            ? { path: filePath, error: null }
-            : { path: filePath, error: parsed.message || "无法解析" };
-        } catch (error) {
-          return { path: filePath, error: error.message || String(error) };
+    // 并发池（最多 4）替代无上限 Promise.all：几百个文档同时 spawn Python
+    // 会瞬间打满 CPU/内存，也会让超时与进度都失控。
+    const checked = new Array(discoveredPaths.length);
+    let poolCursor = 0;
+    const workerCount = Math.min(4, discoveredPaths.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (poolCursor < discoveredPaths.length) {
+          const index = poolCursor++;
+          const filePath = discoveredPaths[index];
+          try {
+            const parsed = await extractDocument(filePath, 1);
+            checked[index] = parsed.ok
+              ? { path: filePath, error: null }
+              : { path: filePath, error: parsed.message || "无法解析" };
+          } catch (error) {
+            checked[index] = { path: filePath, error: error.message || String(error) };
+          }
         }
       }),
     );
@@ -2024,14 +2285,24 @@ app.whenReady().then(() => {
       if (opts.provider) args.push("--provider", String(opts.provider));
       if (opts.model) args.push("--model", String(opts.model));
       const result = await new Promise((resolve) => {
-        const child = spawn(pythonPath, args, {
-          cwd: pocRoot,
-          windowsHide: true,
-          stdio: ["ignore", "pipe", "pipe"],
-          env: pythonProcessEnv(),
-        });
+        const child = trackBackgroundChild(
+          spawn(pythonPath, args, {
+            cwd: pocRoot,
+            windowsHide: true,
+            stdio: ["ignore", "pipe", "pipe"],
+            env: pythonProcessEnv(),
+          }),
+        );
         let stdout = "";
         let stderr = "";
+        let settled = false;
+        // 纪要生成受 5 分钟硬超时保护：卡死的 LLM 子进程不能一直占着设置页。
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          try { child.kill(); } catch { /* already gone */ }
+          resolve({ code: -1, payload: null, stderr: "纪要生成超时（5 分钟）" });
+        }, 5 * 60 * 1000);
         child.stdout.on("data", (chunk) => {
           stdout += chunk.toString("utf8");
         });
@@ -2039,6 +2310,9 @@ app.whenReady().then(() => {
           stderr += chunk.toString("utf8");
         });
         child.on("close", (code) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
           let payload = null;
           try {
             if (fsSync.existsSync(outFile)) {
@@ -2053,9 +2327,12 @@ app.whenReady().then(() => {
           }
           resolve({ code, payload, stderr });
         });
-        child.on("error", (error) =>
-          resolve({ code: -1, payload: null, stderr: String(error.message || error) }),
-        );
+        child.on("error", (error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve({ code: -1, payload: null, stderr: String(error.message || error) });
+        });
       });
       if (!result.payload?.ok || !result.payload.content) {
         const diagnostic =
@@ -2108,7 +2385,11 @@ app.whenReady().then(() => {
           notesUpdatedAt: record.notesUpdatedAt || 0,
         },
       };
-      saveMeetingRecord(databasePath, updated);
+      // 与 records:save / saveMeetingDelta 共用同一写队列，避免并发整存覆盖。
+      recordWriteQueue = recordWriteQueue
+        .catch(() => undefined)
+        .then(() => saveMeetingRecord(databasePath, updated));
+      await recordWriteQueue;
       // 成功生成纪要后清掉本次纪要链路留下的旧超时诊断；其它阶段的
       // ASR/录音错误仍保留，避免“有内容但页面一直显示旧失败”。
       clearMeetingError(databasePath, meetingId, ["minutes", "facts", "final"]);
@@ -2234,12 +2515,15 @@ app.whenReady().then(() => {
       }
 
       const { code, stdout, stderr } = await new Promise((resolve) => {
-        const child = spawn(pythonPath, args, {
-          cwd: pocRoot,
-          windowsHide: true,
-          stdio: ["ignore", "pipe", "pipe"],
-          env: pythonProcessEnv(),
-        });
+        // 会后分离是纯本地离线任务，不注入云端密钥。
+        const child = trackBackgroundChild(
+          spawn(pythonPath, args, {
+            cwd: pocRoot,
+            windowsHide: true,
+            stdio: ["ignore", "pipe", "pipe"],
+            env: pythonProcessEnv({ includeSecrets: false }),
+          }),
+        );
         let stdout = "";
         let stderr = "";
         child.stdout.on("data", (c) => {
@@ -2356,12 +2640,14 @@ app.whenReady().then(() => {
         if (cleanupProvider) cleanupArgs.push("--provider", cleanupProvider);
         if (cleanupModel) cleanupArgs.push("--model", cleanupModel);
         const cleanupResult = await new Promise((resolve) => {
-          const child = spawn(pythonPath, cleanupArgs, {
-            cwd: pocRoot,
-            windowsHide: true,
-            stdio: ["ignore", "pipe", "pipe"],
-            env: pythonProcessEnv(),
-          });
+          const child = trackBackgroundChild(
+            spawn(pythonPath, cleanupArgs, {
+              cwd: pocRoot,
+              windowsHide: true,
+              stdio: ["ignore", "pipe", "pipe"],
+              env: pythonProcessEnv(),
+            }),
+          );
           let stdout = "";
           let stderr = "";
           let settled = false;
@@ -2476,7 +2762,11 @@ app.whenReady().then(() => {
           },
         },
       };
-      const saved = saveMeetingRecord(databasePath, updated);
+      // 与 records:save / 纪要生成共用同一写队列，避免并发整存覆盖。
+      recordWriteQueue = recordWriteQueue
+        .catch(() => undefined)
+        .then(() => saveMeetingRecord(databasePath, updated));
+      const saved = await recordWriteQueue;
       return {
         ok: true,
         record: saved,
@@ -2517,8 +2807,26 @@ app.whenReady().then(() => {
     }
   });
 
+  // documents 表 + 历史会议快照都算已登记；预览只放行这两类路径。
+  function isRegisteredDocumentPath(candidate) {
+    try {
+      const requested = path.resolve(String(candidate)).toLowerCase();
+      if (!requested) return false;
+      return listRegisteredDocumentPaths(meetingDatabasePath()).some(
+        (registered) =>
+          registered &&
+          path.resolve(registered).toLowerCase() === requested,
+      );
+    } catch {
+      return false;
+    }
+  }
+
   ipcMain.handle("documents:preview", async (_event, filePath) => {
     try {
+      if (!isRegisteredDocumentPath(filePath)) {
+        return { ok: false, message: "未授权访问未登记到知识库的本地文件" };
+      }
       return await extractDocument(String(filePath), 20000);
     } catch (error) {
       return { ok: false, message: `无法读取：${error.message}` };
@@ -2673,6 +2981,14 @@ app.whenReady().then(() => {
       recursive: true,
       force: true,
     });
+    // 清空数据同样要清掉这些派生缓存，避免"清空后启动还带着旧热词/声纹特征/计时"。
+    for (const target of [
+      hotwordVocabularyCachePath(),
+      path.join(app.getPath("userData"), "startup-metrics.jsonl"),
+      voiceprintFeatureCacheDir(),
+    ]) {
+      fsSync.rmSync(target, { recursive: true, force: true });
+    }
     return { ok: true };
   });
 
@@ -2719,10 +3035,15 @@ app.whenReady().then(() => {
   });
   ipcMain.on("notes:close-result", async (event, ok) => {
     if (event.sender !== mainWindow?.webContents || !notesClosePending) return;
-    if (!ok) { notesClosePending = false; return; }
+    if (!ok) {
+      // 渲染层明确放弃保存：同样放行关闭，否则窗口会永远卡在"保存中"。
+      releaseNotesClose();
+      app.quit();
+      return;
+    }
     try { await recordWriteQueue; }
-    catch { notesClosePending = false; return; }
-    notesCloseAllowed = true;
+    catch { /* 保存失败也要放行，避免窗口卡死 */ }
+    releaseNotesClose();
     app.quit();
   });
 
@@ -2863,6 +3184,9 @@ app.whenReady().then(() => {
         cursor: recoveryCursor,
       });
       for (const record of page.records) {
+        // 只有进行中的会议和没有音轨信息的记录需要磁盘扫描回挂；
+        // 历史完结会议逐场 statSync 会让冷启动明显变慢。
+        if (record.status !== "active" && record.audioPath) continue;
         try {
           recoverExpectedMeetingAudio(record.id);
         } catch (error) {
@@ -2900,11 +3224,24 @@ app.on("before-quit", (event) => {
       notesCloseAllowed = true;
       app.quit();
     });
-    fsSync.rmSync(voiceprintFeatureCacheDir(), { recursive: true, force: true });
     return;
   }
-  if (bridgeProcess) bridgeProcess.kill();
+  // 声纹特征缓存必须跨重启保留：它只在 voiceprint:clear、
+  // voiceprint:remove-last 和 data:clear 中被删除。
+  if (bridgeProcess) {
+    // 先走协议化的 stop 命令让 Python 侧正常收尾落盘；写失败再强杀。
+    try {
+      bridgeProcess.stdin.write(`${JSON.stringify({ command: "stop" })}\n`);
+    } catch {
+      try { bridgeProcess.kill(); } catch { /* already gone */ }
+    }
+  }
   if (deviceTestProcess) deviceTestProcess.kill();
+  for (const child of backgroundChildProcesses) {
+    try { child.kill(); } catch { /* already gone */ }
+  }
+  backgroundChildProcesses.clear();
+  enrollProcess = undefined;
 });
 
 app.on("window-all-closed", () => {

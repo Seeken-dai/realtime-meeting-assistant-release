@@ -25,6 +25,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -124,6 +125,22 @@ def main():
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, encoding="utf-8", errors="replace", bufsize=1,
     )
+    # ⚠️ 必须用独立线程持续读 stderr：长会议回放会产生大量诊断输出，
+    #    主循环只读 stdout 时，stderr 写满 OS 管道缓冲区后子进程会整条
+    #    卡死在 print 上 —— 表现为回放到某一刻再也不出事件。
+    stderr_chunks: list = []
+
+    def _drain_stderr():
+        try:
+            for line in proc.stderr:
+                stderr_chunks.append(line)
+        except Exception:
+            pass
+
+    stderr_thread = threading.Thread(
+        target=_drain_stderr, daemon=True, name="replay-stderr-drain"
+    )
+    stderr_thread.start()
     if args.no_suggest:
         # 复用会中的「暂停建议」命令，省掉 LLM 调用。
         # ⚠️ 字段名是 command / suggestionsPaused（见 desktop_bridge.command_loop），
@@ -176,8 +193,9 @@ def main():
         except Exception:
             pass
         proc.wait(timeout=30)
+        stderr_thread.join(timeout=5)
 
-    stderr = proc.stderr.read() or ""
+    stderr = "".join(stderr_chunks)
     ended = next((e for e in reversed(events) if e.get("type") == "ended"), None)
 
     print("\n" + "=" * 70)

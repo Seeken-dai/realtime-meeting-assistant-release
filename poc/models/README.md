@@ -28,14 +28,11 @@ $asrBase = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models"
 Invoke-WebRequest "$speakerBase/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx" `
   -OutFile "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
 
-Invoke-WebRequest "$speakerBase/3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx" `
-  -OutFile "3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx"
-
 Invoke-WebRequest "$asrBase/silero_vad_v5.onnx" `
   -OutFile "silero_vad_v5.onnx"
 ```
 
-只做默认配置时，下载 CAM++ 和 Silero VAD 即可。模型文件名必须保持不变，否则桌面端和打包脚本找不到它们。
+以上只下载必需的 CAM++ 和 Silero VAD；需要对照实验时，再从同一 speakerBase 下载表中的 ERes2NetV2。模型文件名必须保持不变，否则桌面端和打包脚本找不到它们。
 
 ## 运行条件
 

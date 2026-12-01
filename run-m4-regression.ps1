@@ -94,6 +94,7 @@ $pythonTests = @(
     @{ Name = "Python / offline me-cluster decision"; Module = "tests.test_diarize_decision" },
     @{ Name = "Python / speaker regression metrics"; Module = "tests.test_eval_speaker_regression" },
     @{ Name = "Python / PCM recording clock"; Module = "tests.test_audio_clock" },
+    @{ Name = "Python / ASR backpressure recording isolation"; Module = "tests.test_asr_backpressure" },
     @{ Name = "Python / bridge timestamp mapping"; Module = "tests.test_bridge_timing" },
     @{ Name = "Python / meeting warmup and recording gate"; Module = "tests.test_meeting_startup" },
     @{ Name = "Python / anonymous startup stage timing"; Module = "tests.test_startup_timing" },

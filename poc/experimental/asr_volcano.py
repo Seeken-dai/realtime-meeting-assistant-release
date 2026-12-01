@@ -17,13 +17,19 @@
 
 import gzip
 import json
-import ssl
 import threading
 import uuid
 
 import websocket  # websocket-client
 
 from base import ASRBase
+
+# TLS 证书校验：优先 certifi CA 包，缺包回退系统默认验证；绝不允许 CERT_NONE。
+try:
+    import certifi
+    _SSL_OPTIONS = {"ca_certs": certifi.where()}
+except ImportError:  # pragma: no cover
+    _SSL_OPTIONS = {}
 
 _WS_URL = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel"
 _RESOURCE_ID = "volc.bigasr.sauc.duration"  # 按需改为 volc.bigasr.sauc.concurrent
@@ -101,7 +107,7 @@ class VolcanoASR(ASRBase):
             f"X-Api-Request-Id: {uuid.uuid4()}",
         ]
         self._ws = websocket.create_connection(
-            _WS_URL, header=headers, sslopt={"cert_reqs": ssl.CERT_NONE})
+            _WS_URL, header=headers, sslopt=dict(_SSL_OPTIONS))
 
         # 发送 full client request（配置帧，JSON + gzip）
         payload = gzip.compress(json.dumps(self._build_config()).encode("utf-8"))

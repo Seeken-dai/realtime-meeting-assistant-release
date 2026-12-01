@@ -57,23 +57,28 @@ class HighPassFilter:
     def process_samples(self, samples: np.ndarray) -> np.ndarray:
         """
         处理 float32 或 int16 numpy 一维采样数组，返回 float64 处理后的信号。
+
+        ⚠️ 实现说明：递推必须逐样本进行（IIR 反馈无法整体向量化），
+        但 numpy 标量索引比 Python 原生 float 慢 3-5 倍 —— 因此先 tolist()
+        再用原生 float 迭代，运算次序与 IEEE 双精度语义完全不变
+        （分帧处理与一次性处理仍逐位一致），长数组可省下大部分纯 Python 开销。
         """
-        x = samples.astype(np.float64)
-        n = len(x)
-        y = np.empty(n, dtype=np.float64)
+        x = samples.astype(np.float64).tolist()
+        y = []
+        append = y.append
         b0, b1, b2 = self.b0, self.b1, self.b2
         a1, a2 = self.a1, self.a2
         z1, z2 = self.z1, self.z2
+        append = y.append
 
-        for i in range(n):
-            xi = x[i]
+        for xi in x:
             yi = b0 * xi + z1
             z1 = b1 * xi - a1 * yi + z2
             z2 = b2 * xi - a2 * yi
-            y[i] = yi
+            append(yi)
 
         self.z1, self.z2 = z1, z2
-        return y
+        return np.array(y, dtype=np.float64)
 
 
 class AdaptiveGainControl:

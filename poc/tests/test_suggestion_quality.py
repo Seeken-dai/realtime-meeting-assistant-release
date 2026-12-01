@@ -4,6 +4,8 @@ from suggest import (
     SUGGESTION_SCRIPT_MAX_CHARS,
     _apply_length_limits,
     _compact_script,
+    _norm_ref,
+    _postprocess_suggestions,
     SAFE_CLARIFY_SCRIPT,
     _validate,
 )
@@ -341,10 +343,135 @@ def test_grounded_evidence_validation():
     assert safe_question["script"].startswith("我需要先核实")
 
 
+def test_norm_ref_strips_all_supported_suffixes():
+    """Word/PDF 文档引用也必须被规范化：无后缀文档名不算编造引用。"""
+    assert _norm_ref("产品功能清单.md") == "产品功能清单"
+    assert _norm_ref("产品功能清单.txt") == "产品功能清单"
+    assert _norm_ref("产品功能清单.docx") == "产品功能清单"
+    assert _norm_ref("产品功能清单.pdf") == "产品功能清单"
+    # 模型输出无后缀文档名 ↔ 知识库带后缀文件名，必须互相匹配
+    assert _norm_ref("《产品功能清单.docx》") == _norm_ref("产品功能清单")
+    assert _norm_ref("Product Guide.PDF") == "productguide"
+    assert _norm_ref("审批流程说明.DOCX") == "审批流程说明"
+    assert _norm_ref("") == ""
+
+
+def test_postprocess_strips_grounded_when_hits_unrelated():
+    """提问领域词在候选片段零命中时，grounded 必须被取消，不允许强行贴依据。"""
+    hits = [
+        {"source": "产品功能清单.md", "text": "标准版支持固定三级审批流。"}
+    ]
+    suggestions = [
+        {
+            "intent": "承诺区块链",
+            "script": "我们系统支持区块链存证，审批记录可以全部上链。",
+            "type": "grounded",
+            "references": ["产品功能清单.md"],
+            "evidence": [
+                {
+                    "source": "产品功能清单.md",
+                    "quote": "标准版支持固定三级审批流。",
+                }
+            ],
+        }
+    ]
+    out = _postprocess_suggestions(
+        suggestions, hits, "你们支持区块链存证吗？审计要求审批记录全部上链。"
+    )
+    assert out[0]["type"] == "advisory"
+    assert out[0]["references"] == []
+    assert out[0]["evidence"] == []
+    assert out[0].get("_reclassified")
+
+
+def test_postprocess_does_not_inject_grounded_from_unrelated_hits():
+    """知识库没写的能力：即使检索返回了片段，也不得硬抠无关句子冒充引用。"""
+    hits = [
+        {
+            "source": "产品功能清单.md",
+            "text": "标准版支持固定三级审批流：发起人 → 部门主管 → 分管副总。",
+        }
+    ]
+    suggestions = [
+        {
+            "intent": "先确认",
+            "script": "这个能力点我需要结合资料再核实一下，您方便先说明具体场景吗？",
+            "type": "clarify",
+            "references": [],
+            "evidence": [],
+        }
+    ]
+    out = _postprocess_suggestions(
+        suggestions, hits, "你们支持区块链存证吗？"
+    )
+    assert not any(item.get("type") == "grounded" for item in out)
+    assert not any(item.get("_injected_grounded") for item in out)
+    assert "区块链" not in "".join(item["script"] for item in out)
+
+
+def test_postprocess_recovers_grounded_for_related_hits():
+    """模型漏标 grounded 时，只有 query 领域词真实命中片段才补保守引用。"""
+    hits = [
+        {
+            "source": "产品功能清单.md",
+            "text": "标准版支持固定三级审批流，不支持自定义审批节点、条件分支审批。",
+        }
+    ]
+    suggestions = [
+        {
+            "intent": "确认边界",
+            "script": "这个我需要核实一下审批能力的边界。",
+            "type": "clarify",
+            "references": [],
+            "evidence": [],
+        }
+    ]
+    out = _postprocess_suggestions(
+        suggestions, hits, "标准版审批到底支持什么？能按条件增加节点吗？"
+    )
+    grounded = [item for item in out if item.get("type") == "grounded"]
+    assert grounded, "相关命中应补一条保守的资料引用建议"
+    assert grounded[0]["references"] == ["产品功能清单.md"]
+    assert grounded[0]["evidence"][0]["quote"]
+
+
+def test_postprocess_keeps_verified_grounded():
+    """已通过原文校验的 grounded 不应被二次降级。"""
+    hits = [
+        {
+            "source": "产品能力.md",
+            "text": "标准版支持固定三级审批流，固定节点不可按条件任意增减。",
+        }
+    ]
+    suggestions = [
+        {
+            "intent": "说明标准能力",
+            "script": "标准版支持固定三级审批流，更多节点需要另行评估。",
+            "type": "grounded",
+            "references": ["产品能力.md"],
+            "evidence": [
+                {
+                    "source": "产品能力.md",
+                    "quote": "标准版支持固定三级审批流。",
+                }
+            ],
+        }
+    ]
+    out = _postprocess_suggestions(suggestions, hits, "标准版审批支持什么？")
+    assert out[0]["type"] == "grounded"
+    assert out[0]["evidence"]
+    assert not out[0].get("_reclassified")
+
+
 if __name__ == "__main__":
     test_compact_script()
     test_quality_evaluator()
     test_summary()
     test_commitment_word_context()
     test_grounded_evidence_validation()
+    test_norm_ref_strips_all_supported_suffixes()
+    test_postprocess_strips_grounded_when_hits_unrelated()
+    test_postprocess_does_not_inject_grounded_from_unrelated_hits()
+    test_postprocess_recovers_grounded_for_related_hits()
+    test_postprocess_keeps_verified_grounded()
     print("ok: suggestion quality + grounded evidence validation")

@@ -27,10 +27,11 @@ _BENCH_PROMPT = """客户说："你们这个模块能不能支持自定义审批
 按金额分几档走不同的人。"请站在我方立场，给出 2 条应对话术建议，
 每条包含意图提示和建议话术。用 JSON 输出。"""
 
+# 生产就绪的 ASR 供应商：火山 / 腾讯 / MiMo 已移入 poc/experimental，
+# 不在桌面端正式状态列表中展示（providers.build_asr 会给出明确提示）。
 _ASR_LABEL = {
     "xfyun": "讯飞 RTASR（标准版）", "xfyun-llm": "讯飞实时转写大模型",
-    "aliyun": "阿里云", "volcano": "火山引擎",
-    "tencent": "腾讯云", "mimo": "小米 MiMo",
+    "aliyun": "阿里云",
 }
 
 
@@ -74,6 +75,7 @@ def status(provider=None, asr_provider=None):
         llm_info = {"ok": False, "message": str(exc)}
 
     # 各 ASR 供应商所需的 config 变量，用于判断是否已配置
+    # ⚠️ 仅保留生产就绪的三家；volcano / tencent / mimo 已移入 experimental。
     _ASR_KEYS = {
         "xfyun": ["XFYUN_APP_ID", "XFYUN_API_KEY"],
         "xfyun-llm": [
@@ -83,9 +85,6 @@ def status(provider=None, asr_provider=None):
         ],
         # 兼容旧配置：实时 ASR 可复用 DashScope 的 ALIYUN_API_KEY。
         "aliyun": ["ALIYUN_ASR_KEY", "ALIYUN_API_KEY"],
-        "volcano": ["VOLC_APP_KEY", "VOLC_ACCESS_KEY"],
-        "tencent": ["TENCENT_APP_ID", "TENCENT_SECRET_ID", "TENCENT_SECRET_KEY"],
-        "mimo": ["MIMO_API_KEY"],
     }
     asr_key_vars = _ASR_KEYS.get(asr, [])
     if asr == "xfyun-llm":
@@ -105,7 +104,9 @@ def status(provider=None, asr_provider=None):
             "provider": asr,
             "label": _ASR_LABEL.get(asr, asr),
             "model": (
-                providers._cfg("ALIYUN_ASR_MODEL", default="qwen-audio-3.0-asr-flash-streaming")
+                providers._cfg(
+                    "ALIYUN_ASR_MODEL", default=providers.DEFAULT_ALIYUN_ASR_MODEL
+                )
                 if asr == "aliyun"
                 else None
             ),

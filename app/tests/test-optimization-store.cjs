@@ -76,7 +76,7 @@ try {
     saveMeetingRecord(dbPath, {
       ...base,
       id: `history-${String(index).padStart(4, "0")}`,
-      title: index === 777 ? "蓝凌专项" : `历史会议 ${index}`,
+      title: index === 777 ? "智造云专项" : `历史会议 ${index}`,
       startedAt: base.startedAt - index - 1,
       status: "completed",
       transcript: [{
@@ -99,12 +99,12 @@ try {
   const second = listMeetingSummaries(dbPath, { limit: 50, cursor: first.nextCursor });
   assert.equal(second.records.length, 50);
   assert.equal(new Set([...first.records, ...second.records].map((item) => item.id)).size, 100);
-  assert.equal(listMeetingSummaries(dbPath, { query: "蓝凌" }).records.length, 1);
+  assert.equal(listMeetingSummaries(dbPath, { query: "智造云" }).records.length, 1);
   assert.equal(listMeetingSummaries(dbPath, { query: "正文needle" }).records.length, 1);
   assert.equal(listMeetingSummaries(dbPath, { query: "建议needle" }).records.length, 1);
   assert.ok(listMeetingSummaries(dbPath, { query: "" }).records.length > 0);
   deleteMeetingRecords(dbPath, ["history-0777"]);
-  assert.equal(listMeetingSummaries(dbPath, { query: "蓝凌" }).records.length, 0);
+  assert.equal(listMeetingSummaries(dbPath, { query: "智造云" }).records.length, 0);
 
   console.log(
     `ok: logical 3h incremental stream (600 events ${deltaElapsed.toFixed(1)}ms) + ` +

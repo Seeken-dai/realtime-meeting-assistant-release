@@ -5,7 +5,6 @@ stdout 只输出协议事件；服务诊断信息转发到 stderr，避免污染
 """
 
 import argparse
-import contextlib
 import json
 import math
 import os
@@ -23,34 +22,11 @@ from startup_timing import StartupTimeline
 from mic_stream import MicStream
 from audio_clock import RecordingSampleClock
 from audio_recorder import AudioRecorder
-try:
-    from online_audio_stream import (
-        MicrophoneStreamError,
-        OnlineMeetingStream,
-        SystemAudioStreamError,
-        default_loopback_info,
-    )
-except ImportError:
-    OnlineMeetingStream = None  # type: ignore
-    MicrophoneStreamError = None  # type: ignore
-    SystemAudioStreamError = None  # type: ignore
-    default_loopback_info = None  # type: ignore
 
 try:
     from wav_stream import WavStream
 except ImportError:                      # 回放是验证工具，缺了不影响开会
     WavStream = None  # type: ignore
-
-try:
-    from speaker_me import (
-        MeIdentifier,
-        SPEAKER_ID_ME,
-        SPEAKER_ID_OTHER,
-    )
-except ImportError:
-    MeIdentifier = None  # type: ignore
-    SPEAKER_ID_ME = "me"
-    SPEAKER_ID_OTHER = "other"
 
 try:
     from turn_split import Span, clip_spans, split_text_by_spans
@@ -98,6 +74,91 @@ def _char_times_from_words(words, text):
     return times
 
 
+class AsyncASRSender:
+    """Keep network/SDK latency off the lossless recording loop.
+
+    A bounded queue prevents an unavailable provider from consuming unbounded
+    memory during a long meeting. When it is full, only ASR input is rejected;
+    the caller has already written the frame to WAV and records the rejected
+    interval in ``RecordingSampleClock``.
+    """
+
+    _STOP = object()
+
+    def __init__(self, client, *, channel="microphone", max_frames=250):
+        self.client = client
+        self.channel = str(channel)
+        self._queue = queue.Queue(maxsize=max(1, int(max_frames)))
+        self._accept_lock = threading.Lock()
+        self._closed = False
+        self._dropped_frames = 0
+        self._sent_frames = 0
+        self._last_error = None
+        self._thread = threading.Thread(
+            target=self._run,
+            daemon=True,
+            name=f"asr-sender-{self.channel}",
+        )
+        self._thread.start()
+
+    def _run(self):
+        while True:
+            item = self._queue.get()
+            try:
+                if item is self._STOP:
+                    return
+                self.client.send(item)
+                self._sent_frames += 1
+            except Exception as exc:
+                self._last_error = str(exc) or exc.__class__.__name__
+            finally:
+                self._queue.task_done()
+
+    def submit(self, pcm, *, before_enqueue=None):
+        """Queue one frame, running its clock update before it becomes visible."""
+        with self._accept_lock:
+            if self._closed or self._queue.full():
+                self._dropped_frames += 1
+                return False
+            if before_enqueue is not None:
+                before_enqueue()
+            self._queue.put_nowait(pcm)
+            return True
+
+    def close(self, timeout=3.0):
+        """Drain briefly, discard stale ASR backlog, and stop the worker."""
+        with self._accept_lock:
+            self._closed = True
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while self._queue.unfinished_tasks and time.monotonic() < deadline:
+            time.sleep(0.02)
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            else:
+                if item is not self._STOP:
+                    self._dropped_frames += 1
+                self._queue.task_done()
+        try:
+            self._queue.put_nowait(self._STOP)
+        except queue.Full:  # defensive: the queue was drained above
+            pass
+        self._thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        return self.stats()
+
+    def stats(self):
+        return {
+            "channel": self.channel,
+            "sentFrames": self._sent_frames,
+            "droppedFrames": self._dropped_frames,
+            "pendingFrames": self._queue.qsize(),
+            "workerStopped": not self._thread.is_alive(),
+            "error": self._last_error,
+        }
+
+
 # Electron 侧固定按 UTF-8 解析 JSON Lines。Windows 控制台默认 GBK，
 # 设备名含 ® 等字符时会直接编码失败，因此协议层必须显式统一编码。
 if hasattr(sys.stdout, "reconfigure"):
@@ -108,6 +169,81 @@ if hasattr(sys.stdin, "reconfigure"):
     sys.stdin.reconfigure(encoding="utf-8")
 
 PROTOCOL_OUT = sys.stdout
+
+# 多线程共享一条协议通道：emit 的「拼行 + 写 + flush」必须在锁内原子完成，
+# 否则两个线程交错写入会把两条 JSONL 帧混拼成一行废 JSON。
+_EMIT_LOCK = threading.Lock()
+
+
+def _install_protocol_stdout():
+    """主程序入口专用：把 JSONL 协议通道与所有库的 print 输出物理隔离。
+
+    先 dup 出专用协议 fd（UTF-8 文本流），再把 fd 1 重定向到 stderr ——
+    此后任何第三方库、ASR 线程的 print() 和 C++ 扩展输出全部自动落入
+    stderr，无法再污染协议帧。
+
+    ⚠️ 只能在 main() 里调用；被单测 `import desktop_bridge` 时绝不执行
+    os.dup2，否则会顶掉测试框架自己的 stdout。
+    """
+    global PROTOCOL_OUT
+    try:
+        proto_fd = os.dup(1)
+        PROTOCOL_OUT = os.fdopen(
+            proto_fd, "w", encoding="utf-8", buffering=1, newline="\n"
+        )
+        os.dup2(2, 1)
+        sys.stdout = sys.stderr
+    except OSError:
+        # dup 失败时保持现状：协议仍走原 stdout（至少功能可用）
+        PROTOCOL_OUT = sys.stdout
+
+
+def _load_me_identifier():
+    """延迟导入 speaker_me（顶层 import sherpa_onnx，属重模块）。
+
+    --list-devices / --test-device 不该为它付几百毫秒的加载时间。
+    返回 None 表示声纹依赖不可用。
+    """
+    global _ME_IDENTIFIER, _ME_IDENTIFIER_LOADED
+    if not _ME_IDENTIFIER_LOADED:
+        _ME_IDENTIFIER_LOADED = True
+        try:
+            from speaker_me import MeIdentifier as _cls
+            _ME_IDENTIFIER = _cls
+        except ImportError:
+            _ME_IDENTIFIER = None
+    return _ME_IDENTIFIER
+
+
+def _load_online_stream():
+    """延迟导入线上会议音频模块（PyAudioWPatch 属重模块）。"""
+    global _ONLINE_STREAM, _ONLINE_STREAM_LOADED
+    if not _ONLINE_STREAM_LOADED:
+        _ONLINE_STREAM_LOADED = True
+        try:
+            from online_audio_stream import (
+                MicrophoneStreamError,
+                OnlineMeetingStream,
+                SystemAudioStreamError,
+            )
+            _ONLINE_STREAM = (
+                OnlineMeetingStream,
+                MicrophoneStreamError,
+                SystemAudioStreamError,
+            )
+        except ImportError:
+            _ONLINE_STREAM = None
+    return _ONLINE_STREAM
+
+
+_ME_IDENTIFIER = None
+_ME_IDENTIFIER_LOADED = False
+_ONLINE_STREAM = None
+_ONLINE_STREAM_LOADED = False
+
+# 线上模式两条物理通道天然知道身份，固定用这两个 id（speaker_me 缺失也不受影响）
+SPEAKER_ID_ME = "me"
+SPEAKER_ID_OTHER = "other"
 
 
 def _finite_number(value):
@@ -169,11 +305,10 @@ AUDIO_LEVEL_MIN_DELTA = 0.04
 
 
 def emit(event_type, **payload):
-    print(
-        json.dumps({"type": event_type, **payload}, ensure_ascii=False),
-        file=PROTOCOL_OUT,
-        flush=True,
-    )
+    line = json.dumps({"type": event_type, **payload}, ensure_ascii=False)
+    with _EMIT_LOCK:
+        PROTOCOL_OUT.write(line + "\n")
+        PROTOCOL_OUT.flush()
 
 
 class LevelThrottle:
@@ -312,6 +447,9 @@ class BridgeSession:
         # 当前请求结束后最多补一轮，避免持续讲话形成排队刷屏。
         self._latest_context_pending = False
         self._pending_merge_count = 0
+        # 手动提问互斥：连发两问时，两条回答的流式 answer_delta token
+        # 绝不能在同一协议通道上交错混拼。
+        self._ask_lock = threading.Lock()
 
     def set_me(self, speaker_id):
         """会中改变"我"是谁。
@@ -468,6 +606,7 @@ class BridgeSession:
             match = re.match(r"^([，。！？；：、,.!?;:]+)\s*(.*)$", text)
             if match:
                 punctuation, remainder = match.groups()
+                patch_event = None
                 with self._lock:
                     if self.transcript:
                         previous = self.transcript[-1]
@@ -478,11 +617,13 @@ class BridgeSession:
                         )
                         if missing:
                             previous["text"] += missing
-                            emit(
-                                "transcript_patch_last",
-                                append=missing,
-                                at=time.time(),
-                            )
+                            patch_event = {
+                                "append": missing,
+                                "at": time.time(),
+                            }
+                # 锁外发送：管道 I/O 不应阻塞持锁线程
+                if patch_event is not None:
+                    emit("transcript_patch_last", **patch_event)
                 text = remainder.strip()
                 if not text:
                     return
@@ -541,6 +682,9 @@ class BridgeSession:
                 )
             return
 
+        # 锁内只做状态登记与事件收集；emit（管道 I/O）全部挪到锁外，
+        # 防止管道对端短暂不读时阻塞持锁线程、卡死整个会话状态。
+        transcript_events = []
         with self._lock:
             new_chars = 0
             for piece_text, piece_speaker, piece_start_ms, piece_end_ms in parts:
@@ -554,18 +698,16 @@ class BridgeSession:
                 if end_ms and piece_end_ms:
                     piece_at = now_wall - max(0.0, (end_ms - piece_end_ms) / 1000.0)
 
-                emit(
-                    "transcript",
-                    id=item_id,
-                    text=piece_text,
-                    speaker=piece_name,
-                    speakerId=piece_speaker,
-                    isFinal=True,
-                    audioStartMs=piece_start_ms,
-                    audioEndMs=piece_end_ms,
-                    endMs=piece_end_ms,
-                    at=piece_at,
-                )
+                transcript_events.append({
+                    "id": item_id,
+                    "text": piece_text,
+                    "speaker": piece_name,
+                    "speakerId": piece_speaker,
+                    "audioStartMs": piece_start_ms,
+                    "audioEndMs": piece_end_ms,
+                    "endMs": piece_end_ms,
+                    "at": piece_at,
+                })
                 self.transcript.append({
                     "id": item_id,
                     "speaker": piece_name,
@@ -579,13 +721,16 @@ class BridgeSession:
                     # 只统计对方的发言量：闸门问的是"对方有没有说出新东西"
                     new_chars += len(piece_text)
             if self._suggestions_paused or new_chars == 0:
-                return
-            self._new_chars += new_chars
-            if self._busy:
-                self._latest_context_pending = True
-                self._pending_merge_count += 1
-                return
-            self._arm_timer(self.debounce_sec)
+                pass
+            else:
+                self._new_chars += new_chars
+                if self._busy:
+                    self._latest_context_pending = True
+                    self._pending_merge_count += 1
+                else:
+                    self._arm_timer(self.debounce_sec)
+        for event in transcript_events:
+            emit("transcript", isFinal=True, **event)
 
     @property
     def busy(self):
@@ -699,10 +844,11 @@ class BridgeSession:
         emit("suggestion_status", status="generating", trigger=trigger, scene=self.scene)
         started = time.time()
         try:
-            with contextlib.redirect_stdout(sys.stderr):
-                result = self.engine.suggest(
-                    context, count=self.suggestion_count
-                )
+            # 主程序入口已把 fd1 重定向到 stderr（_install_protocol_stdout），
+            # 引擎的 print 天然落 stderr，无需不可靠的 redirect_stdout 补丁。
+            result = self.engine.suggest(
+                context, count=self.suggestion_count
+            )
             with self._lock:
                 if self._suggestions_paused:
                     return
@@ -773,41 +919,43 @@ class BridgeSession:
                 self._pending_timer = None
 
     def ask(self, question):
-        with self._lock:
-            context = self._recent_context()
-            context_range = self._context_range(context)
-        emit("answer_status", status="generating", question=question)
-        started = time.time()
-        first_at = [None]
+        # 同一时间只允许一条提问：防止连发两问时两条流式回答的
+        # answer_delta token 在协议通道上交错混拼。
+        with self._ask_lock:
+            with self._lock:
+                context = self._recent_context()
+                context_range = self._context_range(context)
+            emit("answer_status", status="generating", question=question)
+            started = time.time()
+            first_at = [None]
 
-        def on_delta(piece):
-            # 记录首字时刻，用于验证 ASK-3 的"首字 < 3s"
-            if first_at[0] is None:
-                first_at[0] = time.time()
-                emit("answer_first_token",
-                     latency=round(first_at[0] - started, 3))
-            emit("answer_delta", question=question, delta=piece)
+            def on_delta(piece):
+                # 记录首字时刻，用于验证 ASK-3 的"首字 < 3s"
+                if first_at[0] is None:
+                    first_at[0] = time.time()
+                    emit("answer_first_token",
+                         latency=round(first_at[0] - started, 3))
+                emit("answer_delta", question=question, delta=piece)
 
-        try:
-            with contextlib.redirect_stdout(sys.stderr):
+            try:
                 result = self.engine.answer(question, context, on_delta=on_delta)
-            hits = result.get("hits", [])
-            emit(
-                "answer",
-                question=question,
-                answer=result.get("answer", ""),
-                hits=hits,
-                # 检索为空时回答里不可能有知识库依据。此前桌面端把问答卡
-                # 硬编码成"有依据"，未关联任何文档时也照样显示 —— 必须由
-                # 实际检索结果说了算。
-                grounded=bool(hits),
-                context=context_range,
-                elapsed=round(time.time() - started, 3),
-                firstToken=first_at[0] and round(first_at[0] - started, 3),
-                at=time.time(),
-            )
-        except Exception as exc:
-            emit("error", stage="answer", message=str(exc))
+                hits = result.get("hits", [])
+                emit(
+                    "answer",
+                    question=question,
+                    answer=result.get("answer", ""),
+                    hits=hits,
+                    # 检索为空时回答里不可能有知识库依据。此前桌面端把问答卡
+                    # 硬编码成"有依据"，未关联任何文档时也照样显示 —— 必须由
+                    # 实际检索结果说了算。
+                    grounded=bool(hits),
+                    context=context_range,
+                    elapsed=round(time.time() - started, 3),
+                    firstToken=first_at[0] and round(first_at[0] - started, 3),
+                    at=time.time(),
+                )
+            except Exception as exc:
+                emit("error", stage="answer", message=str(exc))
 
 
 def command_loop(
@@ -938,7 +1086,8 @@ def run(args):
     startup.mark("bridge_started")
     emit("status", stage="initializing", message="正在加载知识库与模型配置")
     online_mode = getattr(args, "meeting_mode", "in_person") == "online"
-    if online_mode and OnlineMeetingStream is None:
+    online_stream = _load_online_stream() if online_mode else None
+    if online_mode and online_stream is None:
         emit(
             "error",
             stage="system_audio",
@@ -946,10 +1095,12 @@ def run(args):
             fatal=True,
         )
         return
+    OnlineMeetingStream = online_stream[0] if online_stream else None
+    MicrophoneStreamError = online_stream[1] if online_stream else None
+    SystemAudioStreamError = online_stream[2] if online_stream else None
     doc_paths = _resolve_doc_paths(args)
     try:
-        with contextlib.redirect_stdout(sys.stderr):
-            kb = providers.build_kb(verbose=False, doc_paths=doc_paths)
+        kb = providers.build_kb(verbose=False, doc_paths=doc_paths)
     except (Exception, SystemExit) as exc:
         emit(
             "error",
@@ -965,18 +1116,17 @@ def run(args):
         chunkCount=len(kb.chunks),
     )
     try:
-        with contextlib.redirect_stdout(sys.stderr):
-            engine = providers.build_llm(
-                kb,
-                me_name="我",
-                provider=args.provider,
-                model=args.llm_model,
-                scene=getattr(args, "scene", "general"),
-                tone=getattr(args, "response_tone", None),
-                custom_tone_prompt=getattr(args, "custom_tone_prompt", None),
-                timeout_seconds=12.0,
-                retry_attempts=2,
-            )
+        engine = providers.build_llm(
+            kb,
+            me_name="我",
+            provider=args.provider,
+            model=args.llm_model,
+            scene=getattr(args, "scene", "general"),
+            tone=getattr(args, "response_tone", None),
+            custom_tone_prompt=getattr(args, "custom_tone_prompt", None),
+            timeout_seconds=12.0,
+            retry_attempts=2,
+        )
     except (Exception, SystemExit) as exc:
         emit(
             "error",
@@ -987,26 +1137,58 @@ def run(args):
         return
     startup.mark("llm_ready")
     try:
-        with contextlib.redirect_stdout(sys.stderr):
-            # 专有名词库 → 仅阿里 Paraformer 实时会同步 vocabulary_id；
-            # 其它 ASR 忽略词表（词库仍允许用户维护，只是本场不生效）。
-            vocabulary_id = getattr(args, "vocabulary_id", None) or None
-            if vocabulary_id:
-                vocabulary_id = str(vocabulary_id).strip() or None
-            hotwords_path = getattr(args, "hotwords_file", None)
-            asr_provider = args.asr_provider or None
-            terms = []
-            try:
-                import asr_hotwords
-                from asr_hotwords import (
-                    ensure_aliyun_vocabulary_id,
-                    load_hotwords_file,
-                )
-                from providers import _cfg as _prov_cfg
+        # 专有名词库 → 仅阿里 Paraformer 实时会同步 vocabulary_id；
+        # 其它 ASR 忽略词表（词库仍允许用户维护，只是本场不生效）。
+        vocabulary_id = getattr(args, "vocabulary_id", None) or None
+        if vocabulary_id:
+            vocabulary_id = str(vocabulary_id).strip() or None
+        hotwords_path = getattr(args, "hotwords_file", None)
+        asr_provider = args.asr_provider or None
+        terms = []
+        try:
+            import asr_hotwords
+            from asr_hotwords import (
+                ensure_aliyun_vocabulary_id,
+                load_hotwords_file,
+            )
+            from providers import _cfg as _prov_cfg
 
-                terms = load_hotwords_file(hotwords_path)
-                resolved_asr = (asr_provider or _prov_cfg("ASR_PROVIDER", default="xfyun") or "xfyun")
-                if terms and str(resolved_asr).lower() in ("aliyun", "ali", "dashscope"):
+            terms = load_hotwords_file(hotwords_path)
+            resolved_asr = (asr_provider or _prov_cfg("ASR_PROVIDER", default="xfyun") or "xfyun")
+            if terms and str(resolved_asr).lower() in ("aliyun", "ali", "dashscope"):
+                if vocabulary_id:
+                    sync_warning = getattr(asr_hotwords, "LAST_SYNC_DIAGNOSTIC", None)
+                    emit(
+                        "status",
+                        stage="hotwords",
+                        hotwordStatus="loaded",
+                        hotwordCount=len(terms),
+                        vocabularyId=str(vocabulary_id),
+                        hotwordReason=sync_warning or None,
+                        message=(
+                            f"已使用预同步专有名词 {len(terms)} 个（阿里热词）"
+                            + (f"；{sync_warning}" if sync_warning else "")
+                        ),
+                    )
+                else:
+                    emit(
+                        "status",
+                        stage="hotwords",
+                        hotwordStatus="pending",
+                        hotwordCount=len(terms),
+                        message=f"正在同步专有名词 {len(terms)} 个（阿里热词）",
+                    )
+                    api_key = _prov_cfg("ALIYUN_ASR_KEY", "ALIYUN_API_KEY")
+                    resolved_asr_model = (
+                        getattr(args, "asr_model", None)
+                        or _prov_cfg("ALIYUN_ASR_MODEL")
+                        or providers.DEFAULT_ALIYUN_ASR_MODEL
+                    )
+                    vocabulary_id = ensure_aliyun_vocabulary_id(
+                        terms,
+                        api_key=api_key,
+                        target_model=resolved_asr_model,
+                    )
                     if vocabulary_id:
                         sync_warning = getattr(asr_hotwords, "LAST_SYNC_DIAGNOSTIC", None)
                         emit(
@@ -1017,112 +1199,79 @@ def run(args):
                             vocabularyId=str(vocabulary_id),
                             hotwordReason=sync_warning or None,
                             message=(
-                                f"已使用预同步专有名词 {len(terms)} 个（阿里热词）"
+                                f"已加载专有名词 {len(terms)} 个（阿里热词）"
                                 + (f"；{sync_warning}" if sync_warning else "")
                             ),
                         )
                     else:
+                        reason = (
+                            getattr(asr_hotwords, "LAST_SYNC_DIAGNOSTIC", None)
+                            or "供应商未返回具体原因"
+                        )
                         emit(
                             "status",
                             stage="hotwords",
-                            hotwordStatus="pending",
+                            hotwordStatus="degraded",
                             hotwordCount=len(terms),
-                            message=f"正在同步专有名词 {len(terms)} 个（阿里热词）",
+                            hotwordReason=f"阿里热词同步失败：{reason}",
+                            message=(
+                                f"专有名词 {len(terms)} 个未能同步到阿里，"
+                                f"本场按无热词转写（{reason}）"
+                            ),
                         )
-                        api_key = _prov_cfg("ALIYUN_ASR_KEY", "ALIYUN_API_KEY")
-                        resolved_asr_model = (
-                            getattr(args, "asr_model", None)
-                            or _prov_cfg("ALIYUN_ASR_MODEL")
-                            or "paraformer-realtime-v2"
-                        )
-                        vocabulary_id = ensure_aliyun_vocabulary_id(
-                            terms,
-                            api_key=api_key,
-                            target_model=resolved_asr_model,
-                        )
-                        if vocabulary_id:
-                            sync_warning = getattr(asr_hotwords, "LAST_SYNC_DIAGNOSTIC", None)
-                            emit(
-                                "status",
-                                stage="hotwords",
-                                hotwordStatus="loaded",
-                                hotwordCount=len(terms),
-                                vocabularyId=str(vocabulary_id),
-                                hotwordReason=sync_warning or None,
-                                message=(
-                                    f"已加载专有名词 {len(terms)} 个（阿里热词）"
-                                    + (f"；{sync_warning}" if sync_warning else "")
-                                ),
-                            )
-                        else:
-                            reason = (
-                                getattr(asr_hotwords, "LAST_SYNC_DIAGNOSTIC", None)
-                                or "供应商未返回具体原因"
-                            )
-                            emit(
-                                "status",
-                                stage="hotwords",
-                                hotwordStatus="degraded",
-                                hotwordCount=len(terms),
-                                hotwordReason=f"阿里热词同步失败：{reason}",
-                                message=(
-                                    f"专有名词 {len(terms)} 个未能同步到阿里，"
-                                    f"本场按无热词转写（{reason}）"
-                                ),
-                            )
-                elif terms:
-                    emit(
-                        "status",
-                        stage="hotwords",
-                        hotwordStatus="unsupported",
-                        hotwordCount=len(terms),
-                        hotwordReason=f"当前转写服务「{resolved_asr}」不读取热词",
-                        message=(
-                            f"专有名词库有 {len(terms)} 个词，"
-                            f"当前转写服务「{resolved_asr}」本版不会读取，词库仍保留"
-                        ),
-                    )
-                else:
-                    emit(
-                        "status",
-                        stage="hotwords",
-                        hotwordStatus="empty",
-                        hotwordCount=0,
-                        hotwordReason="本场没有配置专有名词",
-                        message="本场未配置专有名词，按默认词表转写",
-                    )
-            except Exception as hot_exc:
-                safe_hot_exc = asr_hotwords._safe_diagnostic(hot_exc)
+            elif terms:
                 emit(
                     "status",
                     stage="hotwords",
-                    hotwordStatus="degraded",
+                    hotwordStatus="unsupported",
                     hotwordCount=len(terms),
-                    hotwordReason=f"热词准备异常：{safe_hot_exc}",
-                    message=f"热词准备异常，本场按无热词转写（{safe_hot_exc}）",
+                    hotwordReason=f"当前转写服务「{resolved_asr}」不读取热词",
+                    message=(
+                        f"专有名词库有 {len(terms)} 个词，"
+                        f"当前转写服务「{resolved_asr}」本版不会读取，词库仍保留"
+                    ),
                 )
-                print(f"[热词] 准备失败：{safe_hot_exc}", flush=True)
+            else:
+                emit(
+                    "status",
+                    stage="hotwords",
+                    hotwordStatus="empty",
+                    hotwordCount=0,
+                    hotwordReason="本场没有配置专有名词",
+                    message="本场未配置专有名词，按默认词表转写",
+                )
+        except Exception as hot_exc:
+            safe_hot_exc = asr_hotwords._safe_diagnostic(hot_exc)
+            emit(
+                "status",
+                stage="hotwords",
+                hotwordStatus="degraded",
+                hotwordCount=len(terms),
+                hotwordReason=f"热词准备异常：{safe_hot_exc}",
+                message=f"热词准备异常，本场按无热词转写（{safe_hot_exc}）",
+            )
+            print(f"[热词] 准备失败：{safe_hot_exc}", flush=True)
 
-            startup.mark("hotwords_ready", hotwordCount=len(terms))
-            # ASR 供应商 / 识别语种 / 模型现在也可被 UI 覆盖（此前只能读 config）
-            asr = providers.build_asr(
+        startup.mark("hotwords_ready", hotwordCount=len(terms))
+        # ASR 供应商 / 识别语种 / 模型现在也可被 UI 覆盖（此前只能读 config）
+        asr = providers.build_asr(
+            provider=args.asr_provider,
+            model=getattr(args, "asr_model", None),
+            lang=getattr(args, "asr_lang", None),
+            vocabulary_id=vocabulary_id,
+        )
+        # 线上会议两条物理通道天然知道身份。分别转写，避免把混音重新交给
+        # 云端猜说话人；代价是 ASR 并发和用量约为线下模式的两倍。
+        asr_other = (
+            providers.build_asr(
                 provider=args.asr_provider,
                 model=getattr(args, "asr_model", None),
                 lang=getattr(args, "asr_lang", None),
                 vocabulary_id=vocabulary_id,
             )
-            # 线上会议两条物理通道天然知道身份。分别转写，避免把混音重新交给
-            # 云端猜说话人；代价是 ASR 并发和用量约为线下模式的两倍。
-            asr_other = (
-                providers.build_asr(
-                    provider=args.asr_provider,
-                    model=getattr(args, "asr_model", None),
-                    lang=getattr(args, "asr_lang", None),
-                    vocabulary_id=vocabulary_id,
-                )
-                if online_mode
-                else None
-            )
+            if online_mode
+            else None
+        )
     except (Exception, SystemExit) as exc:
         emit(
             "error",
@@ -1139,6 +1288,7 @@ def run(args):
     enroll_wav = getattr(args, "enroll_wav", None)
     me_threshold = float(getattr(args, "me_threshold", None) or 0.65)
     if enroll_wav and not online_mode:
+        MeIdentifier = _load_me_identifier()
         if MeIdentifier is None:
             emit("error", stage="voiceprint",
                  message="未安装 sherpa-onnx，无法启用声纹认我")
@@ -1201,42 +1351,12 @@ def run(args):
         scoped=doc_paths is not None,
     )
 
-    # 录音器必须在 ASR 会话和音频源之前创建。第一块真正写入 WAV 的 PCM
-    # 就是播放器 t=0；不能再拿“用户点击开始”或“ASR 连接成功”当零点。
-    recorder = None
-    if args.audio_out:
-        try:
-            os.makedirs(os.path.dirname(args.audio_out), exist_ok=True)
-            track_paths = {"mixed": args.audio_out}
-            if online_mode:
-                if args.mic_audio_out:
-                    track_paths["mic"] = args.mic_audio_out
-                if args.system_audio_out:
-                    track_paths["system"] = args.system_audio_out
-            recorder = AudioRecorder(
-                args.audio_out,
-                config.SAMPLE_RATE,
-                config.CHANNELS,
-                track_paths=track_paths,
-            )
-            emit(
-                "recording_file",
-                path=args.audio_out,
-                tracks=recorder.status(),
-            )
-            for failure in recorder.failures:
-                emit(
-                    "error",
-                    stage="recording_file",
-                    channel=failure["name"],
-                    message=failure["error"],
-                )
-        except Exception as exc:
-            # 录音落盘失败不应中断会议：转写和建议才是核心价值
-            emit("error", stage="recording_file", message=str(exc))
+    # 音频时间轴先建好（不依赖磁盘）。⚠️ 录音器本体推迟到桌面端确认
+    # 「正式开始」之后再创建：会前待命期（stage=ready 等用户点开始）
+    # 磁盘上完全不生成空 .wav 文件。
     audio_clock = None
     channel_clocks = {}
-    if recorder is not None:
+    if args.audio_out:
         if online_mode:
             channel_clocks = {
                 SPEAKER_ID_ME: RecordingSampleClock(
@@ -1298,7 +1418,6 @@ def run(args):
     ).start()
 
     # 麦克风/ASR 在桌面端确认「正式开始」后再启动，避免准备期计入会议时间与录音轴。
-    # 注意：AudioRecorder 文件已创建，真正写入 PCM 仍随下方音频循环开始。
     emit(
         "status",
         stage="ready",
@@ -1316,9 +1435,54 @@ def run(args):
     ):
         startup.mark("cancelled")
         emit("status", stage="cancelled", message="已在正式开录前取消")
+        # 会前取消：未创建任何录音文件，也无需收尾
+        if me_detector is not None:
+            try:
+                me_detector.close()
+            except Exception:
+                pass
         return
 
     startup.mark("begin_command_received")
+
+    # 录音器必须在 ASR 会话和音频源之前打开（第一块真正写入 WAV 的 PCM
+    # 就是播放器 t=0），但已经晚于 begin 确认 —— 准备待命期磁盘上没有 .wav。
+    recorder = None
+    if args.audio_out:
+        try:
+            os.makedirs(os.path.dirname(args.audio_out), exist_ok=True)
+            track_paths = {"mixed": args.audio_out}
+            if online_mode:
+                if args.mic_audio_out:
+                    track_paths["mic"] = args.mic_audio_out
+                if args.system_audio_out:
+                    track_paths["system"] = args.system_audio_out
+            recorder = AudioRecorder(
+                args.audio_out,
+                config.SAMPLE_RATE,
+                config.CHANNELS,
+                track_paths=track_paths,
+            )
+            emit(
+                "recording_file",
+                path=args.audio_out,
+                tracks=recorder.status(),
+            )
+            for failure in recorder.failures:
+                emit(
+                    "error",
+                    stage="recording_file",
+                    channel=failure["name"],
+                    message=failure["error"],
+                )
+        except Exception as exc:
+            # 录音落盘失败不应中断会议：转写和建议才是核心价值。
+            # 但时间轴必须退回「无录音」口径，否则时钟会把没写盘的帧
+            # 算进录音时间，转写映射从此与真实文件错位。
+            emit("error", stage="recording_file", message=str(exc))
+            audio_clock = None
+            channel_clocks = {}
+            session.audio_clock = None
 
     emit(
         "status",
@@ -1334,18 +1498,22 @@ def run(args):
             language_hints = list(getattr(asr_client, "language_hints", []) or [])
             model = str(getattr(asr_client, "model", "") or "")
             sample_rate = int(getattr(asr_client, "sample_rate", 0) or 0)
+            # languageHints 只对 paraformer 系列生效（见 asr_aliyun._build_recognition）；
+            # 其它模型如 qwen-audio / fun-asr 传了也不读 —— 如实上报空列表，
+            # 不让界面显示一组"看起来在生效、实际被忽略"的语种限制。
+            hints_effective = language_hints if model.startswith("paraformer") else []
             emit(
                 "status",
                 stage="asr_config",
                 provider="aliyun",
                 model=model,
-                languageHints=language_hints,
+                languageHints=hints_effective,
                 sampleRate=sample_rate,
                 vocabularyConfigured=bool(getattr(asr_client, "vocabulary_id", None)),
                 channel=channel,
                 message=(
                     f"阿里 ASR 实际启动参数：model={model}，"
-                    f"language_hints={language_hints}，sample_rate={sample_rate}"
+                    f"language_hints={hints_effective}，sample_rate={sample_rate}"
                 ),
             )
         if hasattr(asr_client, "set_state_callback"):
@@ -1422,6 +1590,39 @@ def run(args):
                 pass
         return
     startup.mark("asr_started")
+    asr_senders = {
+        SPEAKER_ID_ME: AsyncASRSender(asr, channel="microphone")
+    }
+    if online_mode and asr_other is not None:
+        asr_senders[SPEAKER_ID_OTHER] = AsyncASRSender(
+            asr_other,
+            channel="system",
+        )
+    backpressure_warned = set()
+
+    def submit_asr(sender, clock, pcm, *, recorded):
+        def advance_accepted():
+            if clock is not None:
+                clock.advance(pcm, recorded=recorded, submitted=True)
+
+        accepted = sender.submit(pcm, before_enqueue=advance_accepted)
+        if not accepted:
+            if clock is not None:
+                clock.advance(pcm, recorded=recorded, submitted=False)
+            if sender.channel not in backpressure_warned:
+                backpressure_warned.add(sender.channel)
+                emit(
+                    "error",
+                    stage="asr_backpressure",
+                    channel=sender.channel,
+                    message=(
+                        "转写发送速度落后，已保护本地录音并跳过部分实时转写；"
+                        "会议结束后可基于完整录音重新转写"
+                    ),
+                    fatal=False,
+                )
+        return accepted
+
     emit(
         "status",
         stage="listening",
@@ -1526,13 +1727,26 @@ def run(args):
                     # 保持实时 ASR 连接存活，但绝不发送暂停期间的真实音频。
                     # 暂停期间也不写入录音文件。
                     silence = bytes(len(pcm))
-                    if audio_clock is not None:
-                        audio_clock.advance(silence, recorded=False)
-                    for clock in channel_clocks.values():
-                        clock.advance(silence, recorded=False)
-                    asr.send(silence)
-                    if asr_other is not None:
-                        asr_other.send(silence)
+                    if online_mode:
+                        submit_asr(
+                            asr_senders[SPEAKER_ID_ME],
+                            channel_clocks.get(SPEAKER_ID_ME),
+                            silence,
+                            recorded=False,
+                        )
+                        submit_asr(
+                            asr_senders[SPEAKER_ID_OTHER],
+                            channel_clocks.get(SPEAKER_ID_OTHER),
+                            silence,
+                            recorded=False,
+                        )
+                    else:
+                        submit_asr(
+                            asr_senders[SPEAKER_ID_ME],
+                            audio_clock,
+                            silence,
+                            recorded=False,
+                        )
                     continue
                 raw = int(np.abs(np.frombuffer(pcm, dtype=np.int16)).mean())
                 level = min(raw / 4000, 1)
@@ -1545,24 +1759,30 @@ def run(args):
                         system=system_pcm if online_mode else None,
                     )
                     startup.mark("first_pcm_written")
-                if audio_clock is not None:
-                    audio_clock.advance(pcm, recorded=True)
-                if online_mode:
-                    channel_clocks[SPEAKER_ID_ME].advance(
-                        mic_pcm, recorded=True
-                    )
-                    channel_clocks[SPEAKER_ID_OTHER].advance(
-                        system_pcm, recorded=True
-                    )
                 # 声纹和 ASR 回调都消费录音轴时间，所以先登记/喂入本地数据，
                 # 再发送给可能同步触发回调的供应商 SDK。
                 if me_detector is not None and me_detector.ready:
                     me_detector.feed_pcm(pcm)
                 if online_mode:
-                    asr.send(mic_pcm)
-                    asr_other.send(system_pcm)
+                    submit_asr(
+                        asr_senders[SPEAKER_ID_ME],
+                        channel_clocks.get(SPEAKER_ID_ME),
+                        mic_pcm,
+                        recorded=True,
+                    )
+                    submit_asr(
+                        asr_senders[SPEAKER_ID_OTHER],
+                        channel_clocks.get(SPEAKER_ID_OTHER),
+                        system_pcm,
+                        recorded=True,
+                    )
                 else:
-                    asr.send(pcm)
+                    submit_asr(
+                        asr_senders[SPEAKER_ID_ME],
+                        audio_clock,
+                        pcm,
+                        recorded=True,
+                    )
             # 回放读完就结束了，但最后一句的 final 还在路上，最后一批建议
             # 可能正在生成。真实会议里这段时间由"用户点结束"自然覆盖；
             # 回放不等一下就会把尾巴切掉，验证结果里凭空少几条。
@@ -1601,9 +1821,14 @@ def run(args):
             except Exception:
                 audio_source_status = None
         stop_event.set()
+        asr_delivery = {
+            sender.channel: sender.close()
+            for sender in asr_senders.values()
+        }
         if me_detector is not None:
+            # close() 内部先 flush（等声纹队列清空并冲出 VAD 尾段），再停后台线程
             try:
-                me_detector.flush()
+                me_detector.close()
             except Exception:
                 pass
         # ⚠️ 收尾里的任何一步都不许把 `ended` 掀掉。
@@ -1611,14 +1836,12 @@ def run(args):
         #    整个 finally 从这里断掉 —— 录音时长、声纹统计、ended 事件全部没发出去，
         #    渲染端只能靠 bridge_closed 兜底，会议档案里少一截信息。
         try:
-            with contextlib.redirect_stdout(sys.stderr):
-                asr.stop()
+            asr.stop()
         except Exception as exc:
             emit("error", stage="asr_stop", message=str(exc))
         if asr_other is not None:
             try:
-                with contextlib.redirect_stdout(sys.stderr):
-                    asr_other.stop()
+                asr_other.stop()
             except Exception as exc:
                 emit(
                     "error",
@@ -1641,10 +1864,12 @@ def run(args):
             audio=saved,
             voiceprint=vp,
             audioSources=audio_source_status,
+            asrDelivery=asr_delivery,
         )
 
 
 def main():
+    _install_protocol_stdout()
     parser = argparse.ArgumentParser()
     parser.add_argument("--list-devices", action="store_true")
     parser.add_argument("--test-device", type=int)

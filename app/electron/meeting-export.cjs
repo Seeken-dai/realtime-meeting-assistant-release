@@ -26,14 +26,20 @@ function renderExport(record, ext) {
   lines.push("");
 
   lines.push(h(2, "转写全文"), "");
-  // 导出时合并连续同说话人，与会中展示一致，便于阅读
+  // 与会中界面一致的合并规则：
+  // 1) 一方有说话人 ID、另一方没有时不强行按同名合并（ID 是权威身份）；
+  // 2) 相邻两段间隔超过 3 秒时分段，保持阅读时的对话节奏。
+  const MERGE_GAP_MS = 3000;
   const merged = [];
+  let lastRaw = null;
   for (const item of record.transcript || []) {
     const prev = merged[merged.length - 1];
+    const gapMs = lastRaw ? Number(item.at) - Number(lastRaw.at) : Infinity;
     const same =
       prev &&
+      gapMs <= MERGE_GAP_MS &&
       ((item.speakerId && prev.speakerId && item.speakerId === prev.speakerId) ||
-        ((!item.speakerId || !prev.speakerId) && item.speaker === prev.speaker));
+        (!item.speakerId && !prev.speakerId && item.speaker === prev.speaker));
     if (same) {
       const left = String(prev.text || "").trimEnd();
       const right = String(item.text || "").trimStart();
@@ -43,6 +49,7 @@ function renderExport(record, ext) {
     } else {
       merged.push({ ...item });
     }
+    lastRaw = item;
   }
   for (const item of merged) {
     const stamp = new Date(item.at).toLocaleTimeString("zh-CN", { hour12: false });

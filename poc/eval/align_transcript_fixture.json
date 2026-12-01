@@ -1,41 +1,569 @@
 {
-  "note": "单元测试模拟转写与说话人时间轴对齐测试样例",
-  "startedAt": 1785145910000,
-  "durationSec": 60,
-  "segments": [
-    {
-      "start": 0.5,
-      "end": 4.5,
-      "speakerId": "me",
-      "meScore": 0.85
-    },
-    {
-      "start": 5.0,
-      "end": 10.0,
-      "speakerId": "spk1",
-      "meScore": 0.2
-    }
-  ],
-  "speakers": {
-    "me": "我",
-    "spk1": "对方"
+ "note": "align_transcript 的回归基准。transcript 是 2026-07-27 17:51 那场会的【原始】转写（阿里实时直出，未切分）；segments/speakers 是同一场录音跑 diarize_offline 的分离结果。两者都是真实数据，不是构造的。",
+ "startedAt": 1785145910139,
+ "durationSec": 291.4,
+ "segments": [
+  {
+   "start": 0.574,
+   "end": 4.386,
+   "speakerId": "me",
+   "meScore": 0.633
   },
-  "transcript": [
-    {
-      "id": "mock-1",
-      "speaker": "我",
-      "speakerId": "me",
-      "text": "各位好，今天我们过一下技术方案与需求边界。",
-      "isFinal": true,
-      "at": 1785145912000
-    },
-    {
-      "id": "mock-2",
-      "speaker": "对方",
-      "speakerId": "other",
-      "text": "好的，主要确认一下标准接口与定制开发的范围。",
-      "isFinal": true,
-      "at": 1785145918000
-    }
-  ]
+  {
+   "start": 5.182,
+   "end": 10.402,
+   "speakerId": "spk1",
+   "meScore": 0.445
+  },
+  {
+   "start": 10.878,
+   "end": 13.666,
+   "speakerId": "spk1",
+   "meScore": 0.391
+  },
+  {
+   "start": 14.11,
+   "end": 23.132,
+   "speakerId": "me",
+   "meScore": 0.702
+  },
+  {
+   "start": 23.55,
+   "end": 30.914,
+   "speakerId": "me",
+   "meScore": 0.726
+  },
+  {
+   "start": 32.062,
+   "end": 32.898,
+   "speakerId": "spk1",
+   "meScore": 0.226
+  },
+  {
+   "start": 35.966,
+   "end": 37.122,
+   "speakerId": "spk1",
+   "meScore": 0.245
+  },
+  {
+   "start": 37.534,
+   "end": 41.41,
+   "speakerId": "me",
+   "meScore": 0.683
+  },
+  {
+   "start": 42.014,
+   "end": 45.41,
+   "speakerId": "me",
+   "meScore": 0.663
+  },
+  {
+   "start": 46.91,
+   "end": 51.266,
+   "speakerId": "me",
+   "meScore": 0.644
+  },
+  {
+   "start": 51.998,
+   "end": 59.9,
+   "speakerId": "me",
+   "meScore": 0.661
+  },
+  {
+   "start": 60.094,
+   "end": 63.682,
+   "speakerId": "me",
+   "meScore": 0.687
+  },
+  {
+   "start": 64.03,
+   "end": 66.85,
+   "speakerId": "me",
+   "meScore": 0.708
+  },
+  {
+   "start": 69.918,
+   "end": 72.482,
+   "speakerId": "me",
+   "meScore": 0.712
+  },
+  {
+   "start": 72.798,
+   "end": 80.924,
+   "speakerId": "me",
+   "meScore": 0.706
+  },
+  {
+   "start": 81.726,
+   "end": 84.898,
+   "speakerId": "spk1",
+   "meScore": 0.376
+  },
+  {
+   "start": 85.726,
+   "end": 88.898,
+   "speakerId": "spk1",
+   "meScore": 0.398
+  },
+  {
+   "start": 90.27,
+   "end": 91.394,
+   "speakerId": "me",
+   "meScore": 0.507
+  },
+  {
+   "start": 91.742,
+   "end": 93.986,
+   "speakerId": "spk1",
+   "meScore": 0.259
+  },
+  {
+   "start": 94.398,
+   "end": 95.842,
+   "speakerId": "me",
+   "meScore": 0.528
+  },
+  {
+   "start": 96.19,
+   "end": 106.396,
+   "speakerId": "me",
+   "meScore": 0.655
+  },
+  {
+   "start": 107.198,
+   "end": 108.45,
+   "speakerId": "me",
+   "meScore": 0.54
+  },
+  {
+   "start": 110.558,
+   "end": 111.842,
+   "speakerId": "me",
+   "meScore": 0.654
+  },
+  {
+   "start": 115.006,
+   "end": 116.482,
+   "speakerId": "spk1",
+   "meScore": 0.354
+  },
+  {
+   "start": 118.27,
+   "end": 119.874,
+   "speakerId": "me",
+   "meScore": 0.621
+  },
+  {
+   "start": 120.542,
+   "end": 131.548,
+   "speakerId": "me",
+   "meScore": 0.571
+  },
+  {
+   "start": 131.71,
+   "end": 141.02,
+   "speakerId": "me",
+   "meScore": 0.703
+  },
+  {
+   "start": 141.694,
+   "end": 150.044,
+   "speakerId": "me",
+   "meScore": 0.732
+  },
+  {
+   "start": 150.27,
+   "end": 152.45,
+   "speakerId": "me",
+   "meScore": 0.586
+  },
+  {
+   "start": 152.798,
+   "end": 156.482,
+   "speakerId": "spk1",
+   "meScore": 0.411
+  },
+  {
+   "start": 156.926,
+   "end": 162.466,
+   "speakerId": "me",
+   "meScore": 0.65
+  },
+  {
+   "start": 163.294,
+   "end": 174.716,
+   "speakerId": "me",
+   "meScore": 0.693
+  },
+  {
+   "start": 175.038,
+   "end": 188.796,
+   "speakerId": "me",
+   "meScore": 0.754
+  },
+  {
+   "start": 188.958,
+   "end": 194.37,
+   "speakerId": "me",
+   "meScore": 0.716
+  },
+  {
+   "start": 194.846,
+   "end": 195.586,
+   "speakerId": "spk1",
+   "meScore": 0.09
+  },
+  {
+   "start": 195.934,
+   "end": 201.026,
+   "speakerId": "spk1",
+   "meScore": 0.369
+  },
+  {
+   "start": 201.438,
+   "end": 204.162,
+   "speakerId": "spk1",
+   "meScore": 0.317
+  },
+  {
+   "start": 204.574,
+   "end": 209.026,
+   "speakerId": "spk1",
+   "meScore": 0.423
+  },
+  {
+   "start": 209.63,
+   "end": 218.908,
+   "speakerId": "spk1",
+   "meScore": 0.458
+  },
+  {
+   "start": 219.102,
+   "end": 227.292,
+   "speakerId": "spk1",
+   "meScore": 0.42
+  },
+  {
+   "start": 227.55,
+   "end": 229.506,
+   "speakerId": "spk1",
+   "meScore": 0.295
+  },
+  {
+   "start": 230.206,
+   "end": 238.364,
+   "speakerId": "spk1",
+   "meScore": 0.384
+  },
+  {
+   "start": 238.878,
+   "end": 240.93,
+   "speakerId": "spk1",
+   "meScore": 0.284
+  },
+  {
+   "start": 241.63,
+   "end": 243.778,
+   "speakerId": "spk1",
+   "meScore": 0.293
+  },
+  {
+   "start": 245.502,
+   "end": 252.546,
+   "speakerId": "me",
+   "meScore": 0.611
+  },
+  {
+   "start": 257.278,
+   "end": 263.266,
+   "speakerId": "me",
+   "meScore": 0.558
+  },
+  {
+   "start": 264.766,
+   "end": 268.578,
+   "speakerId": "spk1",
+   "meScore": 0.363
+  },
+  {
+   "start": 268.99,
+   "end": 274.85,
+   "speakerId": "spk1",
+   "meScore": 0.39
+  },
+  {
+   "start": 277.022,
+   "end": 277.73,
+   "speakerId": "spk1",
+   "meScore": 0.299
+  },
+  {
+   "start": 278.91,
+   "end": 280.354,
+   "speakerId": "spk1",
+   "meScore": 0.361
+  },
+  {
+   "start": 280.894,
+   "end": 282.05,
+   "speakerId": "spk1",
+   "meScore": 0.252
+  },
+  {
+   "start": 286.942,
+   "end": 291.36,
+   "speakerId": "me",
+   "meScore": 0.588
+  }
+ ],
+ "speakers": [
+  {
+   "id": "me",
+   "name": "我",
+   "isMe": true,
+   "segments": 28,
+   "seconds": 158.2
+  },
+  {
+   "id": "spk1",
+   "name": "说话人1",
+   "isMe": false,
+   "segments": 24,
+   "seconds": 81.5
+  }
+ ],
+ "transcript": [
+  {
+   "id": "live-9",
+   "speaker": "子娇",
+   "speakerId": "other",
+   "text": "在你的声纹，然后来去给你做实施转写。",
+   "isFinal": true,
+   "at": 1785145918362.6997
+  },
+  {
+   "id": "live-59",
+   "speaker": "我",
+   "speakerId": "me",
+   "text": "这个厉害，可以实时转写的。你那个不能实时转写。我那个不是我那个是录录完之后会议结束统一转，那个就很好做。这个主要是实时转写这个东西会比较麻烦一点，但是他没有区别出来我的声音啊，因为我的那个声我现在没有他它比较苛刻，我调的很苛刻。就是我要站在我刚刚的那个角度来说话，他可能才能识别出我是。",
+   "isFinal": true,
+   "at": 1785145945282.0115
+  },
+  {
+   "id": "live-61",
+   "speaker": "子娇",
+   "speakerId": "other",
+   "text": "那是嗯。",
+   "isFinal": true,
+   "at": 1785145946803.4614
+  },
+  {
+   "id": "live-63",
+   "speaker": "子娇",
+   "speakerId": "other",
+   "text": "哦。",
+   "isFinal": true,
+   "at": 1785145947836.899
+  },
+  {
+   "id": "live-76",
+   "speaker": "我",
+   "speakerId": "me",
+   "text": "所以说我现在是谁呢？他没有办法识别出你具体的那个是谁，然后我在这里给你标记。",
+   "isFinal": true,
+   "at": 1785145955559.5923
+  },
+  {
+   "id": "live-85",
+   "speaker": "我",
+   "speakerId": "me",
+   "text": "你是一个人，还是说你是谁？有风标记上的词肖。",
+   "isFinal": true,
+   "at": 1785145959402.302
+  },
+  {
+   "id": "live-95",
+   "speaker": "我",
+   "speakerId": "me",
+   "text": "这样不可以识别出我的我的声音，不能识别出你的声音，他只知道你是对方。",
+   "isFinal": true,
+   "at": 1785145965522.207
+  },
+  {
+   "id": "live-127",
+   "speaker": "我",
+   "speakerId": "me",
+   "text": "我知道，但是如果说有三个人呢，那他三个人他会把所有除了我之外的声音交注成对方。那就是有没有对方一，对方2，没有，就那个没有那个我是在那个就是整个会议结束之后，然后他可以去做一个那个小方。",
+   "isFinal": true,
+   "at": 1785145981121.475
+  },
+  {
+   "id": "live-129",
+   "speaker": "我",
+   "speakerId": "me",
+   "text": "Sure.",
+   "isFinal": true,
+   "at": 1785145983237.9143
+  },
+  {
+   "id": "live-162",
+   "speaker": "我",
+   "speakerId": "me",
+   "text": "他可以在这个地方再去做那个简化量分离，对我们其实也没有那么的必要。因为因为你在这里面来做分离的话，它用它有那种东西确实可以做到实时的分离。但是会嗯我就说像阿里那个闪记可不可以？",
+   "isFinal": true,
+   "at": 1785145999199.903
+  },
+  {
+   "id": "live-169",
+   "speaker": "子娇",
+   "speakerId": "other",
+   "text": "做实时分离案件是多个，那肯定种他那个就。",
+   "isFinal": true,
+   "at": 1785146003042.3713
+  },
+  {
+   "id": "live-204",
+   "speaker": "我",
+   "speakerId": "me",
+   "text": "但他其实现在还那你的那个意见什么都实施出来，他会在你停顿大概一两秒之后就出，然后你也可以自己主动点，然后点了之后他也可出。哦，好厉害，我那个都得会议结束之后才人帮我转。",
+   "isFinal": true,
+   "at": 1785146020637.4507
+  },
+  {
+   "id": "live-206",
+   "speaker": "我",
+   "speakerId": "me",
+   "text": "啊，他会他会建议。",
+   "isFinal": true,
+   "at": 1785146022445.5796
+  },
+  {
+   "id": "live-207",
+   "speaker": "我",
+   "speakerId": "me",
+   "text": "Look.",
+   "isFinal": true,
+   "at": 1785146024038.017
+  },
+  {
+   "id": "live-211",
+   "speaker": "我",
+   "speakerId": "me",
+   "text": "觉得建议还挺有趣的。",
+   "isFinal": true,
+   "at": 1785146025879.0515
+  },
+  {
+   "id": "live-216",
+   "speaker": "我",
+   "speakerId": "me",
+   "text": "亲子就是我用的什么型？",
+   "isFinal": true,
+   "at": 1785146030400.9746
+  },
+  {
+   "id": "live-220",
+   "speaker": "我",
+   "speakerId": "me",
+   "text": "这里啊我在这可以切换。",
+   "isFinal": true,
+   "at": 1785146033924.4868
+  },
+  {
+   "id": "live-263",
+   "speaker": "我",
+   "speakerId": "me",
+   "text": "现在用的是讯飞嘛，然后它可以切成巴克拉，随便你你你只要有那个那个app I你就可以。哦，那你其实是不是我是不是可以这么理解，首先我这里不是建议，我这里是总结，不是，他是先有一个转写模型，转写模型有这么一些，然后比如说像前面这两个的话，他直接就帮你分离出转讲化人来。然后如果你用这种不能分离讲话人的。",
+   "isFinal": true,
+   "at": 1785146055242.3057
+  },
+  {
+   "id": "live-307",
+   "speaker": "我",
+   "speakerId": "me",
+   "text": "那他就会自己来去测算我和对方。如果你用的时本来可以分离的话，他在里面就可以直接的去帮你标注出嗯你这里面有谁。还有的上就是我现在的是我现在自己做那个是呃那这种的话大概可以区分出具体谁谁谁谁就三四个人他都可以区分出来。",
+   "isFinal": true,
+   "at": 1785146076721.9236
+  },
+  {
+   "id": "live-400",
+   "speaker": "我",
+   "speakerId": "me",
+   "text": "哦，就这个取决于那个模型嘛，取决于什但是这种时代区分讲话人的模型坑，对，所以我就一般不用。嗯，然后然后我就会做一个用本地本地声纹来去识别。对你这个是啥？我想好好你这个是这个就是我自己可以录我自己的声音，让他来判断出吗？声音是家人的声音。对，然后他是因为我用的不是那种实时区分的模型，感觉便宜，但是他没办法区分的那他就只能自己本地来基于这个内容来来来测算那个数哦。也就是说你本地部署的是是做这个声纹的识别的一个本地模型，然后你这个整个录音转写用的还是云上的能力。然后我现在呢做的那个那个软件是录音转写，就是我本地的一个小模型。",
+   "isFinal": true,
+   "at": 1785146123754.5916
+  },
+  {
+   "id": "live-443",
+   "speaker": "我",
+   "speakerId": "me",
+   "text": "但是他没有做，就是跟着你的比的话，他就缺了一个录音的那部呃，不对，呃，声色吧。就这个这个圈这个然后另外就是其实的逻辑就是你先录音，录音他它会转移转成文字，然后你这是实时的，然后我的是统一结束之后统一转。然后还有不一样的点的是。",
+   "isFinal": true,
+   "at": 1785146143837.0198
+  },
+  {
+   "id": "live-467",
+   "speaker": "子娇",
+   "speakerId": "other",
+   "text": "你是怎么去运用它的这个功能？然后你的是你的是让他给你做建议，然后我的就给他做个纪要塞要，然后你那后面还要挂这种复过的那种。",
+   "isFinal": true,
+   "at": 1785146155075.9304
+  },
+  {
+   "id": "live-473",
+   "speaker": "子娇",
+   "speakerId": "other",
+   "text": "那你的这个有会议纪要的功能吗？",
+   "isFinal": true,
+   "at": 1785146157876.7632
+  },
+  {
+   "id": "live-489",
+   "speaker": "我",
+   "speakerId": "me",
+   "text": "对对，没做会议纪要，但是那个其实很久对是会念单。嗯，我现在只是基于他的那个后面的那个模型来给出这个实施性的建议而。",
+   "isFinal": true,
+   "at": 1785146166805.88
+  },
+  {
+   "id": "live-504",
+   "speaker": "我",
+   "speakerId": "me",
+   "text": "我的话就做不了你这个功能呗，怎么做不了？因为我要首先你要转写，他可能有这个建议。",
+   "isFinal": true,
+   "at": 1785146177076.6667
+  },
+  {
+   "id": "live-525",
+   "speaker": "子娇",
+   "speakerId": "other",
+   "text": "但是我那个后台也是可配的。你知道此时转写的那个他没我我我直接配的是我现在本地里，我如果我能在线的可以。",
+   "isFinal": true,
+   "at": 1785146188878.803
+  },
+  {
+   "id": "live-527",
+   "speaker": "子娇",
+   "speakerId": "other",
+   "text": "66666。",
+   "isFinal": true,
+   "at": 1785146193918.5388
+  },
+  {
+   "id": "live-530",
+   "speaker": "子娇",
+   "speakerId": "other",
+   "text": "666。",
+   "isFinal": true,
+   "at": 1785146195876.894
+  },
+  {
+   "id": "live-541",
+   "speaker": "子娇",
+   "speakerId": "other",
+   "text": "他给了这个建议，然后同时给30条那种电子语费建议。",
+   "isFinal": true,
+   "at": 1785146205676.0154
+  }
+ ]
 }

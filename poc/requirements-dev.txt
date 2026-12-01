@@ -1,0 +1,2 @@
+# 开发/评估环境：生产运行时依赖 + 仅开发用可选依赖（-r requirements.runtime.txt）
+reportlab>=5.0

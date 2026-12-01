@@ -29,6 +29,19 @@ function allowedAudioPath(candidate, recordingsRoot) {
   const relative = path.relative(path.resolve(recordingsRoot), resolved);
   if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return null;
   if (path.extname(resolved).toLowerCase() !== ".wav") return null;
+  // 防软链越界：文件真实存在时，realpath 解析后仍必须落在 recordings 根目录内，
+  // 否则数据库里一个指向外部的符号链接就能读到任意本地 WAV。
+  try {
+    const realRecordingsRoot = fs.realpathSync(path.resolve(recordingsRoot));
+    const real = fs.realpathSync(resolved);
+    const realRelative = path.relative(realRecordingsRoot, real);
+    if (!realRelative || realRelative.startsWith("..") || path.isAbsolute(realRelative)) {
+      return null;
+    }
+  } catch (error) {
+    if (error.code !== "ENOENT") return null;
+    // 文件不存在：保留原有路径校验结果，由上层按"录音丢失"返回 404。
+  }
   return resolved;
 }
 

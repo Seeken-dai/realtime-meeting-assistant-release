@@ -11,8 +11,8 @@
 用法：
   python eval_labeled_enroll.py \\
     --wav eval/_work_16k.wav \\
-    --md  "eval/07-21 工作交接与职责梳理.md" \\
-    --me "宸（我）"
+    --md  "eval/示例会议转写.md" \\
+    --me "张经理（我）"
 """
 
 from __future__ import annotations
@@ -117,7 +117,7 @@ def embed_segments(extractor, samples, segs, threads_desc=""):
 def is_me(speaker: str, me_names: set[str]) -> bool:
     if speaker in me_names:
         return True
-    # 兼容「宸（我）」这类写法
+    # 兼容「张经理（我）」这类写法
     if "（我）" in speaker or "(我)" in speaker:
         return True
     return False
@@ -127,7 +127,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--wav", required=True)
     ap.add_argument("--md", required=True)
-    ap.add_argument("--me", default="宸（我）",
+    ap.add_argument("--me", default="张经理（我）",
                     help="「我」的说话人名字（md 标题里的原文）")
     ap.add_argument("--model", default=_DEFAULT_SPK)
     ap.add_argument("--threads", type=int, default=2)

@@ -2,9 +2,18 @@
 知识文档库（RAG）—— 加载 md/txt/docx/pdf、切片、向量化、语义检索。
 
 POC 阶段用「内存向量 + 本地缓存」实现，不引入向量数据库依赖：
-  - 切片：按 Markdown 标题分块，过长的块再按段落二次切分
-  - 向量化：阿里云百炼 text-embedding
+  - 切片：按 Markdown 标题分块（带标题面包屑），过长的块再按段落二次切分，
+    超长 Markdown 表格按数据行切块并重复携带表头
+  - 向量化：阿里云百炼 text-embedding，按 chunk 内容哈希增量缓存向量
   - 检索：余弦相似度 Top-K
+
+缓存架构（重要）：
+  - 缓存一律写入【可写目录】（见 _resolve_cache_dir），绝不写入打包后的
+    只读安装目录 —— 否则打包态每次开会都会因写 .kb_cache.json 失败崩溃。
+  - 文档提取文本按 (路径, 大小, mtime_ns, 版本) 缓存：文件未修改时第二次
+    开会毫秒级命中，不再重复跑 pdfplumber / python-docx / RapidOCR。
+  - 向量按 sha256(embed_model + ":" + chunk_text) 缓存：切换项目时已算过的
+    片段 100% 复用，避免重复计费。
 
 产品化时可替换为 sqlite-vec / LanceDB（见 PRD §6.2），检索接口保持不变。
 """
@@ -13,15 +22,22 @@ import hashlib
 import json
 import os
 import re
+import sys
+import tempfile
 
 import dashscope
 import numpy as np
 from document_extract import DocumentExtractionError, extract_document
 
 _EMBED_MODEL = "text-embedding-v3"
-_CACHE_FILE = ".kb_cache.json"   # 缓存向量，避免每次启动重复计费
 _MAX_CHUNK_CHARS = 500
 _BATCH = 10                      # embedding 接口单次批量上限
+
+# 缓存文件与条目上限
+_EXTRACT_CACHE_PREFIX = "kb-extract-"
+_VECTOR_CACHE_FILE = "kb-vectors.json"
+_EXTRACT_CACHE_VERSION = 1
+_MAX_VECTOR_CACHE_ENTRIES = 5000  # 超出按"最近使用"裁剪，防止缓存无限膨胀
 
 # 相关性门槛
 #
@@ -35,9 +51,146 @@ MIN_COVERAGE = 0.0     # 本地检索：不设门槛（阈值不可靠，理由�
 MIN_COSINE = 0.35      # 向量检索：余弦相似度下限（可靠）
 
 
-def _split_markdown(text, source):
-    """按标题切块；过长的块按段落二次切分。返回 [{text, source, heading}]"""
+def _diagnose(message):
+    """统一把诊断信息写到 stderr，绝不污染 stdout 的 JSON 协议输出。"""
+    print(message, file=sys.stderr)
+
+
+def _atomic_write_json(path, data):
+    """原子写入 JSON（tempfile + os.replace），失败抛异常由调用方兜底。"""
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp_path = tempfile.mkstemp(dir=directory, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _load_json(path):
+    with open(path, "r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def _resolve_cache_dir(explicit_cache_dir=None):
+    """解析一个【可写】的知识库缓存目录；解析失败只降级、绝不抛异常。
+
+    优先级：
+      1. 调用方显式传入的 cache_dir
+      2. 环境变量 MEETING_COPILOT_USER_DATA 下的 kb-cache
+      3. Windows %APPDATA%/meeting-copilot-desktop/kb-cache
+      4. 系统临时目录下的 meeting-copilot-kb-cache
+    """
+    candidates = []
+    if explicit_cache_dir:
+        candidates.append(explicit_cache_dir)
+    env_root = os.environ.get("MEETING_COPILOT_USER_DATA")
+    if env_root:
+        candidates.append(os.path.join(env_root, "kb-cache"))
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        candidates.append(
+            os.path.join(appdata, "meeting-copilot-desktop", "kb-cache")
+        )
+    candidates.append(
+        os.path.join(tempfile.gettempdir(), "meeting-copilot-kb-cache")
+    )
+    for candidate in candidates:
+        try:
+            os.makedirs(candidate, exist_ok=True)
+            # 探活：确认真的可写（打包只读目录 makedirs 也可能"成功"）
+            probe = os.path.join(candidate, ".write_probe")
+            with open(probe, "w", encoding="utf-8") as handle:
+                handle.write("ok")
+            os.remove(probe)
+            return candidate
+        except OSError:
+            continue
+    _diagnose("[知识库] ⚠️ 未找到可写缓存目录，本次运行禁用磁盘缓存"
+              "（提取与向量化将每次重算，不影响会议进行）")
+    return None
+
+
+def _split_long_table(lines, source, heading):
+    """把超长 Markdown 表格按数据行切块，每块开头重复携带表头行与分隔线。
+
+    lines 是以 ``|`` 开头的连续表格行。返回子块列表；行数不足以成表时返回 []。
+    """
+    if len(lines) < 3:
+        return []
+    header = lines[:2]      # 表头行 + 分隔线
+    rows = lines[2:]
+    header_size = sum(len(line) + 1 for line in header)
     chunks = []
+    buf = list(header)
+    size = header_size
+    for row in rows:
+        if size + len(row) + 1 > _MAX_CHUNK_CHARS and len(buf) > len(header):
+            chunks.append("\n".join(buf))
+            buf = list(header)
+            size = header_size
+        buf.append(row)
+        size += len(row) + 1
+    if len(buf) > len(header):
+        chunks.append("\n".join(buf))
+    return [
+        {"text": chunk, "source": source, "heading": heading, "table": True}
+        for chunk in chunks
+    ]
+
+
+def _split_long_block(part, source, heading):
+    """把超过 _MAX_CHUNK_CHARS 的块按段落/超长表格二次切分。
+
+    返回子块列表；普通文字按空行分段累积，超长 Markdown 表格按数据行切块。
+    """
+    out = []
+    lines = part.split("\n")
+    text_buf = []
+
+    def flush_text():
+        if text_buf:
+            out.append({
+                "text": "\n\n".join(text_buf),
+                "source": source,
+                "heading": heading,
+            })
+            text_buf.clear()
+
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if line.lstrip().startswith("|"):
+            run = []
+            while index < len(lines) and lines[index].lstrip().startswith("|"):
+                run.append(lines[index])
+                index += 1
+            if sum(len(item) + 1 for item in run) > _MAX_CHUNK_CHARS:
+                flush_text()
+                out.extend(_split_long_table(run, source, heading))
+            else:
+                text_buf.append("\n".join(run))
+            continue
+        text_buf.append(line)
+        index += 1
+    flush_text()
+    return out
+
+
+def _split_markdown(text, source):
+    """按标题切块；过长的块按段落二次切分。返回 [{text, source, heading}]
+
+    heading 是完整的标题面包屑（如 "一级标题 > 二级标题"）：追踪 # ~ ######
+    层级栈生成。子块正文不含标题文本时，检索索引会补上 heading
+    （见 LocalRetriever），避免子块丢失上下文主语。
+    """
+    chunks = []
+    stack = []   # [(level, title)]
     # 按 ## / ### 标题切分，保留标题作为块的上下文
     parts = re.split(r"\n(?=#{1,6}\s)", text)
     for part in parts:
@@ -45,38 +198,55 @@ def _split_markdown(text, source):
         if not part:
             continue
         m = re.match(r"^(#{1,6})\s*(.+)", part)
-        heading = m.group(2).strip() if m else ""
+        if m:
+            level = len(m.group(1))
+            title = m.group(2).strip()
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            stack.append((level, title))
+        heading = " > ".join(title for _, title in stack)
         if len(part) <= _MAX_CHUNK_CHARS:
             chunks.append({"text": part, "source": source, "heading": heading})
             continue
-        # 过长：按空行分段累积
-        buf = []
-        size = 0
-        for para in part.split("\n\n"):
-            if size + len(para) > _MAX_CHUNK_CHARS and buf:
-                chunks.append({"text": "\n\n".join(buf), "source": source,
-                               "heading": heading})
-                buf, size = [], 0
-            buf.append(para)
-            size += len(para)
-        if buf:
-            chunks.append({"text": "\n\n".join(buf), "source": source,
-                           "heading": heading})
+        chunks.extend(_split_long_block(part, source, heading))
     return chunks
 
 
-def _embed(texts):
-    """批量向量化，返回 np.array [n, dim]"""
+def _embed(texts, api_key=None):
+    """批量向量化，返回 np.array [n, dim]。
+
+    显式传 api_key，不再依赖/污染 dashscope 的全局密钥状态。
+    """
     vectors = []
     for i in range(0, len(texts), _BATCH):
         batch = texts[i:i + _BATCH]
-        resp = dashscope.TextEmbedding.call(model=_EMBED_MODEL, input=batch)
+        kwargs = {"model": _EMBED_MODEL, "input": batch}
+        if api_key:
+            kwargs["api_key"] = api_key
+        resp = dashscope.TextEmbedding.call(**kwargs)
         if resp.status_code != 200:
             raise RuntimeError(f"向量化失败: {resp.code} {resp.message}")
         # 按 text_index 排序，确保顺序与输入一致
         items = sorted(resp.output["embeddings"], key=lambda x: x["text_index"])
         vectors.extend([it["embedding"] for it in items])
     return np.array(vectors, dtype=np.float32)
+
+
+def _extract_cache_key(path):
+    """按 (绝对路径, 大小, mtime_ns, 缓存版本) 生成单文件提取缓存键。"""
+    stat = os.stat(path)
+    payload = json.dumps(
+        [os.path.abspath(path), stat.st_size, stat.st_mtime_ns,
+         _EXTRACT_CACHE_VERSION],
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _chunk_vector_key(chunk_text):
+    """按 embedding 模型 + chunk 正文哈希生成向量缓存键（切项目互不影响）。"""
+    raw = f"{_EMBED_MODEL}:{chunk_text}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 _FORBID_MARKERS = ["不可对外", "不得对外", "禁止对外", "不对外", "仅供内部",
@@ -145,13 +315,25 @@ def extract_internal_numbers(text):
     return {m.group().replace(" ", "") for m in _NUM_PATTERN.finditer(text)}
 
 
+# 常见中文口语高频虚词二元组：检索打分里的纯噪音，直接剔除。
+# 若某段/查询全部由停用词构成，则回退保留原 gram 防空。
+_BIGRAM_STOPWORDS = {
+    "我们", "你们", "他们", "咱们", "这个", "那个", "这种", "那种",
+    "就是", "然后", "可以", "一下", "什么", "怎么", "没有", "没什",
+    "觉得", "如果", "因为", "所以", "还是", "只是", "都是", "也是",
+    "不是", "自己", "现在", "的话", "一些", "一个", "这么", "那么",
+}
+
+
 def _bigrams(text):
     """中文按字符二元组切分（无需分词库，对中文检索效果足够好）"""
     t = re.sub(r"\s+", "", text.lower())
     grams = [t[i:i + 2] for i in range(len(t) - 1)]
     # 英文/数字单词整体保留
     grams += re.findall(r"[a-z0-9]{2,}", text.lower())
-    return grams
+    filtered = [g for g in grams if g not in _BIGRAM_STOPWORDS]
+    # 全是停用词时回退保留原词，避免查询侧完全打空
+    return filtered if filtered else grams
 
 
 class LocalRetriever:
@@ -163,7 +345,15 @@ class LocalRetriever:
 
     def __init__(self, chunks):
         self.chunks = chunks
-        self.docs = [_bigrams(c["text"]) for c in chunks]
+        # 子块正文不含标题文本时，把标题面包屑并入索引词，避免丢上下文主语
+        docs = []
+        for chunk in chunks:
+            text = str(chunk.get("text") or "")
+            heading = str(chunk.get("heading") or "")
+            if heading and heading not in text:
+                text = f"{heading}\n{text}"
+            docs.append(_bigrams(text))
+        self.docs = docs
         self.df = {}
         for d in self.docs:
             for g in set(d):
@@ -227,7 +417,7 @@ class LocalRetriever:
 
 class KnowledgeBase:
     def __init__(self, docs_dir="docs", api_key=None, verbose=True, backend="auto",
-                 doc_paths=None):
+                 doc_paths=None, cache_dir=None):
         """
         backend: 'embedding' 用云端向量检索 / 'local' 用本地关键词检索 /
                  'auto' 优先向量，失败自动降级到本地
@@ -237,9 +427,12 @@ class KnowledgeBase:
             忽略 docs_dir。会议级/项目级作用域依赖它——检索绝不能
             访问本场未选中的资料，否则会串用其它项目的内容。
             为 None 时才回退到扫描 docs_dir（POC 命令行的默认行为）。
+
+        cache_dir: 显式指定缓存目录；缺省走 _resolve_cache_dir 的
+            可写目录链（用户数据目录 → APPDATA → 系统临时目录），
+            绝不写入打包后的只读安装目录。
         """
-        if api_key:
-            dashscope.api_key = api_key
+        self.api_key = api_key
         self.docs_dir = docs_dir
         self.doc_paths = list(doc_paths) if doc_paths is not None else None
         self.verbose = verbose
@@ -247,19 +440,50 @@ class KnowledgeBase:
         self.chunks = []
         self.vectors = None
         self._local = None
+        self._cache_dir = _resolve_cache_dir(cache_dir)
         self.forbidden_terms = set()
         self.internal_numbers = set()
         self.missing_paths = []      # 路径引用失效的文档，供上层提示用户
         self.parse_errors = []       # 文件存在但无法解析；不应拖垮整场会议
 
-    def _fingerprint(self):
-        """所有文档内容的指纹，用于判断缓存是否失效"""
-        h = hashlib.md5()
-        for path in sorted(self._doc_paths()):
-            h.update(path.encode("utf-8"))
-            with open(path, "rb") as f:
-                h.update(f.read())
-        return h.hexdigest()
+    def _log(self, message):
+        if self.verbose:
+            _diagnose(message)
+
+    def _extract_text(self, path):
+        """提取单个文档文本，命中提取缓存时毫秒级返回，不重复解析。
+
+        缓存键 = (绝对路径, 大小, mtime_ns, 版本)；任何缓存读写失败都
+        只降级为重新提取，绝不抛异常阻断开会。
+        """
+        cache_file = None
+        if self._cache_dir:
+            try:
+                key = _extract_cache_key(path)
+                cache_file = os.path.join(
+                    self._cache_dir, f"{_EXTRACT_CACHE_PREFIX}{key}.json")
+                cached = _load_json(cache_file)
+                if isinstance(cached, dict) and isinstance(cached.get("text"), str):
+                    if self.verbose:
+                        _diagnose(f"[知识库] 命中提取缓存：{os.path.basename(path)}")
+                    return cached
+            except (OSError, ValueError):
+                pass   # 缓存损坏/不可读 → 走正常提取并重写
+        result = extract_document(path)
+        payload = {
+            "text": result["text"],
+            "format": result.get("format"),
+            "charCount": result.get("charCount"),
+            "pageCount": result.get("pageCount"),
+        }
+        if self._cache_dir and cache_file:
+            try:
+                _atomic_write_json(cache_file, payload)
+            except Exception as exc:  # noqa: BLE001 - 缓存失败不阻断开会
+                _diagnose(
+                    f"[知识库] ⚠️ 提取缓存写入失败（不影响本次使用）：{exc}"
+                )
+        return payload
 
     def _doc_paths(self):
         # 显式指定时只用这些文件 —— 知识范围隔离的落点
@@ -269,8 +493,8 @@ class KnowledgeBase:
                 (existing if os.path.isfile(p) else missing).append(p)
             self.missing_paths = missing
             if missing and self.verbose:
-                print(f"[知识库] ⚠️ {len(missing)} 份文档路径已失效："
-                      f"{'、'.join(os.path.basename(m) for m in missing)}")
+                _diagnose(f"[知识库] ⚠️ {len(missing)} 份文档路径已失效："
+                          f"{'、'.join(os.path.basename(m) for m in missing)}")
             return existing
         paths = []
         for root, _, files in os.walk(self.docs_dir):
@@ -279,8 +503,65 @@ class KnowledgeBase:
                     paths.append(os.path.join(root, fn))
         return paths
 
+    def _load_vector_cache(self):
+        if not self._cache_dir:
+            return {}
+        try:
+            loaded = _load_json(os.path.join(self._cache_dir, _VECTOR_CACHE_FILE))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(loaded, dict):
+            return {}
+        return {k: v for k, v in loaded.items() if isinstance(v, list)}
+
+    def _save_vector_cache(self, cache):
+        if not self._cache_dir:
+            return
+        try:
+            if len(cache) > _MAX_VECTOR_CACHE_ENTRIES:
+                # 简单的"保留最近使用"裁剪：读取/写入时都会把命中项挪到末尾
+                trimmed = dict(list(cache.items())[-_MAX_VECTOR_CACHE_ENTRIES:])
+                cache.clear()
+                cache.update(trimmed)
+            _atomic_write_json(
+                os.path.join(self._cache_dir, _VECTOR_CACHE_FILE), cache)
+        except Exception as exc:  # noqa: BLE001 - 缓存失败不阻断开会
+            _diagnose(f"[知识库] ⚠️ 向量缓存写入失败（下次将重算）：{exc}")
+
+    def _build_vectors(self):
+        """按 chunk 内容哈希增量缓存向量，命中项免重复计费。"""
+        keys = [_chunk_vector_key(c["text"]) for c in self.chunks]
+        key_to_text = {}
+        for key, chunk in zip(keys, self.chunks):
+            key_to_text.setdefault(key, chunk["text"])
+
+        cache = self._load_vector_cache()
+        missing = []
+        for key in keys:
+            if key in cache:
+                vector = cache.pop(key)   # pop 再放回 = 视为最近使用
+                cache[key] = vector
+            elif key not in missing:
+                missing.append(key)
+
+        if missing:
+            self._log(
+                f"[知识库] {len(self.chunks)} 个片段，"
+                f"缓存命中 {len(keys) - len(missing)}，需新算 {len(missing)}…"
+            )
+            new_vectors = _embed(
+                [key_to_text[key] for key in missing], api_key=self.api_key
+            )
+            for key, vector in zip(missing, new_vectors.tolist()):
+                cache[key] = vector
+            self._save_vector_cache(cache)
+        else:
+            self._log(f"[知识库] {len(keys)} 个片段向量全部命中缓存")
+
+        self.vectors = np.array([cache[key] for key in keys], dtype=np.float32)
+
     def build(self):
-        """加载并向量化全部文档（命中缓存时直接复用）"""
+        """加载并向量化全部文档（提取文本与向量均有持久化缓存）"""
         paths = self._doc_paths()
         if not paths:
             if self.doc_paths is not None:
@@ -288,14 +569,11 @@ class KnowledgeBase:
                 # 检索恒为空，建议将只能走 advisory/clarify，不会串用其它资料。
                 self._local = LocalRetriever([])
                 if self.verbose:
-                    print("[知识库] 本场未加载任何文档，检索将始终为空")
+                    _diagnose("[知识库] 本场未加载任何文档，检索将始终为空")
                 return self
             raise RuntimeError(
                 f"知识库目录 {self.docs_dir} 下没有 md/txt/docx/pdf 文档"
             )
-
-        fp = self._fingerprint()
-        cache_path = os.path.join(self.docs_dir, _CACHE_FILE)
 
         # 先切片（本地检索也需要），同时抽取禁止对外提及的实体
         self.chunks = []
@@ -304,11 +582,11 @@ class KnowledgeBase:
         self.parse_errors = []
         for path in paths:
             try:
-                content = extract_document(path)["text"]
+                content = self._extract_text(path)["text"]
             except DocumentExtractionError as exc:
                 self.parse_errors.append({"path": path, "message": str(exc)})
                 if self.verbose:
-                    print(
+                    _diagnose(
                         f"[知识库] ⚠️ 跳过无法解析的文档 "
                         f"{os.path.basename(path)}：{exc}"
                     )
@@ -320,47 +598,33 @@ class KnowledgeBase:
         if not self.chunks:
             self._local = LocalRetriever([])
             if self.verbose:
-                print("[知识库] 没有成功解析的文本片段，检索将始终为空")
+                _diagnose("[知识库] 没有成功解析的文本片段，检索将始终为空")
             return self
         if self.verbose and (self.forbidden_terms or self.internal_numbers):
-            print(f"[知识库] 已识别 {len(self.forbidden_terms)} 个禁提名称、"
-                  f"{len(self.internal_numbers)} 项内部数值，将自动拦截")
+            _diagnose(f"[知识库] 已识别 {len(self.forbidden_terms)} 个禁提名称、"
+                      f"{len(self.internal_numbers)} 项内部数值，将自动拦截")
 
         if self.backend == "local":
             self._local = LocalRetriever(self.chunks)
             if self.verbose:
-                print(f"[知识库] 本地关键词检索，{len(self.chunks)} 个片段（无需 API）")
+                _diagnose(f"[知识库] 本地关键词检索，{len(self.chunks)} 个片段（无需 API）")
             return self
 
-        # 尝试复用缓存的向量
-        if os.path.exists(cache_path):
-            with open(cache_path, "r", encoding="utf-8") as f:
-                cache = json.load(f)
-            if cache.get("fingerprint") == fp:
-                self.chunks = cache["chunks"]
-                self.vectors = np.array(cache["vectors"], dtype=np.float32)
-                if self.verbose:
-                    print(f"[知识库] 命中缓存，{len(self.chunks)} 个片段")
-                return self
-
         if self.verbose:
-            print(f"[知识库] {len(paths)} 个文档 → {len(self.chunks)} 个片段，向量化中…")
+            _diagnose(f"[知识库] {len(paths)} 个文档 → {len(self.chunks)} 个片段，向量化中…")
         try:
-            self.vectors = _embed([c["text"] for c in self.chunks])
+            self._build_vectors()
         except Exception as e:
             if self.backend == "embedding":
                 raise
             # auto 模式：向量化失败（欠费/未开通）时降级到本地检索
-            print(f"[知识库] ⚠️ 向量化不可用（{str(e)[:60]}…）")
-            print(f"[知识库] → 自动降级为本地关键词检索")
+            _diagnose(f"[知识库] ⚠️ 向量化不可用（{str(e)[:60]}…）")
+            _diagnose("[知识库] → 自动降级为本地关键词检索")
             self._local = LocalRetriever(self.chunks)
             return self
 
-        with open(cache_path, "w", encoding="utf-8") as f:
-            json.dump({"fingerprint": fp, "chunks": self.chunks,
-                       "vectors": self.vectors.tolist()}, f, ensure_ascii=False)
         if self.verbose:
-            print(f"[知识库] 就绪（已缓存，下次启动免重复计费）")
+            _diagnose("[知识库] 就绪（向量已按片段哈希缓存，下次启动免重复计费）")
         return self
 
     def search(self, query, top_k=4):
@@ -370,10 +634,10 @@ class KnowledgeBase:
         if self.vectors is None:
             raise RuntimeError("请先调用 build()")
         try:
-            qv = _embed([query])[0]
-        except Exception as e:
+            qv = _embed([query], api_key=self.api_key)[0]
+        except Exception:
             # 查询时才欠费：就地降级，不中断会议
-            print(f"[知识库] ⚠️ 查询向量化失败，降级为本地检索")
+            _diagnose("[知识库] ⚠️ 查询向量化失败，降级为本地检索")
             self._local = LocalRetriever(self.chunks)
             return self._local.search(query, top_k=top_k)
         norms = np.linalg.norm(self.vectors, axis=1) * np.linalg.norm(qv)

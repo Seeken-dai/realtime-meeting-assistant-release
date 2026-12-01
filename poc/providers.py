@@ -67,6 +67,12 @@ def mask(key):
 # 用户侧统一三种：zh / en / zh_en。各供应商参数名和取值不同，见 _asr_lang_params。
 ASR_LANG_CHOICES = ("zh", "en", "zh_en")
 
+# 阿里 ASR 默认模型。⚠️ 必须全链路统一引用这一个常量：
+# desktop_bridge 的热词同步、warmup_meeting 预同步、service_check 的状态上报
+# 如果各自写死模型名，未显式配置时热词会绑定到 paraformer-realtime-v2，
+# 而实际转写跑的是 qwen-audio —— 热词静默失效。
+DEFAULT_ALIYUN_ASR_MODEL = "qwen-audio-3.0-asr-flash-streaming"
+
 
 def normalize_asr_lang(lang=None):
     """把 UI / 配置 / 别名统一成 zh | en | zh_en。空则读 ASR_LANG，默认 zh_en。"""
@@ -164,40 +170,52 @@ def build_asr(provider=None, debug=False, model=None, lang=None, vocabulary_id=N
             sys.exit("请在设置页或 config.py 填入 ALIYUN_ASR_KEY")
         sample_rate = int(_cfg("SAMPLE_RATE", default=16000) or 16000)
         kw = dict(api_key=key, sample_rate=sample_rate, debug=debug, **lang_kw)
-        resolved_model = model or _cfg("ALIYUN_ASR_MODEL")
-        if resolved_model:
-            kw["model"] = resolved_model
+        kw["model"] = model or _cfg("ALIYUN_ASR_MODEL") or DEFAULT_ALIYUN_ASR_MODEL
         # 专有名词同步后的阿里 vocabulary_id（见 asr_hotwords.py）
         vocab = vocabulary_id or _cfg("ALIYUN_VOCABULARY_ID")
         if vocab:
             kw["vocabulary_id"] = vocab
         return AliyunASR(**kw)
 
-    if provider == "volcano":
-        from asr_volcano import VolcanoASR
-        ak, sk = _cfg("VOLC_APP_KEY"), _cfg("VOLC_ACCESS_KEY")
-        if not (ak and sk):
-            sys.exit("请在设置页或 config.py 填入 VOLC_APP_KEY / VOLC_ACCESS_KEY")
-        sample_rate = int(_cfg("SAMPLE_RATE", default=16000) or 16000)
-        return VolcanoASR(app_key=ak, access_key=sk, sample_rate=sample_rate,
-                          **lang_kw)
-
-    if provider == "tencent":
-        from asr_tencent import TencentASR
-        aid = _cfg("TENCENT_APP_ID")
-        sid, skey = _cfg("TENCENT_SECRET_ID"), _cfg("TENCENT_SECRET_KEY")
-        if not (aid and sid and skey):
-            sys.exit("请在设置页或 config.py 填入腾讯云 APP_ID / SECRET_ID / SECRET_KEY")
-        return TencentASR(app_id=aid, secret_id=sid, secret_key=skey, **lang_kw)
-
-    if provider == "mimo":
-        from asr_mimo import MimoASR
+    if provider in ("volcano", "tencent", "mimo"):
+        # 实验适配器已移入 poc/experimental/：不再作为生产桌面端适配器维护，
+        # 只在明确请求时延迟加载，加载失败给出可操作的提示。
+        module_map = {
+            "volcano": ("asr_volcano", "VolcanoASR"),
+            "tencent": ("asr_tencent", "TencentASR"),
+            "mimo": ("asr_mimo", "MimoASR"),
+        }
+        module_name, class_name = module_map[provider]
+        try:
+            import importlib
+            module = importlib.import_module(f"experimental.{module_name}")
+            asr_class = getattr(module, class_name)
+        except Exception as exc:
+            sys.exit(
+                f"ASR 供应商「{provider}」已移入实验目录 "
+                f"poc/experimental/{module_name}.py，不再保证生产桌面端可用"
+                f"（导入失败：{exc}）。如需试用，请在 POC CLI 环境下"
+                "直接运行实验目录中的脚本。"
+            )
+        if provider == "volcano":
+            ak, sk = _cfg("VOLC_APP_KEY"), _cfg("VOLC_ACCESS_KEY")
+            if not (ak and sk):
+                sys.exit("请在设置页或 config.py 填入 VOLC_APP_KEY / VOLC_ACCESS_KEY")
+            sample_rate = int(_cfg("SAMPLE_RATE", default=16000) or 16000)
+            return asr_class(app_key=ak, access_key=sk, sample_rate=sample_rate,
+                             **lang_kw)
+        if provider == "tencent":
+            aid = _cfg("TENCENT_APP_ID")
+            sid, skey = _cfg("TENCENT_SECRET_ID"), _cfg("TENCENT_SECRET_KEY")
+            if not (aid and sid and skey):
+                sys.exit("请在设置页或 config.py 填入腾讯云 APP_ID / SECRET_ID / SECRET_KEY")
+            return asr_class(app_id=aid, secret_id=sid, secret_key=skey, **lang_kw)
         key = _cfg("MIMO_API_KEY")
         if not key:
             sys.exit("请在设置页或 config.py 填入 MIMO_API_KEY")
         print("⚠️ MiMo 为整段转写模型：分段准实时、无说话人分离")
         sample_rate = int(_cfg("SAMPLE_RATE", default=16000) or 16000)
-        return MimoASR(api_key=key, sample_rate=sample_rate, **lang_kw)
+        return asr_class(api_key=key, sample_rate=sample_rate, **lang_kw)
 
     sys.exit(f"未知 ASR 供应商: {provider}")
 
@@ -237,19 +255,17 @@ def build_llm(
         # ⚠️ 讯飞【每个模型/服务的 APIPassword 是独立的】，不通用。
         #    实测：用经典系列的 APIPassword 调 X2 的 spark-x，
         #    返回 500 AppIdNoAuthError（模型名对，但该凭证无此模型权限）。
+        #    因此不同系列之间绝不静默回退：为空就明确报缺对应变量，
+        #    让用户填对钥匙，而不是拿着另一把错钥匙试错。
         if provider in ("xfyun-x2-flash", "xfyun-x2"):
-            key, src = _cfg_traced("XFYUN_X2_PASSWORD", "XFYUN_SPARK_PASSWORD")
+            key, src = _cfg_traced("XFYUN_X2_PASSWORD")
             hint_name, hint_var = "星火 X2 / X2-Flash", "XFYUN_X2_PASSWORD"
         elif provider == "xfyun-x1.5":
-            key, src = _cfg_traced("XFYUN_X15_PASSWORD", "XFYUN_SPARK_PASSWORD")
+            key, src = _cfg_traced("XFYUN_X15_PASSWORD")
             hint_name, hint_var = "星火 X1.5", "XFYUN_X15_PASSWORD"
         else:
             key, src = _cfg_traced("XFYUN_SPARK_PASSWORD")
             hint_name, hint_var = "星火经典系列", "XFYUN_SPARK_PASSWORD"
-        # 回退发生时必须明说，否则用户以为自己填的密钥在生效
-        if key and src != hint_var:
-            print(f"⚠️ {hint_var} 未填写，已回退使用 {src} 的密钥。")
-            print(f"   若该密钥无 {hint_name} 权限，会报 AppIdNoAuthError。")
         LAST_KEY_SOURCE["llm"] = (src, key)
         if not key:
             sys.exit(
