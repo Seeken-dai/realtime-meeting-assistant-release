@@ -170,5 +170,6 @@ git status --short
 |---|---|---|---|
 | V0.1.8 | 2026-09-04 | `2d3a6a3` / `2b51c01` | [正式 Release](https://github.com/Seeken-dai/realtime-meeting-assistant-release/releases/tag/v0.1.8) · [验证记录](release/V0.1.8-验证记录.md) |
 | V0.1.9 | 2026-09-07 | `0ae00ff` / `6d67c76` | [正式 Release](https://github.com/Seeken-dai/realtime-meeting-assistant-release/releases/tag/v0.1.9) · [验证记录](release/V0.1.9-验证记录.md) |
+| V0.1.10 | 2026-12-01 | `5265283` / `52b5f33` | [正式 Release](https://github.com/Seeken-dai/realtime-meeting-assistant-release/releases/tag/v0.1.10) · [验证记录](release/V0.1.10-验证记录.md) |
 
-双仓同名版本标签各指向各自发布提交；V0.1.9 发布时已设为 Latest。发布后的文档整理使用后续提交，不移动正式标签、不替换同版本安装包。本文在两个仓库保持一致，仓库专属入口与隐私边界分别维护。
+双仓同名版本标签各指向各自发布提交；V0.1.10 发布时已设为 Latest。发布后的文档整理使用后续提交，不移动正式标签、不替换同版本安装包。本文在两个仓库保持一致，仓库专属入口与隐私边界分别维护。
