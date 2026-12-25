@@ -990,6 +990,7 @@ def main():
         help="只重新打标签，不按说话人边界切开过长的 final",
     )
     ap.add_argument("--transcript-json", help="转写数组 JSON 文件")
+    ap.add_argument("--asr-model", help="使用此模型重新识别录音")
     ap.add_argument("--started-at", type=float, help="会议 startedAt 毫秒时间戳")
     ap.add_argument("--out-json", help="完整结果写入文件；默认只 stdout 一行")
     ap.add_argument("--model", default=DEFAULT_SPK_MODEL)
@@ -1002,6 +1003,37 @@ def main():
         sys.exit(2)
 
     try:
+        transcript = None
+        if args.asr_model:
+            if args.started_at is None:
+                raise ValueError("缺少录音起始时间")
+            online = args.meeting_mode == "online"
+            if online and not (args.mic_wav and os.path.isfile(args.mic_wav)):
+                raise ValueError("缺少麦克风独立音轨")
+            tracks = [(wav_path, "other" if online else None)]
+            if online:
+                tracks.append((args.mic_wav, "me"))
+            transcript = []
+            if args.asr_model in ("paraformer-v2", "paraformer-8k-v2"):
+                from asr_aliyun_file import transcribe_recording
+
+                scratch_dir = os.path.dirname(os.path.abspath(args.out_json)) if args.out_json else None
+                for filename, speaker_id in tracks:
+                    transcript.extend(transcribe_recording(
+                        args.asr_model, filename, args.started_at,
+                        speaker_id=speaker_id, scratch_dir=scratch_dir,
+                    ))
+            else:
+                from asr_local import transcribe_recording
+
+                for filename, speaker_id in tracks:
+                    transcript.extend(transcribe_recording(
+                        args.asr_model, filename, args.started_at,
+                        speaker_id=speaker_id, microphone=speaker_id != "other",
+                    ))
+            if not transcript:
+                raise ValueError("未识别到有效发言，已保留原转写")
+
         if args.meeting_mode == "online":
             result = diarize_online(
                 wav_path,
@@ -1030,12 +1062,18 @@ def main():
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         sys.exit(1)
 
-    if args.transcript_json and result.get("ok"):
+    if transcript is not None and not result.get("ok") and result.get("segments") == []:
+        reason = result.pop("error", "没有足够的语音用于说话人分离")
+        result["quality"] = {"status": "not_recommended", "reasons": [reason]}
+        result.update(ok=True, speakerCount=0, segmentCount=0)
+
+    if transcript is not None or (args.transcript_json and result.get("ok")):
         if args.started_at is None:
             result["alignWarning"] = "未提供 --started-at，跳过转写对齐"
         else:
-            with open(args.transcript_json, "r", encoding="utf-8") as f:
-                transcript = json.load(f)
+            if transcript is None:
+                with open(args.transcript_json, "r", encoding="utf-8") as f:
+                    transcript = json.load(f)
             if not isinstance(transcript, list):
                 result["alignWarning"] = "transcript-json 必须是数组"
             else:
@@ -1054,6 +1092,9 @@ def main():
                         split=not args.no_split,
                     )
                 )
+                if args.asr_model and args.meeting_mode == "online" and result.get("remoteItems") and not result.get("speakers"):
+                    result["speakers"] = [{"id": "remote-1", "name": "对方"}]
+                    result.update(speakerCount=2, remoteClusters=1)
                 result["transcript"] = aligned
                 result["aligned"] = True
 

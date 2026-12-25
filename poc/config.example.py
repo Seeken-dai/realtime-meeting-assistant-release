@@ -49,10 +49,13 @@ XFYUN_LLM_ASR_KEY_SECRET = ""
 # 阿里云百炼实时语音识别（无实时说话人分离，靠本地声纹认「我」）
 # 控制台 https://bailian.console.aliyun.com/ → API-KEY
 ALIYUN_ASR_KEY = ""
+# 会后 Paraformer 录音转写可选的北京工作空间专属域名，留空使用北京公共入口。
+ALIYUN_ASR_FILE_HOST = ""
 # 可选模型：
 #   - "qwen-audio-3.0-asr-flash-streaming"（推荐：Qwen-Audio 3.0 大模型流式转写）
 #   - "fun-asr-realtime"（FunASR 实时语音识别，中文与方言）
 #   - "paraformer-realtime-v2"（经典 Paraformer 实时模型）
+#   - "paraformer-realtime-8k-v2"（中文，16 kHz 录音会在发送前降到 8 kHz）
 ALIYUN_ASR_MODEL = "qwen-audio-3.0-asr-flash-streaming"
 
 # 火山引擎豆包

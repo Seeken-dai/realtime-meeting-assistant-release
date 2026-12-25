@@ -79,14 +79,15 @@ New-Item -ItemType Directory -Path $runtimePocRoot -Force | Out-Null
 
 # Copy only Python files needed at runtime; never include local config.py or API keys.
 $runtimePythonFiles = @(
-    "asr_aliyun.py", "asr_xfyun.py", "asr_xfyun_llm.py", "asr_hotwords.py", "audio_clock.py", "audio_dsp.py",
+    "asr_aliyun.py", "asr_aliyun_file.py", "asr_local.py", "asr_xfyun.py", "asr_xfyun_llm.py", "asr_hotwords.py", "audio_clock.py", "audio_dsp.py",
     "audio_recorder.py", "base.py", "clean_transcript.py", "desktop_bridge.py",
     "diarize_offline.py", "document_extract.py", "enroll_voice.py", "generate_minutes.py",
     "knowledge_base.py", "mic_stream.py", "model_catalog.py",
     "online_audio_stream.py", "providers.py", "service_check.py", "speaker_me.py",
-    "startup_timing.py", "suggest.py", "turn_split.py", "warmup_meeting.py"
+    "startup_timing.py", "suggest.py", "suggestion_benchmark.py", "turn_split.py", "warmup_meeting.py"
 )
 foreach ($file in $runtimePythonFiles) { Copy-RuntimeFile $file }
+Copy-RuntimeFile "local_asr_models.json"
 Copy-Item -LiteralPath (Join-Path $pocRoot "config.example.py") -Destination (Join-Path $runtimePocRoot "config.py") -Force
 Copy-Item -LiteralPath (Join-Path $pocRoot "requirements.txt") -Destination (Join-Path $runtimePocRoot "requirements.txt") -Force
 

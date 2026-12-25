@@ -32,7 +32,7 @@ cd poc
 需要单独验证真实会议归档、线上三轨、时间轴或长会稳定性时，使用根目录的：
 
 ```powershell
-.\run-real-regression.ps1
+.\scripts\run-real-regression.ps1
 ```
 
 报告写入 `poc/eval/real_meeting_runs/`，该目录已忽略。测试过程中不要提交真实录音、完整转写或含敏感上下文的报告。

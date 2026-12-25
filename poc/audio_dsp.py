@@ -14,6 +14,37 @@ from typing import Optional, Union
 import numpy as np
 
 
+def low_pass_fir(sample_rate: int, cutoff_hz: float) -> np.ndarray:
+    taps = 65
+    fc = cutoff_hz / sample_rate
+    offsets = np.arange(taps, dtype=np.float64) - (taps - 1) / 2
+    kernel = 2 * fc * np.sinc(2 * fc * offsets) * np.kaiser(taps, 8.0)
+    return kernel / kernel.sum()
+
+
+class Pcm16Downsampler:
+    """流式将 16 kHz 单声道 PCM 降到 8 kHz。"""
+
+    def __init__(self):
+        self._kernel = low_pass_fir(16000, 8000 * 0.46)
+        self.reset()
+
+    def reset(self):
+        self._history = np.zeros(len(self._kernel) - 1, dtype=np.int16)
+        self._phase = 1
+
+    def process_pcm(self, pcm: bytes) -> bytes:
+        if not pcm:
+            return b""
+        samples = np.frombuffer(pcm, dtype="<i2")
+        window = np.concatenate((self._history, samples))
+        filtered = np.convolve(window, self._kernel, mode="valid")
+        downsampled = filtered[self._phase::2]
+        self._history = window[-(len(self._kernel) - 1):].copy()
+        self._phase = (self._phase - len(samples)) % 2
+        return np.clip(np.rint(downsampled), -32768, 32767).astype("<i2").tobytes()
+
+
 class HighPassFilter:
     """
     二阶 Butterworth 流式数字高通滤波器（Direct Form II Transposed）。

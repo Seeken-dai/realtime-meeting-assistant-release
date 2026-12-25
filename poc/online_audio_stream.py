@@ -11,6 +11,7 @@ import time
 
 import numpy as np
 
+from audio_dsp import low_pass_fir
 from mic_stream import MicStream
 
 try:
@@ -78,12 +79,8 @@ class SystemLoopbackStream:
         48k→16k 直接抽点会把 8k 以上的能量折回语音频段（金属感/齿音失真），
         必须先滤后抽。65 阶在 48kHz 下的过渡带约 2kHz，语音频段（<6kHz）无损失。
         """
-        taps = 65
         cutoff = min(7500.0, self.sample_rate * 0.46)
-        fc = cutoff / self._native_rate
-        m = np.arange(taps, dtype=np.float64) - (taps - 1) / 2.0
-        kernel = 2.0 * fc * np.sinc(2.0 * fc * m) * np.kaiser(taps, 8.0)
-        return kernel / kernel.sum()
+        return low_pass_fir(self._native_rate, cutoff)
 
     def _low_pass(self, mono):
         """跨帧有状态 FIR：保留上一帧末尾 taps-1 个输入样本做重叠，无缝拼接。"""
@@ -263,7 +260,7 @@ class OnlineMeetingStream:
     # 而不是在连续语音正中间硬塞 40ms 纯零帧。超过该时长则判定 WASAPI
     # 真的没有播放声（不触发回调），立即零等待返回静音，不拖慢 40ms 节拍。
     SYSTEM_GAP_GRACE_SEC = 0.08
-    SYSTEM_JITTER_WAIT_SEC = 0.012
+    SYSTEM_JITTER_WAIT_SEC = 0.020  # Allow one Windows scheduling tick, within a 40 ms frame.
 
     @staticmethod
     def _put_latest(target, pcm):
@@ -433,7 +430,7 @@ class OnlineMeetingStream:
 
         - 队列有帧：直接消费；
         - 队列空但距上一条真实系统帧 < 0.08s（连续播放中的回调微抖动）：
-          最多等 12ms 拿刚到达的真实帧，等不到才补一条静音；
+          最多等 20ms 拿刚到达的真实帧，等不到才补一条静音；
         - 距上一条真实系统帧 ≥ 0.08s：WASAPI 真无播放声、不触发回调，
           立即零等待返回静音；
         - 积压超过水位（时钟快于消费）：一次吃两帧做平滑重采样压回一帧，
@@ -519,7 +516,7 @@ class OnlineMeetingStream:
                 timeout=self.frame_ms / 1000.0,
             )
             # 麦克风是稳定的实时节拍源。系统回环的取帧策略见 _next_system：
-            # 连续播放中的回调微抖动最多多等 12ms 抓真实帧，真无播放声时
+            # 连续播放中的回调微抖动最多多等 20ms 抓真实帧，真无播放声时
             # 零等待补静音，绝不会把 40ms 节拍拖成 80–160ms。
             system_pcm = self._next_system()
             mic = np.frombuffer(mic_pcm, dtype=np.int16).astype(np.int32)

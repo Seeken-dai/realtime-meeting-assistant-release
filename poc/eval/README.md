@@ -53,8 +53,8 @@ ffmpeg -i <源音频> -t 7500 -ar 16000 -ac 1 -c:a pcm_s16le eval/_work_16k.wav
 从仓库根目录执行：
 
 ```powershell
-./run-real-regression.ps1
-./run-real-regression.ps1 -RequireTripleTrack
+./scripts/run-real-regression.ps1
+./scripts/run-real-regression.ps1 -RequireTripleTrack
 ```
 
 慢门禁读取本机档案和 WAV 元数据/聚合指标，不调用 ASR/LLM、不复制音频。三轨要求同场 mixed/mic/system 非空、格式一致、时长差 ≤100ms；隔离效果仍需听感复核。旧线上混音不能替代新三轨身份真值。

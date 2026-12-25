@@ -23,7 +23,8 @@ import threading
 import time
 import tempfile
 import wave
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from itertools import combinations
 from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -64,6 +65,13 @@ HYSTERESIS = 0.04           # 迟滞：贴着切点的段不来回翻标签
 # 没有句首时间戳时，一条 final 最多回看多久（秒）——防止把很早的语音卷进来
 MAX_LOOKBACK_SEC = 60.0
 
+# 会中校准仅在新片段明显更接近已确认的对方时覆盖自动判定。
+FEEDBACK_MIN_SEC = 1.6
+FEEDBACK_MIN_CONSISTENCY = 0.65
+FEEDBACK_MATCH = 0.75
+FEEDBACK_MARGIN = 0.08
+MAX_FEEDBACK_REFERENCES = 24
+
 # ── 切会议音频的 VAD 粒度 ────────────────────────────────────────
 # 段是「能单独归属给一个人」的最小单位：段太长 = 一段里混了好几个人，
 # 再准的声纹也只能给它一个标签，切分也切不出来。
@@ -93,6 +101,7 @@ class MeSegment:
     end_sec: float
     score: float
     is_me: bool
+    embedding: np.ndarray = field(repr=False, compare=False)
 
 
 def find_adaptive_cut(scores: Sequence[float]) -> Optional[float]:
@@ -393,8 +402,12 @@ class MeIdentifier:
         self._adaptive_cut: Optional[float] = None
         self.on_segment = on_segment
         self._lock = threading.Lock()
+        self._embedding_lock = threading.Lock()
         self._segments: List[MeSegment] = []
+        self._other_references: dict[str, np.ndarray] = {}
+        self._input_samples = 0
         self._stream_samples = 0
+        self._vad_origin_sample = 0
         self._vad_buf = np.zeros(0, dtype=np.float32)
         self._ready = False
         self._error: Optional[str] = None
@@ -486,7 +499,8 @@ class MeIdentifier:
     ) -> None:
         if (end_sample - start_sample) / SAMPLE_RATE < MIN_SEG_SEC:
             return
-        vec = _embed_waveform(self._extractor, samples)
+        with self._embedding_lock:
+            vec = _embed_waveform(self._extractor, samples)
         if vec is None:
             return
         score = self._score(vec)
@@ -495,6 +509,7 @@ class MeIdentifier:
             end_sec=end_sample / SAMPLE_RATE,
             score=score,
             is_me=score >= self.threshold,
+            embedding=vec,
         )
         with self._lock:
             self._segments.append(seg)
@@ -513,8 +528,9 @@ class MeIdentifier:
         while not self._vad.empty():
             front = self._vad.front
             seg_samples = np.array(front.samples, dtype=np.float32)
-            end_sample = self._stream_samples
-            start_sample = max(0, end_sample - len(seg_samples))
+            # VAD 在等到静音后才交付，但 front.start 指向实际语音起点。
+            start_sample = self._vad_origin_sample + front.start
+            end_sample = start_sample + len(seg_samples)
             self._vad.pop()
             jobs.append((seg_samples, start_sample, end_sample))
         return jobs
@@ -533,16 +549,21 @@ class MeIdentifier:
                     for seg_samples, start_s, end_s in jobs:
                         self._finish_segment(seg_samples, start_s, end_s)
                 else:
-                    self._process_pcm(item)  # type: ignore[arg-type]
+                    self._process_pcm(*item)  # type: ignore[arg-type]
             except Exception as exc:
                 print(f"[声纹] 帧处理失败：{exc}", file=sys.stderr)
             finally:
                 self._pcm_q.task_done()
 
-    def _process_pcm(self, pcm: bytes) -> None:
+    def _process_pcm(self, start_sample: int, pcm: bytes) -> None:
         samples = pcm16_to_float32(pcm)
         jobs: List[Tuple[np.ndarray, int, int]] = []
         with self._lock:
+            if start_sample != self._stream_samples + len(self._vad_buf):
+                # 声纹队列有缺帧，重新开始 VAD，保留录音轴上的缺口。
+                self._vad.reset()
+                self._vad_buf = np.zeros(0, dtype=np.float32)
+                self._vad_origin_sample = self._stream_samples = start_sample
             self._vad_buf = np.concatenate([self._vad_buf, samples])
             while len(self._vad_buf) >= self._window:
                 chunk = self._vad_buf[: self._window]
@@ -553,25 +574,34 @@ class MeIdentifier:
         for seg_samples, start_s, end_s in jobs:
             self._finish_segment(seg_samples, start_s, end_s)
 
+    def start_at_sample(self, offset: int) -> None:
+        """Anchor a freshly loaded detector to the ongoing recording."""
+        if self._input_samples:
+            raise RuntimeError("detector already started")
+        self._input_samples = offset
+
     def feed_pcm(self, pcm: bytes) -> None:
         """录音线程调用：只入队，绝不同步跑 8s 段的 ONNX 嵌入推理。
 
-        队列满时丢弃最旧的未处理声纹帧（声纹是启发式增强，丢帧无害），
+        队列满时丢弃最旧的未处理声纹帧，
         绝不阻塞实时录音循环。
         """
         if not self._ready or self._closed or not pcm:
             return
+        item = (self._input_samples, pcm)
+        self._input_samples += len(pcm) // 2
         try:
-            self._pcm_q.put_nowait(pcm)
+            self._pcm_q.put_nowait(item)
         except queue.Full:
             try:
                 self._pcm_q.get_nowait()   # 丢最旧
             except queue.Empty:
                 pass
-            # 被丢弃的那一帧已配额入队计数，task_done 归零，flush() 不悬挂
-            self._pcm_q.task_done()
+            else:
+                # 只有取到的那一帧需要结清，worker 可能已经取走队列中的帧。
+                self._pcm_q.task_done()
             try:
-                self._pcm_q.put_nowait(pcm)
+                self._pcm_q.put_nowait(item)
             except queue.Full:
                 pass
 
@@ -597,6 +627,8 @@ class MeIdentifier:
         except Exception:
             pass
         self._closed = True
+        with self._lock:
+            self._other_references.clear()
         try:
             self._pcm_q.put_nowait(None)
         except queue.Full:
@@ -604,41 +636,108 @@ class MeIdentifier:
         if self._worker is not None:
             self._worker.join(timeout=5.0)
 
-    def label_at(self, end_ms: Optional[float] = None) -> Tuple[str, float]:
-        """返回 (speakerId, score)。无段时 other/0 —— 宁可漏认自己，勿把对方当我。"""
+    def remember_other(self, utterance_id: str, audio_path: str, start_ms: int, end_ms: int) -> str:
+        """用已对齐且声纹一致的语音校准本场的「对方」，返回应用结果。"""
+        start, end = start_ms / 1000, end_ms / 1000
         with self._lock:
-            segs = list(self._segments)
-        if not segs:
-            return SPEAKER_ID_OTHER, 0.0
-
-        if end_ms is not None and end_ms > 0:
-            t = float(end_ms) / 1000.0
-            covering = [
-                s for s in segs if s.start_sec - 0.15 <= t <= s.end_sec + 0.35
+            speech_ranges = [
+                (max(start, seg.start_sec), min(end, seg.end_sec))
+                for seg in self._segments
+                if min(end, seg.end_sec) - max(start, seg.start_sec) >= MIN_SEG_SEC / 2
             ]
-            if covering:
-                me_hits = [s for s in covering if s.is_me]
-                best = (
-                    max(me_hits, key=lambda s: s.score)
-                    if me_hits
-                    else max(covering, key=lambda s: s.end_sec)
-                )
-                return (
-                    SPEAKER_ID_ME if best.is_me else SPEAKER_ID_OTHER,
-                    best.score,
-                )
-            nearest = min(segs, key=lambda s: abs(s.end_sec - t))
-            if abs(nearest.end_sec - t) <= 2.5:
-                return (
-                    SPEAKER_ID_ME if nearest.is_me else SPEAKER_ID_OTHER,
-                    nearest.score,
-                )
+        if not speech_ranges:
+            return "no_speech"
+        frame_ranges = [
+            (round(left * SAMPLE_RATE), round(right * SAMPLE_RATE))
+            for left, right in speech_ranges
+        ]
+        total_frames = sum(right - left for left, right in frame_ranges)
+        if total_frames < FEEDBACK_MIN_SEC * SAMPLE_RATE:
+            return "too_short"
 
-        last = segs[-1]
-        return (
-            SPEAKER_ID_ME if last.is_me else SPEAKER_ID_OTHER,
-            last.score,
+        try:
+            with wave.open(audio_path, "rb") as wav:
+                if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (SAMPLE_RATE, 1, 2):
+                    return "audio_unavailable"
+                clips = []
+                for left, right in frame_ranges:
+                    wav.setpos(left)
+                    clip = wav.readframes(right - left)
+                    if len(clip) != 2 * (right - left):
+                        return "audio_unavailable"
+                    clips.append(clip)
+        except (OSError, EOFError, wave.Error):
+            return "audio_unavailable"
+        samples = pcm16_to_float32(b"".join(clips))
+        # 在选中的语音内跨停顿取样，通过前、中、后的一致性检查拦住混说。
+        width = min(3 * SAMPLE_RATE, total_frames // 2)
+        starts = [0, total_frames - width]
+        if total_frames >= 3 * width:
+            starts.insert(1, (total_frames - width) // 2)
+        try:
+            with self._embedding_lock:
+                vectors = [
+                    _embed_waveform(self._extractor, samples[offset:offset + width])
+                    for offset in starts
+                ]
+        except Exception as exc:
+            print(f"[声纹] 校准样本分析失败：{exc}", file=sys.stderr)
+            return "audio_unavailable"
+        if any(vector is None for vector in vectors) or not all(
+            left @ right >= FEEDBACK_MIN_CONSISTENCY
+            for left, right in combinations(vectors, 2)
+        ):
+            return "inconsistent"
+        reference = np.mean(vectors, axis=0)
+        reference /= np.linalg.norm(reference)
+
+        with self._lock:
+            if self._closed:
+                return "audio_unavailable"
+            self._other_references[utterance_id] = reference
+            if len(self._other_references) > MAX_FEEDBACK_REFERENCES:
+                del self._other_references[next(iter(self._other_references))]
+        return "applied"
+
+    def forget_other(self, utterance_id: str) -> bool:
+        with self._lock:
+            return self._other_references.pop(utterance_id, None) is not None
+
+    def _is_me_locked(self, seg: MeSegment) -> bool:
+        required = max(FEEDBACK_MATCH, seg.score + FEEDBACK_MARGIN)
+        return seg.is_me and not any(
+            seg.embedding @ reference >= required for reference in self._other_references.values()
         )
+
+    def label_at(self, end_ms: Optional[float] = None, begin_ms: Optional[float] = None) -> Tuple[str, float]:
+        """返回 (speakerId, score)。无段时 other/0。"""
+        with self._lock:
+            segs = self._segments
+            if not segs:
+                return SPEAKER_ID_OTHER, 0.0
+            best = segs[-1]
+            is_me = best.is_me
+            if end_ms is not None and end_ms > 0:
+                t = float(end_ms) / 1000.0
+                covering = [s for s in segs if s.start_sec < t <= s.end_sec] or [
+                    s for s in segs if s.start_sec - 0.15 <= t <= s.end_sec + 0.35
+                ]
+                if covering:
+                    labels = [
+                        (s, self._is_me_locked(s) if begin_ms is None or s.end_sec > begin_ms / 1000 else s.is_me)
+                        for s in covering
+                    ]
+                    best, is_me = max(
+                        labels,
+                        key=lambda pair: (pair[1], pair[0].score if pair[1] else pair[0].end_sec),
+                    )
+                else:
+                    nearest = min(segs, key=lambda s: abs(s.end_sec - t))
+                    if abs(nearest.end_sec - t) <= 2.5:
+                        best, is_me = nearest, nearest.is_me
+                        if begin_ms is not None and nearest.start_sec < t and nearest.end_sec > begin_ms / 1000:
+                            is_me = self._is_me_locked(nearest)
+            return SPEAKER_ID_ME if is_me else SPEAKER_ID_OTHER, best.score
 
     def spans_between(
         self, begin_ms: Optional[float], end_ms: Optional[float]
@@ -659,12 +758,14 @@ class MeIdentifier:
             start_sec = end_sec - MAX_LOOKBACK_SEC
         else:
             start_sec = float(begin_ms) / 1000.0
-        with self._lock:
-            segs = list(self._segments)
         # 端点各留一点余量：VAD 边界与 ASR 句界不会严丝合缝
         lo = start_sec - 0.30
         hi = end_sec + 0.35
-        return [s for s in segs if s.end_sec > lo and s.start_sec < hi]
+        with self._lock:
+            return [
+                replace(s, is_me=self._is_me_locked(s))
+                for s in self._segments if s.end_sec > lo and s.start_sec < hi
+            ]
 
     def stats(self) -> dict:
         with self._lock:

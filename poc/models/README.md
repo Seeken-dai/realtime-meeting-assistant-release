@@ -36,6 +36,8 @@ Invoke-WebRequest "$asrBase/silero_vad_v5.onnx" `
 
 ## 运行条件
 
+可选的 Qwen3-ASR 和 Zipformer 模型由「设置 → 实时转写 → 本地转写」安装和卸载。应用按固定版本校验下载文件，存放在用户数据目录的 `local-asr-models/` 下。转写使用本机 CPU。选择 Qwen3-ASR 时按语音段输出，选择 Zipformer 时可边说边显示草稿。
+
 - 输入音频为 16 kHz、单声道，与 `poc/config.py` 中的 `SAMPLE_RATE` 和 `CHANNELS` 一致。
 - Python 依赖由 `poc/requirements.txt` 安装，核心包是 `sherpa-onnx`。
 - 不需要安装 PyTorch。

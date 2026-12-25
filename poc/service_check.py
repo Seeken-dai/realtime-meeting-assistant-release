@@ -23,15 +23,11 @@ import providers
 from model_catalog import FALLBACK_MODEL_CANDIDATES
 from suggest import PROVIDERS
 
-_BENCH_PROMPT = """客户说："你们这个模块能不能支持自定义审批流？就是简单改一下，
-按金额分几档走不同的人。"请站在我方立场，给出 2 条应对话术建议，
-每条包含意图提示和建议话术。用 JSON 输出。"""
-
 # 生产就绪的 ASR 供应商：火山 / 腾讯 / MiMo 已移入 poc/experimental，
 # 不在桌面端正式状态列表中展示（providers.build_asr 会给出明确提示）。
 _ASR_LABEL = {
     "xfyun": "讯飞 RTASR（标准版）", "xfyun-llm": "讯飞实时转写大模型",
-    "aliyun": "阿里云",
+    "aliyun": "阿里云", "local": "本地转写",
 }
 
 
@@ -47,7 +43,7 @@ def out(payload):
     print(json.dumps(payload, ensure_ascii=False), flush=True)
 
 
-def status(provider=None, asr_provider=None):
+def status(provider=None, asr_provider=None, asr_model=None):
     """三类服务各自的配置状态。provider/asr_provider 非空时按指定的报。
 
     ⚠️ SET-7：必须报告【实际使用的是哪个凭证变量】。讯飞每个模型的
@@ -87,6 +83,7 @@ def status(provider=None, asr_provider=None):
         "aliyun": ["ALIYUN_ASR_KEY", "ALIYUN_API_KEY"],
     }
     asr_key_vars = _ASR_KEYS.get(asr, [])
+    model = None
     if asr == "xfyun-llm":
         asr_ready = bool(
             (providers._cfg("XFYUN_LLM_ASR_APP_ID") or providers._cfg("XFYUN_APP_ID"))
@@ -95,6 +92,12 @@ def status(provider=None, asr_provider=None):
         )
     elif asr == "aliyun":
         asr_ready = bool(providers._cfg("ALIYUN_ASR_KEY", "ALIYUN_API_KEY"))
+        model = providers._cfg("ALIYUN_ASR_MODEL", default=providers.DEFAULT_ALIYUN_ASR_MODEL)
+    elif asr == "local":
+        from asr_local import local_model_status
+
+        selected, _, asr_ready = local_model_status(asr_model)
+        model = selected["id"]
     else:
         asr_ready = all(providers._cfg(v) for v in asr_key_vars) if asr_key_vars else True
 
@@ -103,13 +106,7 @@ def status(provider=None, asr_provider=None):
         "asr": {
             "provider": asr,
             "label": _ASR_LABEL.get(asr, asr),
-            "model": (
-                providers._cfg(
-                    "ALIYUN_ASR_MODEL", default=providers.DEFAULT_ALIYUN_ASR_MODEL
-                )
-                if asr == "aliyun"
-                else None
-            ),
+            "model": model,
             "ok": asr_ready,
             "keyVar": (
                 "XFYUN_APP_ID + XFYUN_LLM_ASR_KEY_ID/SECRET"
@@ -120,7 +117,7 @@ def status(provider=None, asr_provider=None):
                     else (" / ".join(asr_key_vars) if asr_key_vars else None)
                 )
             ),
-            "options": list(_ASR_KEYS.keys()),
+            "options": list(_ASR_LABEL.keys()),
         },
         "llm": {
             "provider": llm,
@@ -329,7 +326,7 @@ def probe_llm(provider):
 
 
 def test_asr(asr_provider, asr_lang=None, asr_model=None):
-    """测某个 ASR 供应商能否连通（建连+握手，随即断开）。"""
+    """测某个 ASR 供应商能否接收转写任务。"""
     try:
         with contextlib.redirect_stdout(sys.stderr):
             asr = providers.build_asr(
@@ -337,13 +334,18 @@ def test_asr(asr_provider, asr_lang=None, asr_model=None):
                 lang=asr_lang,
                 model=asr_model,
             )
+            check_connection = getattr(asr, "check_connection", None)
             started = time.time()
-            asr.start(lambda *a, **k: None)   # 建连+握手；no-op 回调
+            if check_connection is not None:
+                check_connection()
+            else:
+                asr.start(lambda *a, **k: None)
             elapsed = round(time.time() - started, 2)
-            try:
-                asr.stop()
-            except Exception:
-                pass
+            if check_connection is None:
+                try:
+                    asr.stop()
+                except Exception:
+                    pass
         out({"type": "asr_test", "provider": asr_provider, "ok": True,
              "label": getattr(asr, "name", asr_provider), "elapsed": elapsed})
     except SystemExit as exc:
@@ -354,76 +356,72 @@ def test_asr(asr_provider, asr_lang=None, asr_model=None):
              "message": str(exc)[:200]})
 
 
-def bench(runs=2, provider=None, model=None):
-    """测速。
+class _BenchKB:
+    """Fixed synthetic search results, independent of private project files."""
+    def search(self, query, top_k=4):
+        return [
+            {"source": "产品功能清单.md", "text": "标准版支持固定三级审批，不支持任意增减节点。按金额设置条件分支属于定制，须另行评估。开放 REST API，订单状态变化可通过 Webhook 推送。"},
+            {"source": "需求边界与报价规则.md", "text": "第三方系统对接需要评估接口、联调与验收范围，费用和工期以正式报价为准。未经客户授权不披露客户名称。"},
+        ][:top_k]
 
-    - provider 为空：遍历所有已配置密钥的供应商（对比选型）
-    - provider 指定：只测当前这一家（可带 model 覆盖）
-    ⚠️ 报告最慢一次：会议现场偶尔卡顿与一直慢同样毁体验。
-    """
-    if provider:
-        names = [provider]
-        scope = "current"
-    else:
-        names = [n for n in PROVIDERS if n != "custom"]
-        scope = "all"
 
+def bench_cases():
+    from suggestion_benchmark import CASES
+    context = []
+    for topic in ["部门权限", "表格导入", "多语言导出", "批量操作", "异常重试", "消息通知", "操作日志", "历史数据迁移"]:
+        context.extend([
+            {"speaker": "客户", "text": f"再看{topic}，我们有总部和分公司两套管理流程，管理员和普通员工看到的内容不一样。希望首期先保证现有业务不中断，复杂配置后续再讨论。"},
+            {"speaker": "我", "text": f"{topic}先按标准功能评审，涉及新增开发的内容单列。周三你们提供样例，我们再逐项确认权限、数据格式、测试环境和验收口径。"},
+        ])
+    for index in (1, 3, 5, 2):
+        case = CASES[index]
+        yield dict(case, transcript=context + case["transcript"])
+
+
+def bench(provider=None, model=None, scene="general", tone="direct"):
+    from suggestion_benchmark import evaluate_result
+    names = [provider] if provider else [n for n in PROVIDERS if n != "custom"]
     results = []
     for name in names:
         try:
             with contextlib.redirect_stdout(sys.stderr):
-                # 仅在「测当前」时应用 UI 选中的模型名；全量对比用各家默认
-                kw = {"kb": None, "provider": name}
-                if scope == "current" and model:
-                    kw["model"] = model
-                engine = providers.build_llm(**kw)
-        except (SystemExit, Exception) as exc:
-            if scope == "current":
-                out({
-                    "type": "bench",
-                    "scope": scope,
-                    "results": [{
-                        "provider": name,
-                        "label": name,
-                        "model": model or "",
-                        "ok": False,
-                        "avg": None,
-                        "max": None,
-                        "error": str(exc)[:80],
-                    }],
-                    "fastest": None,
-                    "targetSeconds": 5,
-                })
+                engine = providers.build_llm(kb=_BenchKB(), provider=name, model=model,
+                                             me_name="我", scene=scene, tone=tone)
+        except (SystemExit, Exception):
+            if provider:
+                out({"type": "bench", "scope": "current", "targetSeconds": 5, "results": [],
+                     "fastest": None})
                 return
             continue
-        times, error = [], None
-        for _ in range(runs):
+        if engine.provider == "gemini":
+            engine.live_suggestion_timeout = 22.0
+        times, scores = [], []
+        passed = timeouts = successes = 0
+        for case in bench_cases():
+            started = time.monotonic()
             try:
                 with contextlib.redirect_stdout(sys.stderr):
-                    started = time.time()
-                    engine._call("你是资深售前顾问的会议助手。", _BENCH_PROMPT)
-                times.append(time.time() - started)
-            except Exception as exc:
-                error = str(exc)[:80]
-                break
-        results.append({
-            "provider": name,
-            "label": engine.label,
-            "model": engine.model,
-            "ok": bool(times),
-            "avg": round(sum(times) / len(times), 2) if times else None,
-            "max": round(max(times), 2) if times else None,
-            "error": error,
-        })
-    ok_rows = [r for r in results if r["ok"]]
-    ok_rows.sort(key=lambda r: r["avg"])
-    out({
-        "type": "bench",
-        "scope": scope,
-        "results": results,
-        "fastest": ok_rows[0] if ok_rows else None,
-        "targetSeconds": 5,
-    })
+                    result = engine.suggest(case["transcript"], count=3)
+            except Exception:
+                result = {"error": {"kind": "request"}}
+            times.append(time.monotonic() - started)
+            error = result.get("error") or {}
+            if error or not result.get("suggestions"):
+                timeouts += int(error.get("kind") == "timeout")
+                scores.append(0)
+                continue
+            successes += 1
+            check = evaluate_result(case, result)
+            passed += int(check["passed"])
+            scores.append(check["score"])
+        results.append(dict(provider=name, label=engine.label, model=engine.model,
+                            ok=successes == len(times), avg=round(sum(times)/len(times), 2),
+                            max=round(max(times), 2), passed=passed, samples=len(times),
+                            successes=successes, timeouts=timeouts, score=round(sum(scores)/len(scores), 1),
+                            error=None if successes else "无有效建议"))
+    good = [row for row in results if row["passed"] == row["samples"]]
+    out(dict(type="bench", scope="current" if provider else "all", results=results,
+             fastest=min(good, key=lambda row: row["avg"], default=None), targetSeconds=5))
 
 
 def main():
@@ -440,6 +438,7 @@ def main():
     parser.add_argument("--asr-provider", help="临时指定 ASR 供应商")
     parser.add_argument("--asr-model", help="测速/连通性时覆盖 ASR 模型名")
     parser.add_argument("--asr-lang", help="识别语种：zh / en / zh_en")
+    parser.add_argument("--bench-tone", default="direct")
     parser.add_argument("--scene", choices=("general", "sales", "requirements"), default="general")
     parser.add_argument(
         "--bench-all", action="store_true",
@@ -460,17 +459,17 @@ def main():
         elif args.bench:
             # 默认测当前供应商；--bench-all 才横比各家
             if args.bench_all:
-                bench()
+                bench(scene=args.scene, tone=args.bench_tone)
             else:
                 bench(
                     provider=args.provider or providers._cfg(
                     "LLM_PROVIDER", default="xfyun"),
-                    model=args.llm_model,
+                    model=args.llm_model, scene=args.scene, tone=args.bench_tone,
                 )
         elif args.test_llm:
             test_llm(args.provider, args.llm_model, args.scene)
         else:
-            status(args.provider, args.asr_provider)
+            status(args.provider, args.asr_provider, args.asr_model)
     except Exception as exc:
         out({"type": "error", "message": str(exc)[:200]})
 

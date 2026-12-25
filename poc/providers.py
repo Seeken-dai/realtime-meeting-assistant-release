@@ -132,6 +132,10 @@ def _asr_lang_params(provider, lang):
 
 def build_asr(provider=None, debug=False, model=None, lang=None, vocabulary_id=None):
     provider = provider or _cfg("ASR_PROVIDER", default="xfyun")
+    if provider == "local":
+        from asr_local import LocalASR
+
+        return LocalASR(model=model, sample_rate=int(_cfg("SAMPLE_RATE", default=16000)))
     lang_kw = _asr_lang_params(provider, lang)
     # vocabulary_id 仅阿里链路消费；其它供应商忽略（词库仍可维护，见 UI 提示）
 

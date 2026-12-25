@@ -1,3 +1,4 @@
+import { meetingModels } from "./meetingModels";
 import {
   Archive,
   ArrowLeft,
@@ -90,6 +91,7 @@ import type {
   BenchResult,
   ProbeResult,
   AsrTestResult,
+  LocalAsrModelStatus,
   DataInfo,
   DisplayUtterance,
   SecretsStatus,
@@ -112,6 +114,7 @@ import {
 } from "./timeline";
 
 type MeetingStartOptions = Parameters<DesktopBridge["startMeeting"]>[0];
+type DiarizeOptions = NonNullable<Parameters<DesktopBridge["diarizeMeeting"]>[1]>;
 
 function getHotwordReasonLabel(reason?: string | null) {
   const value = String(reason || "").trim();
@@ -164,7 +167,19 @@ const ASR_GLOSSARY_SUPPORT: Record<
  * ⚠️ volcano / tencent / mimo 尚未达到生产标准，只在后端保留能力，
  *    前端选项列表不再展示，避免用户选中后踩坑。
  */
-const PRODUCTION_ASR_PROVIDERS = new Set(["aliyun", "xfyun", "xfyun-llm"]);
+const PRODUCTION_ASR_PROVIDERS = new Set(["aliyun", "xfyun", "xfyun-llm", "local"]);
+const DEFAULT_LOCAL_ASR_MODEL = "qwen3-asr-0.6b-int8";
+const ALIYUN_ASR_8K_MODEL = "paraformer-realtime-8k-v2";
+
+function isAliyun8kAsr(provider?: string, model?: string) {
+  return provider === "aliyun" && model === ALIYUN_ASR_8K_MODEL;
+}
+
+function selectedAsrModel(persisted: PersistedState) {
+  return persisted.asrProvider === "local"
+    ? persisted.localAsrModel || DEFAULT_LOCAL_ASR_MODEL
+    : persisted.asrModel;
+}
 
 const ALIYUN_ASR_MODELS = [
   {
@@ -177,8 +192,17 @@ const ALIYUN_ASR_MODELS = [
   },
   {
     id: "paraformer-realtime-v2",
-    label: "Paraformer v2（经典基线）",
+    label: "paraformer-realtime-v2",
   },
+  {
+    id: ALIYUN_ASR_8K_MODEL,
+    label: `${ALIYUN_ASR_8K_MODEL}（中文）`,
+  },
+];
+
+const ALIYUN_FILE_ASR_MODELS = [
+  { id: "paraformer-v2", label: "Paraformer 文件转写" },
+  { id: "paraformer-8k-v2", label: "Paraformer 8 kHz（兼容旧配置）" },
 ];
 
 function generateDefaultMeetingTitle() {
@@ -232,13 +256,20 @@ function buildRuntimeConfigSnapshot(
   persisted: PersistedState,
   hotwordsStatus: MeetingRecord["hotwords"] | null | undefined,
 ): RuntimeConfigSnapshot {
+  const asrModel = selectedAsrModel(persisted);
+  let asrLang: string = persisted.asrLang || "zh_en";
+  if (persisted.asrProvider === "local") {
+    asrLang = asrModel === "zipformer-zh-14m" ? "zh" : "auto";
+  } else if (isAliyun8kAsr(persisted.asrProvider, asrModel)) {
+    asrLang = "zh";
+  }
   return {
     provider: persisted.llmProvider || "config.py 默认",
     model: persisted.llmModel || "供应商默认模型",
     asrProvider: persisted.asrProvider || "config.py 默认",
-    asrModel: persisted.asrModel,
-    asrLang: persisted.asrLang || "zh_en",
-    timeoutSeconds: 12,
+    asrModel,
+    asrLang,
+    timeoutSeconds: persisted.llmProvider === "gemini" ? 22 : 12,
     suggestionCount: persisted.suggestionCount,
     silenceSeconds: persisted.silenceSeconds,
     responseTone: persisted.responseTone || "direct",
@@ -273,10 +304,16 @@ const SCENE_META: Record<
 };
 
 /** 各供应商在设置页需要填写的凭证字段（键名与 config.py / 环境变量一致） */
-const ASR_CREDENTIAL_FIELDS: Record<
-  string,
-  Array<{ key: string; label: string; hint?: string }>
-> = {
+type CredentialField = { key: string; label: string; hint?: string; optional?: boolean };
+
+const ALIYUN_FILE_ASR_HOST_FIELD: CredentialField = {
+  key: "ALIYUN_ASR_FILE_HOST",
+  label: "会后转写 API Host（可选）",
+  hint: "可以填写百炼北京工作空间的专属域名，留空使用北京公共入口。",
+  optional: true,
+};
+
+const ASR_CREDENTIAL_FIELDS: Record<string, CredentialField[]> = {
   xfyun: [
     { key: "XFYUN_APP_ID", label: "App ID" },
     {
@@ -649,16 +686,16 @@ const Utterance = memo(function Utterance({
       <div className="utterance-body">
         {lines.map((line) => (
           <p
-            className={`utterance-text ${item.speakerId ? "actionable-line" : ""}`}
+            className={`utterance-text ${item.isFinal ? "actionable-line" : ""}`}
             key={line.id}
-            title={item.speakerId ? "点击：只改这一段的归属" : ""}
+            title={item.isFinal ? "点击调整归属或学习我的声纹" : ""}
             onClick={(event) => {
-              if (!item.speakerId) return;
+              if (!item.isFinal) return;
               const rect = (
                 event.currentTarget as HTMLElement
               ).getBoundingClientRect();
               onOpenSpeakerMenu(
-                item.speakerId,
+                item.speakerId ?? "",
                 line.id,
                 line.ids,
                 rect,
@@ -1955,7 +1992,9 @@ function MainApp() {
   const [recordingCue, setRecordingCue] = useState(false);
   const beginRecordingSent = useRef(false);
   const meetingStartRequestedRef = useRef(false);
+  const draftOpen = useRef(false);
   const preparedMeetingRef = useRef<{
+    signature: string;
     key: string;
     id: string;
     ready: boolean;
@@ -1992,6 +2031,9 @@ function MainApp() {
   const [activeMeetingTitle, setActiveMeetingTitle] = useState<string>("");
   const activeMeetingTitleRef = useRef<string>("");
   const lastIncrementalRecordRef = useRef<MeetingRecord | null>(null);
+  const pendingPostAsrRef = useRef<{ meetingId: string; model: string } | null>(null);
+  const postAsrStartedRef = useRef<string | null>(null);
+  const processingTranscriptsRef = useRef(new Set<string>());
   const incrementalDirtySinceRef = useRef<number | null>(null);
   const [meetingStartedAt, setMeetingStartedAt] = useState<number | null>(null);
   const [meetingEndedAt, setMeetingEndedAt] = useState<number | undefined>();
@@ -2303,6 +2345,46 @@ function MainApp() {
     [],
   );
 
+  const [liveLearning, setLiveLearning] = useState(false);
+  const liveSample = speakerMenu?.scope === "segment" && meetingStatus === "live" &&
+    persisted.meetingMode !== "online" && activeMeetingId
+    ? transcript.filter(t => t.isFinal && speakerMenu.segmentIds.includes(t.id) &&
+        t.audioStartMs != null && t.audioEndMs != null && t.audioEndMs - t.audioStartMs >= 3000)
+      .sort((a,b) => (b.audioEndMs! - b.audioStartMs!) - (a.audioEndMs! - a.audioStartMs!))[0]
+    : undefined;
+
+  async function learnLiveSample(item: TranscriptItem) {
+    const meetingId = activeMeetingId;
+    if (!meetingId || !window.meetingCopilot || liveLearning) return;
+    setSpeakerMenu(null);
+    const startMs = item.audioStartMs!;
+    const endMs = Math.min(startMs + 15000, item.audioEndMs!);
+    if (!window.confirm(`确认这段只有你在说话？
+「${item.text.slice(0, 70)}」
+取开头 ${((endMs-startMs)/1000).toFixed(1)} 秒保存在本机，启用本场和以后线下会议的声纹识别。可在设置中撤回最近一段。`)) return;
+    setLiveLearning(true);
+    notify("正在学习你的声音，录音继续");
+    try {
+      await window.meetingCopilot.enrollVoiceprint({ append: true, clip: { meetingId, startMs, endMs } });
+      setPersisted(current => ({ ...current, voiceprintEnabled: true }));
+      if (activeMeetingIdRef.current === meetingId) reassignUtterance(item.id, "me", "我");
+      notify("声纹已保存，正在更新本场识别");
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "学习失败，请换一段清晰的独白");
+    } finally { setLiveLearning(false); }
+  }
+
+  function sendSpeakerFeedback(ids: Set<string>, isMe: boolean) {
+    if (meetingStatus !== "live" || !activeMeetingId) return;
+    const utteranceIds = transcript
+      .filter((item) => item.isFinal && ids.has(item.id))
+      .map((item) => item.id);
+    if (utteranceIds.length) {
+      void window.meetingCopilot?.correctLiveSpeaker(activeMeetingId, utteranceIds, isMe)
+        .catch(() => undefined);
+    }
+  }
+
   /**
    * 把选中的发言拆出来，归给一个新建的说话人。
    *
@@ -2334,6 +2416,7 @@ function MainApp() {
           : item,
       ),
     );
+    sendSpeakerFeedback(idSet, false);
     notify(`已拆分为「${name}」，可再点名字重命名`);
   }
 
@@ -2369,6 +2452,7 @@ function MainApp() {
           : item,
       ),
     );
+    sendSpeakerFeedback(idSet, targetIsMe);
     notify(`已把这段改派给「${label}」`);
   }
 
@@ -2422,12 +2506,19 @@ function MainApp() {
     return { nextProjects, nextDocuments };
   }
 
-  // 切换项目时加载它挑选的可用资料
+  // 同项目刷新保留手动选择，只默认勾选新加入项目的资料。
+  const previousScope = useRef<{ project: string | null; ids: string[] }>({ project: null, ids: [] });
   useEffect(() => {
     const request = projectDocumentGate.current.begin(activeProjectId);
-    setProjectDocIds([]);
-    setSelectedDocIds([]);
+    const previous = previousScope.current;
+    const changed = previous.project !== activeProjectId;
+    if (changed) {
+      previousScope.current = { project: activeProjectId, ids: [] };
+      setProjectDocIds([]);
+      setSelectedDocIds([]);
+    }
     if (!window.meetingCopilot || !activeProjectId) {
+      setSelectedDocIds(current => current.filter(id => documents.some(doc => doc.id === id && doc.exists)));
       setProjectDocumentsLoading(false);
       return;
     }
@@ -2436,6 +2527,9 @@ function MainApp() {
       .getProjectDocuments(activeProjectId)
       .then((ids) => {
         if (!projectDocumentGate.current.isCurrent(request)) return;
+        const valid = documents.filter(doc => doc.exists && ids.includes(doc.id)).map(doc => doc.id);
+        setSelectedDocIds(current => valid.filter(id => changed || !previous.ids.includes(id) || current.includes(id)));
+        previousScope.current = { project: activeProjectId, ids: valid };
         setProjectDocIds(ids);
         setProjectDocumentsLoading(false);
       })
@@ -2582,31 +2676,28 @@ function MainApp() {
     })();
   }, []);
 
-  // 默认勾选规则：
-  //   选了项目 → 自动全选该项目的可用资料（项目就代表"这场会该用哪些料"）
-  //   没选项目 → 一份都不勾。全局知识库可能有几十份不相关文档，
-  //              默认全勾会把无关资料塞进检索，稀释建议质量。
-  // 用户可用「全选 / 全不选」快速切换。
-  useEffect(() => {
-    setSelectedDocIds(
-      activeProjectId
-        ? availableDocuments.filter((doc) => doc.exists).map((doc) => doc.id)
-        : [],
-    );
-  }, [availableDocuments, activeProjectId]);
+
 
   useEffect(() => {
     if (screen !== "prepare") return;
     if (!persisted.meetingTitle) {
       setPersisted((cur) => ({ ...cur, meetingTitle: generateDefaultMeetingTitle() }));
     }
-    // 500ms 防抖：会前预热会强杀并重拉 Bridge 进程，用户在"自定义应答
-    // 风格"输入框敲字或连勾文档时，绝不能每按一键就重拉一次 Python。
+    if (projectDocumentsLoading || deviceTestStatus === "testing") return;
+    const previous = preparedMeetingRef.current;
+    if (previous?.signature === preparationSignature()) {
+      setMeetingPreparationReady(previous.ready);
+      if (previous.ready) setWarmupLabel("点击开始后将直接开录");
+      return;
+    }
+    setMeetingPreparationReady(false);
+    setWarmupLabel("正在准备会议服务…");
     const timer = window.setTimeout(() => {
-      void runMeetingWarmup();
-    }, 500);
+      if (!meetingStartRequestedRef.current) void runMeetingWarmup();
+    }, previous ? 450 : 60);
     return () => window.clearTimeout(timer);
   }, [
+    deviceTestStatus,
     screen,
     activeProjectId,
     projectDocumentsLoading,
@@ -2621,6 +2712,7 @@ function MainApp() {
     persisted.llmModel,
     persisted.asrProvider,
     persisted.asrModel,
+    persisted.localAsrModel,
     persisted.asrLang,
     persisted.voiceprintEnabled,
     persisted.meThreshold,
@@ -2631,7 +2723,10 @@ function MainApp() {
   ]);
 
   useEffect(() => {
-    if (screen === "prepare" || meetingStartRequestedRef.current) return;
+    // 凭据、声纹或热词可能改变，普通导航则保留待命进程。
+    if (screen !== "settings" && screen !== "glossary") return;
+    ++warmupRequestIdRef.current;
+    if (meetingStartRequestedRef.current) return;
     const prepared = preparedMeetingRef.current;
     if (!prepared) return;
     preparedMeetingRef.current = null;
@@ -2710,6 +2805,7 @@ function MainApp() {
   useEffect(() => {
     if (!activeMeetingId || !meetingStartedAt) return;
     if (meetingStatus === "idle") return;
+    if (postAsrStartedRef.current === activeMeetingId) return;
     // 流式回答正在吐字时跳过：每来一个 delta 都触发一次全量 diff 太浪费，
     // 等 answer 完成事件更新 batches 后自然会再保存一次。
     // ⚠️ 会议已结束/出错时必须放行，否则最终状态（completed/error）
@@ -2835,6 +2931,12 @@ function MainApp() {
               ...current.filter((item) => item.id !== record.id),
             ].sort((a, b) => b.startedAt - a.startedAt);
           });
+          const pending = pendingPostAsrRef.current;
+          if (meetingStatus === "ended" && record.audioPath && pending?.meetingId === record.id) {
+            pendingPostAsrRef.current = null;
+            postAsrStartedRef.current = record.id;
+            void runDiarizeMeeting(record.id, record.title, { asrModel: pending.model });
+          }
         })
         .catch(() => notify("会议记录增量保存失败，将在下次变化时重试"));
     }, Math.min(250, maxDelayRemaining));
@@ -2857,6 +2959,7 @@ function MainApp() {
     persisted.llmModel,
     persisted.asrProvider,
     persisted.asrModel,
+    persisted.localAsrModel,
     persisted.asrLang,
     persisted.suggestionCount,
     persisted.silenceSeconds,
@@ -2885,6 +2988,7 @@ function MainApp() {
       } else if (event.type === "bridge_closed") {
         preparedMeetingRef.current = null;
         setMeetingPreparationReady(false);
+        setWarmupLabel("待命已结束，点击开始会议可重新连接");
       }
       return;
     }
@@ -2903,6 +3007,22 @@ function MainApp() {
         notify(
           `${parseErrors.length} 份知识文档未能解析：${name || "未知文档"}（${first.message || "无法解析"}）`,
         );
+      }
+      return;
+    }
+    if (event.type === "speaker_calibration") {
+      if (event.status === "applied") notify("已改派发言，并用于本场声纹校准");
+      if (event.status === "removed") notify("已改回「我」，并撤回这段声纹校准");
+      if (event.status === "skipped") {
+        const reasons: Record<string, string> = {
+          unaligned: "这段转写缺少可靠的录音时间",
+          no_speech: "这段还没有可用于校准的有效语音",
+          too_short: "这段有效语音太短",
+          inconsistent: "这段声音前后差异较大，可选一段同一人连续说的话",
+          audio_unavailable: "暂时无法读取这段录音",
+        };
+        const reason = reasons[String(event.reason)];
+        notify(`已改派发言。${reason || "所选语音暂未达到声纹校准条件"}`);
       }
       return;
     }
@@ -2976,6 +3096,12 @@ function MainApp() {
           { path?: string; seconds?: number | null; ok?: boolean; error?: string }
         >;
       };
+      if (activeMeetingId && audio.path && persisted.postMeetingAsrModel) {
+        pendingPostAsrRef.current = {
+          meetingId: activeMeetingId,
+          model: persisted.postMeetingAsrModel,
+        };
+      }
       setRecordedAudio((current) => ({
         path: String(audio.path || current?.path || ""),
         seconds: Number(audio.seconds ?? current?.seconds ?? 0),
@@ -3405,6 +3531,7 @@ function MainApp() {
       return;
     }
     try {
+      ++warmupRequestIdRef.current;
       const prepared = preparedMeetingRef.current;
       preparedMeetingRef.current = null;
       setMeetingPreparationReady(false);
@@ -3415,8 +3542,7 @@ function MainApp() {
       setDeviceTestStatus("success");
     } catch {
       setDeviceTestStatus("error");
-    } finally {
-      if (screen === "prepare") void runMeetingWarmup();
+
     }
   }
 
@@ -3430,6 +3556,9 @@ function MainApp() {
     meetingId: string,
     preparationKey?: string,
   ): MeetingStartOptions {
+    const asrModel = selectedAsrModel(persisted);
+    const usesLanguageSetting =
+      persisted.asrProvider !== "local" && !isAliyun8kAsr(persisted.asrProvider, asrModel);
     return {
       meetingId,
       preparationKey,
@@ -3444,8 +3573,8 @@ function MainApp() {
       provider: persisted.llmProvider,
       llmModel: persisted.llmModel,
       asrProvider: persisted.asrProvider,
-      asrModel: persisted.asrModel,
-      asrLang: persisted.asrLang || "zh_en",
+      asrModel,
+      asrLang: usesLanguageSetting ? persisted.asrLang || "zh_en" : undefined,
       voiceprint: persisted.voiceprintEnabled,
       meThreshold: persisted.meThreshold,
       silenceSeconds: persisted.silenceSeconds,
@@ -3455,21 +3584,30 @@ function MainApp() {
     };
   }
 
+  function preparationSignature() {
+    return JSON.stringify({
+      ...meetingBridgeOptions(""),
+      warmupElapsedMs: undefined,
+      documents: availableDocuments.filter(doc => doc.exists && selectedDocIds.includes(doc.id))
+        .map(({ id, name, path, size, modifiedAt }) => [id, name, path, size, modifiedAt]),
+    });
+  }
+
   async function runMeetingWarmup() {
+    if (meetingStartRequestedRef.current || projectDocumentsLoading || deviceTestStatus === "testing") return;
     const requestId = ++warmupRequestIdRef.current;
-    meetingStartRequestedRef.current = false;
     lastWarmupElapsedMsRef.current = undefined;
     setMeetingPreparationReady(false);
     const previous = preparedMeetingRef.current;
     preparedMeetingRef.current = null;
     if (previous && window.meetingCopilot?.discardMeetingPreparation) {
-      await window.meetingCopilot.discardMeetingPreparation(previous.key);
+      try {
+        await window.meetingCopilot.discardMeetingPreparation(previous.key);
+      } catch {
+        // prepare/start also discard stale processes by key.
+      }
     }
     if (requestId !== warmupRequestIdRef.current) return;
-    if (projectDocumentsLoading) {
-      setWarmupLabel("正在等待当前项目资料加载…");
-      return;
-    }
     if (!window.meetingCopilot?.warmupMeeting) {
       if (requestId === warmupRequestIdRef.current) {
         setWarmupLabel("桌面服务未连接，跳过预热");
@@ -3481,7 +3619,7 @@ function MainApp() {
       const result = await window.meetingCopilot.warmupMeeting({
         projectId: activeProjectId,
         asrProvider: persisted.asrProvider,
-        asrModel: persisted.asrModel,
+        asrModel: selectedAsrModel(persisted),
       });
       if (requestId !== warmupRequestIdRef.current) return;
       lastWarmupElapsedMsRef.current = Number.isFinite(Number(result?.elapsedMs))
@@ -3511,7 +3649,7 @@ function MainApp() {
       const id = `meeting-${createdAt}-${Math.random().toString(36).slice(2, 8)}`;
       const key = `prepare-${createdAt}-${Math.random().toString(36).slice(2, 10)}`;
       const options = meetingBridgeOptions(id, key);
-      const prepared = { key, id, ready: false, options };
+      const prepared = { key, id, ready: false, options, signature: preparationSignature() };
       preparedMeetingRef.current = prepared;
       const preparationResult = await window.meetingCopilot.prepareMeeting(options);
       if (
@@ -3528,6 +3666,7 @@ function MainApp() {
       }
     } catch (error) {
       if (requestId !== warmupRequestIdRef.current) return;
+      preparedMeetingRef.current = null;
       setWarmupLabel(
         `会前预热失败：${error instanceof Error ? error.message : String(error)}`,
       );
@@ -3544,7 +3683,13 @@ function MainApp() {
     setActiveMeetingTitle(currentTitle);
     activeMeetingTitleRef.current = currentTitle;
     // 优先激活会前已经初始化好的同一 Bridge；若准备失败则保留原有即时启动兜底。
-    const prepared = preparedMeetingRef.current;
+    if (meetingStartRequestedRef.current || deviceTestStatus === "testing") return;
+    ++warmupRequestIdRef.current;
+    draftOpen.current = false;
+    const candidate = preparedMeetingRef.current;
+    const prepared = candidate?.signature === preparationSignature() ? candidate : null;
+    preparedMeetingRef.current = null;
+    setMeetingPreparationReady(false);
     const createdAt = Date.now();
     const recordId = prepared?.id || `meeting-${createdAt}-${Math.random().toString(36).slice(2, 8)}`;
     const scopeDocuments = selectedMeetingDocuments();
@@ -3564,7 +3709,7 @@ function MainApp() {
     setSuggestionsPaused(false);
     setRecordedAudio(null);
     setRecordingCue(false);
-    beginRecordingSent.current = false;
+    beginRecordingSent.current = true; // meeting:start 直接授权采集，无需等模型 ready。
     setHotwordsStatus({
       status: "pending",
       count: 0,
@@ -3577,7 +3722,7 @@ function MainApp() {
     meetingFatalError.current = false;
     setAsrConnection(null);
     setMeetingStatus("starting");
-    setStatusMessage("正在准备麦克风、声纹与转写服务…");
+    setStatusMessage("正在打开音频设备…");
     if (!window.meetingCopilot) {
       setTimeout(() => {
         const liveAt = Date.now();
@@ -3810,18 +3955,15 @@ function MainApp() {
   async function runDiarizeMeeting(
     recordId: string,
     recordTitle: string,
-    opts: {
-      meThreshold?: number;
-      clusterThreshold?: number;
-      provider?: string;
-      model?: string;
-      cleanTranscript?: boolean;
-    },
+    opts: DiarizeOptions,
   ) {
     if (!window.meetingCopilot?.diarizeMeeting) {
       notify("当前环境不支持说话人分离");
       return;
     }
+    if (processingTranscriptsRef.current.has(recordId)) return;
+    processingTranscriptsRef.current.add(recordId);
+    const action = opts.asrModel ? "会后重新转写" : "会后整理";
     const taskKey = `diarize:${recordId}`;
     setBackgroundTasks((prev) => ({
       ...prev,
@@ -3831,11 +3973,11 @@ function MainApp() {
         targetId: recordId,
         title: recordTitle,
         status: "running",
-        message: "正在离线转写与分离说话人…",
+        message: `正在${action}…`,
         startedAt: Date.now(),
       },
     }));
-    notify(`已在后台开始为《${recordTitle || "会议"}》整理发言与分离说话人…`);
+    notify(`《${recordTitle || "会议"}》正在后台${action}`);
     try {
       const result = await window.meetingCopilot.diarizeMeeting(recordId, opts);
       if (!result.ok || !result.record) {
@@ -3848,7 +3990,7 @@ function MainApp() {
             message: errorMsg,
           },
         }));
-        notify(`《${recordTitle || "会议"}》说话人分离失败：${errorMsg}`);
+        notify(`《${recordTitle || "会议"}》${action}失败：${errorMsg}`);
         return;
       }
       setRecords((current) =>
@@ -3899,7 +4041,7 @@ function MainApp() {
           message: successMsg,
         },
       }));
-      notify(`《${recordTitle || "会议"}》说话人分离与文字整理完成！`);
+      notify(`《${recordTitle || "会议"}》${action}完成`);
     } catch (error) {
       const errorMsg =
         error instanceof Error ? error.message : "说话人分离失败";
@@ -3911,7 +4053,9 @@ function MainApp() {
           message: errorMsg,
         },
       }));
-      notify(`《${recordTitle || "会议"}》说话人分离失败：${errorMsg}`);
+      notify(`《${recordTitle || "会议"}》${action}失败：${errorMsg}`);
+    } finally {
+      processingTranscriptsRef.current.delete(recordId);
     }
   }
 
@@ -4080,8 +4224,15 @@ function MainApp() {
     ]);
   }, [meetingStatus]);
 
-  /** 所有“新建会议”入口都从这里进入，确保本场从不继承上场项目或文档勾选。 */
+  /** 本场草稿跨页面保留，开始过会议后才重置。 */
   function enterPrepare(mode?: "in_person" | "online") {
+    if (draftOpen.current) {
+      if (mode) setPersisted(current => ({ ...current, meetingMode: mode }));
+      setScreen("prepare");
+      return;
+    }
+    draftOpen.current = true;
+    meetingStartRequestedRef.current = false;
     setActiveMeetingId(null);
     activeMeetingIdRef.current = null;
     setActiveMeetingTitle("");
@@ -4314,6 +4465,7 @@ function MainApp() {
         )}
         {screen === "history-detail" && selectedRecord && (
           <HistoryDetailScreen
+            onVoiceLearned={() => setPersisted(current => ({ ...current, voiceprintEnabled: true }))}
             record={selectedRecord}
             onBack={() => setScreen("history")}
             onCopy={stableOnCopy}
@@ -4326,6 +4478,7 @@ function MainApp() {
             }}
             llmProvider={persisted.llmProvider}
             llmModel={persisted.llmModel}
+            postMeetingAsrModel={persisted.postMeetingAsrModel}
             backgroundTasks={backgroundTasks}
             onGenerateMinutes={runGenerateMinutes}
             onDiarizeMeeting={runDiarizeMeeting}
@@ -4456,6 +4609,12 @@ function MainApp() {
               )
             ) : (
               <>
+                {persisted.meetingMode !== "online" && meetingStatus === "live" && (
+                  <button disabled={!liveSample || liveLearning}
+                    onClick={() => liveSample && void learnLiveSample(liveSample)}>
+                    {liveLearning ? "正在学习…" : liveSample ? "这是我 · 学习声纹" : "需有准确时间的 3 秒以上原话"}
+                  </button>
+                )}
                 <div className="menu-label">只改这一段的归属</div>
                 {otherSpeakers(speakerMenu.speakerId).map((profile) => (
                   <button
@@ -4721,10 +4880,10 @@ function PrepareScreen({
       <div className="warmup-banner">
         <Radio size={16} />
         <div>
-          <strong>会前预热</strong>
+          <strong>{meetingPreparationReady ? "已就绪" : "可直接开始录音，转写将在后台连接"}</strong>
           <span>{warmupLabel}</span>
         </div>
-        <button type="button" className="button ghost small" onClick={onWarmup}>
+        <button type="button" className="button ghost small" disabled={deviceTestStatus === "testing"} onClick={onWarmup}>
           重新预热
         </button>
       </div>
@@ -4747,26 +4906,29 @@ function PrepareScreen({
               }
             />
           </label>
-          <label className="field">
-            <span>本场识别语种</span>
-            <select
-              value={persisted.asrLang || "zh_en"}
-              onChange={(event) =>
-                onChange({
-                  ...persisted,
-                  asrLang: event.target.value as "zh" | "en" | "zh_en",
-                })
-              }
-              title="中文为主的线下会议建议选中文；有完整英文句子时选中英混用"
-            >
-              <option value="zh">中文（中文会议推荐）</option>
-              <option value="en">英文</option>
-              <option value="zh_en">中英混用</option>
-            </select>
-            <small className="field-hint">
-              本场会议会使用该选择；KMS、ERP、Markdown 等专有名词仍交给热词词表处理。
-            </small>
-          </label>
+          {persisted.asrProvider !== "local" &&
+            !isAliyun8kAsr(persisted.asrProvider, persisted.asrModel) && (
+            <label className="field">
+              <span>本场识别语种</span>
+              <select
+                value={persisted.asrLang || "zh_en"}
+                onChange={(event) =>
+                  onChange({
+                    ...persisted,
+                    asrLang: event.target.value as "zh" | "en" | "zh_en",
+                  })
+                }
+                title="中文为主的线下会议建议选中文；有完整英文句子时选中英混用"
+              >
+                <option value="zh">中文（中文会议推荐）</option>
+                <option value="en">英文</option>
+                <option value="zh_en">中英混用</option>
+              </select>
+              <small className="field-hint">
+                本场会议会使用该选择；KMS、ERP、Markdown 等专有名词仍交给热词词表处理。
+              </small>
+            </label>
+          )}
         </div>
       </div>
       <div className="form-section scene-section">
@@ -5094,10 +5256,10 @@ function PrepareScreen({
             !persisted.meetingTitle.trim() ||
             devices.length === 0 ||
             projectDocumentsLoading ||
-            (Boolean(window.meetingCopilot?.prepareMeeting) && !meetingPreparationReady)
+            deviceTestStatus === "testing"
           }
         >
-          <Mic2 size={18} /> {meetingPreparationReady ? "开始会议" : "会前准备中…"}
+          <Mic2 size={18} /> 开始会议
         </button>
       </div>
     </div>
@@ -5278,7 +5440,7 @@ function MeetingScreen({
             <p>
               {recordingCue
                 ? "设备与模型已就绪。确认提示后将开始录音、转写与计时。"
-                : "正在加载知识库、声纹、专有名词并连接转写服务。此阶段不会记入会议时长，也不会作为录音零点。"}
+                : "正在打开音频设备。收到第一帧声音后开始计时，模型会在后台加载。"}
             </p>
             <div className="meeting-prepare-status">
               <span className={`pulse-dot ${recordingCue ? "ready" : ""}`} />
@@ -5552,7 +5714,7 @@ const SuggestionBatchGroup = memo(function SuggestionBatchGroup({
         <span className="batch-title">
           <strong>
             {batch.parseError
-              ? "本轮生成失败"
+              ? batch.suggestions.length ? "备用核实话术" : "本轮生成失败"
               : `${batch.suggestions.length} 条话术建议`}
           </strong>
           <small>
@@ -5571,7 +5733,11 @@ const SuggestionBatchGroup = memo(function SuggestionBatchGroup({
         <div className="batch-failure">
           <div className="batch-failure-head">
             <ShieldAlert size={15} />
-            <span>模型没有返回可用的建议，本轮已跳过。</span>
+            <span>
+              {batch.parseError.kind === "timeout" || batch.runtime?.errorKind === "timeout"
+                ? "模型响应超时。" : "模型未能生成可用建议。"}
+              {batch.suggestions.length > 0 ? "下方是本地备用话术。" : "本轮已跳过。"}
+            </span>
             {onRetry && (
               <button className="button ghost small" onClick={onRetry}>
                 重试
@@ -6659,6 +6825,7 @@ const MarkdownDocument = memo(function MarkdownDocument({
 });
 
 function HistoryDetailScreen({
+  onVoiceLearned,
   record,
   onBack,
   onCopy,
@@ -6668,10 +6835,12 @@ function HistoryDetailScreen({
   onPersist,
   llmProvider,
   llmModel,
+  postMeetingAsrModel,
   backgroundTasks,
   onGenerateMinutes,
   onDiarizeMeeting,
 }: {
+  onVoiceLearned: () => void;
   record: MeetingRecord;
   onBack: () => void;
   onCopy: (value: string) => void;
@@ -6682,25 +6851,24 @@ function HistoryDetailScreen({
   onPersist: (record: MeetingRecord) => void;
   llmProvider?: string;
   llmModel?: string;
+  postMeetingAsrModel?: string;
   backgroundTasks?: Record<string, BackgroundTaskInfo>;
   onGenerateMinutes: (recordId: string, recordTitle: string) => void;
   onDiarizeMeeting: (
     recordId: string,
     recordTitle: string,
-    opts: {
-      meThreshold?: number;
-      clusterThreshold?: number;
-      provider?: string;
-      model?: string;
-      cleanTranscript?: boolean;
-    },
+    opts: DiarizeOptions,
   ) => void;
 }) {
   const notesState = useMeetingNotes(record);
   const stats = meetingStats(record);
   const activeVersion =
     record.transcriptVersion === "offline" ? "offline" : "realtime";
-  const cleanupMeta = record.transcriptVersions?.[activeVersion]?.cleanup;
+  const selectedVersion = record.transcriptVersions?.[activeVersion];
+  const cleanupMeta = selectedVersion?.cleanup;
+  const isOnlineRecording = record.meetingMode === "online";
+  const missingTracks = isOnlineRecording &&
+    (!record.systemAudioPath || (Boolean(postMeetingAsrModel) && !record.micAudioPath));
   const audioFileName = record.audioPath
     ? record.audioPath.split(/[\\/]/).at(-1)
     : null;
@@ -7313,6 +7481,34 @@ function HistoryDetailScreen({
     return false;
   }
 
+  const [learningVoice, setLearningVoice] = useState(false);
+  const [learnedClips, setLearnedClips] = useState<string[]>([]);
+  const voiceItems = useMemo(() => new Map(record.transcript.map(item => [item.id, item])), [record.transcript]);
+  function voiceClip(ids: string[]) {
+    if (!record.audioPath || record.meetingMode === "online" || !window.meetingCopilot) return;
+    // Never splice separate utterances or trust estimated legacy playback times.
+    return ids.map(id => voiceItems.get(id)).filter((t): t is MeetingRecord["transcript"][number] =>
+      !!t && t.audioStartMs != null &&
+      t.audioEndMs != null && t.audioEndMs - t.audioStartMs >= 3000)
+      .sort((a,b) => (b.audioEndMs! - b.audioStartMs!) - (a.audioEndMs! - a.audioStartMs!))[0];
+  }
+  async function learnVoice(item: MeetingRecord["transcript"][number]) {
+    const startMs = item.audioStartMs!;
+    const endMs = Math.min(item.audioEndMs!, startMs + 15000);
+    if (!window.confirm(`确认这段只有你在说话？
+「${item.text.slice(0, 70)}」
+将截取开头 ${((endMs-startMs)/1000).toFixed(1)} 秒保存在本机，并启用线下声纹识别。可在设置 → 收音与声纹撤回最近一段。`)) return;
+    setLearningVoice(true);
+    try {
+      await window.meetingCopilot!.enrollVoiceprint({ append: true, clip: { meetingId: record.id, startMs, endMs } });
+      onVoiceLearned();
+      setLearnedClips(prev => [...prev, item.id]);
+      onNotify("已记住你的声音，下次线下会议会自动识别");
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "学习失败，请换一段清晰的原话");
+    } finally { setLearningVoice(false); }
+  }
+
   async function jumpToTranscriptLine(ids: string[]) {
     const ranges = ids
       .map((id) => playbackRangeById.get(id))
@@ -7351,6 +7547,7 @@ function HistoryDetailScreen({
       clusterThreshold: 0.6,
       provider: llmProvider,
       model: llmModel,
+      asrModel: postMeetingAsrModel,
       cleanTranscript: true,
     });
   }
@@ -7454,25 +7651,28 @@ function HistoryDetailScreen({
               onClick={() => void runOfflineDiarize()}
               disabled={
                 isDiarizing ||
+                record.status === "active" ||
                 !record.audioPath ||
-                (record.meetingMode === "online" && !record.systemAudioPath)
+                missingTracks
               }
               title={
                 !record.audioPath
                   ? "无录音不可用"
-                  : record.meetingMode === "online" && !record.systemAudioPath
-                    ? "历史线上记录只有混音，无法安全分离"
-                    : record.meetingMode === "online"
-                      ? "只对系统回环音轨分离远端说话人，麦克风固定为我"
-                      : "基于本场录音分离说话人，并整理明显错词、断句和口语重复"
+                  : missingTracks
+                    ? "线上录音缺少独立音轨"
+                    : postMeetingAsrModel
+                      ? "使用设置中的会后模型从录音重新识别"
+                      : isOnlineRecording
+                        ? "只对系统回环音轨分离远端说话人，麦克风固定为我"
+                        : "基于本场录音分离说话人，并整理明显错词、断句和口语重复"
               }
             >
               <Split size={15} />
               {isDiarizing
                 ? "会后处理中…"
-                : record.meetingMode === "online"
-                  ? "分离远端说话人"
-                  : "会后整理转写"}
+                : postMeetingAsrModel
+                  ? "重新转写录音"
+                  : isOnlineRecording ? "分离远端说话人" : "会后整理转写"}
             </button>
             <div className="export-actions">
               <button className="button secondary" onClick={() => onExport("md")}>
@@ -7620,10 +7820,11 @@ function HistoryDetailScreen({
                     className={activeVersion === "offline" ? "active" : ""}
                     onClick={() => switchTranscriptVersion("offline")}
                   >
-                    会后整理
+                    {record.transcriptVersions.offline.asrModel ? "会后转写" : "会后整理"}
                   </button>
                 )}
               </div>
+              {selectedVersion?.asrModel && <span>{selectedVersion.asrModel}</span>}
               {record.transcriptVersions?.[activeVersion]?.editedAt && (
                 <span className="transcript-edited-status">
                   <Check size={11} /> 正文已校对
@@ -7740,6 +7941,7 @@ function HistoryDetailScreen({
                         const lineIsLocated = line.ids.some((id) =>
                           locatedTranscriptIds.includes(id),
                         );
+                        const clip = voiceClip(line.ids);
                         const lineHasApproximateTime = line.ids.some(
                           (id) => playbackRangeById.get(id)?.approximate,
                         );
@@ -7901,6 +8103,12 @@ function HistoryDetailScreen({
                                 >
                                   <Pencil size={12} />
                                 </button>
+                                {clip && !lineHasApproximateTime && (
+                                  <button className="learn-voice" disabled={learningVoice || learnedClips.includes(clip.id)}
+                                    title="把这段原话作为我的本机声纹样本" onClick={() => void learnVoice(clip)}>
+                                    {learnedClips.includes(clip.id) ? "已学习" : "这是我"}
+                                  </button>
+                                )}
                               </>
                             )}
                           </div>
@@ -9655,10 +9863,11 @@ function SettingsScreen({
   onNotify,
 }: {
   persisted: PersistedState;
-  onChange: (state: PersistedState) => void;
+  onChange: React.Dispatch<React.SetStateAction<PersistedState>>;
   onNotify: (value: string) => void;
 }) {
   const bridge = window.meetingCopilot;
+  const [settingsTab, setSettingsTab] = useState("asr");
   const [status, setStatus] = useState<ServiceStatus | null>(null);
   const [llmTest, setLlmTest] = useState<LlmTestResult | null>(null);
   const [bench, setBench] = useState<BenchResult | null>(null);
@@ -9666,9 +9875,14 @@ function SettingsScreen({
   const [benching, setBenching] = useState(false);
   const [dataInfo, setDataInfo] = useState<DataInfo | null>(null);
   const [probing, setProbing] = useState(false);
+  const [modelQuery, setModelQuery] = useState("");
+  const [allModels, setAllModels] = useState(false);
   const [probe, setProbe] = useState<ProbeResult | null>(null);
   const [asrTesting, setAsrTesting] = useState(false);
   const [asrTest, setAsrTest] = useState<AsrTestResult | null>(null);
+  const [localModels, setLocalModels] = useState<LocalAsrModelStatus[]>([]);
+  const [localModelsError, setLocalModelsError] = useState(false);
+  const [localAction, setLocalAction] = useState<Record<string, boolean>>({});
   // 直接取 bridge 的返回类型，避免这里的内联类型和 types.ts 各写各的而脱节
   const [vpStatus, setVpStatus] = useState<Awaited<
     ReturnType<DesktopBridge["voiceprintStatus"]>
@@ -9680,6 +9894,7 @@ function SettingsScreen({
   const [savingSecrets, setSavingSecrets] = useState(false);
   const [importingSecrets, setImportingSecrets] = useState(false);
   const [asrCredOpen, setAsrCredOpen] = useState(false);
+  const [postAsrCredOpen, setPostAsrCredOpen] = useState(true);
   const [llmCredOpen, setLlmCredOpen] = useState(false);
   const [userToggledAsrCred, setUserToggledAsrCred] = useState(false);
   const [userToggledLlmCred, setUserToggledLlmCred] = useState(false);
@@ -9689,6 +9904,12 @@ function SettingsScreen({
   > | null>(null);
 
   const asrProvider = persisted.asrProvider || status?.asr.provider || "";
+  const localMode = asrProvider === "local";
+  const aliyunAsrModel = persisted.asrModel || status?.asr.model ||
+    "qwen-audio-3.0-asr-flash-streaming";
+  const aliyun8k = isAliyun8kAsr(asrProvider, aliyunAsrModel);
+  const cloudPostAsr = ALIYUN_FILE_ASR_MODELS.some(({ id }) => id === persisted.postMeetingAsrModel);
+  const localModelId = persisted.localAsrModel || DEFAULT_LOCAL_ASR_MODEL;
   const llmProvider = persisted.llmProvider || status?.llm.provider || "";
   // 只展示已达生产标准的供应商；旧配置若停在未验证的供应商上，
   // 仍把它保留在下拉里，用户能看见并主动切换走。
@@ -9700,24 +9921,33 @@ function SettingsScreen({
     xfyun: "讯飞 RTASR（标准版）",
     "xfyun-llm": "讯飞实时转写大模型",
     aliyun: "阿里云",
+    local: "本地转写",
     volcano: "火山引擎",
     tencent: "腾讯云",
     mimo: "小米 MiMo",
   };
-  const asrFields = ASR_CREDENTIAL_FIELDS[asrProvider] || [];
+  const asrFields = asrProvider === "aliyun" && cloudPostAsr
+    ? [...ASR_CREDENTIAL_FIELDS.aliyun, ALIYUN_FILE_ASR_HOST_FIELD]
+    : ASR_CREDENTIAL_FIELDS[asrProvider] || [];
+  const postAsrFields = [...ASR_CREDENTIAL_FIELDS.aliyun, ALIYUN_FILE_ASR_HOST_FIELD];
   const llmFields = LLM_CREDENTIAL_FIELDS[llmProvider] || [];
   const currentModel =
     persisted.llmModel ||
     llmOptions.find((p) => p.id === llmProvider)?.model ||
     "";
   const retrieval = status?.retrieval;
+  const models = probe?.provider === llmProvider ? probe?.results || [] : [];
+  const query = modelQuery.trim().toLowerCase();
+  const visibleModels = query ? models.filter(m => m.model.toLowerCase().includes(query))
+    : allModels ? models : meetingModels(models, llmProvider, currentModel);
 
   function fieldsReady(
-    fields: Array<{ key: string }>,
+    fields: Array<{ key: string; optional?: boolean }>,
   ): { ready: number; total: number; allOk: boolean } {
-    const total = fields.length;
+    const required = fields.filter((f) => !f.optional);
+    const total = required.length;
     if (!total) return { ready: 0, total: 0, allOk: true };
-    const ready = fields.filter(
+    const ready = required.filter(
       (f) => secrets?.fields?.[f.key]?.configured,
     ).length;
     // 大模型 ASR：App ID 可回退 XFYUN_APP_ID
@@ -9727,7 +9957,7 @@ function SettingsScreen({
       !secrets?.fields?.XFYUN_LLM_ASR_APP_ID?.configured &&
       secrets?.fields?.XFYUN_APP_ID?.configured
     ) {
-      const rest = fields.filter((f) => f.key !== "XFYUN_LLM_ASR_APP_ID");
+      const rest = required.filter((f) => f.key !== "XFYUN_LLM_ASR_APP_ID");
       ok =
         rest.every((f) => secrets?.fields?.[f.key]?.configured) &&
         Boolean(secrets?.fields?.XFYUN_APP_ID?.configured);
@@ -9736,6 +9966,9 @@ function SettingsScreen({
   }
 
   const asrCred = fieldsReady(asrFields);
+  const asrReady = localMode
+    ? localModels.some((model) => model.id === localModelId && model.installed)
+    : status?.asr.ok || asrCred.allOk;
   const llmCred = fieldsReady(llmFields);
 
   // 缺凭证时自动展开；用户手动折叠后不再抢控制
@@ -9766,6 +9999,49 @@ function SettingsScreen({
     setUserToggledAsrCred(false);
   }
 
+  useEffect(() => {
+    if (!bridge?.localAsrModels) return;
+    let disposed = false;
+    let loading = false;
+    const refresh = async () => {
+      if (loading) return;
+      loading = true;
+      try {
+        const models = await bridge.localAsrModels();
+        if (!disposed) {
+          setLocalModels((current) => JSON.stringify(current) === JSON.stringify(models) ? current : models);
+          setLocalModelsError(false);
+        }
+      } catch {
+        if (!disposed) setLocalModelsError(true);
+      } finally {
+        loading = false;
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 750);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [bridge]);
+
+  async function manageLocalModel(model: LocalAsrModelStatus, install: boolean) {
+    if (!bridge) return;
+    setLocalAction((current) => ({ ...current, [model.id]: true }));
+    setAsrTest(null);
+    try {
+      if (install) await bridge.installLocalAsrModel(model.id);
+      else await bridge.uninstallLocalAsrModel(model.id);
+      setLocalModels(await bridge.localAsrModels());
+      onNotify(install ? `已安装 ${model.label}` : `已卸载 ${model.label}`);
+    } catch (error) {
+      onNotify(error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': Error: /, "") : "模型维护失败");
+    } finally {
+      setLocalAction((current) => ({ ...current, [model.id]: false }));
+    }
+  }
+
   async function refreshVoiceprint() {
     if (!bridge?.voiceprintStatus) return;
     try {
@@ -9782,24 +10058,15 @@ function SettingsScreen({
     try {
       // 默认追加。多次短录（不同时间/状态）比一次长录更能覆盖音色变化
       await bridge.enrollVoiceprint({
-        seconds: 20,
+        seconds: 10,
         device: persisted.selectedDevice,
         append: true,
       });
       const next = await bridge.voiceprintStatus();
       setVpStatus(next);
       const n = next.sampleCount ?? 1;
-      setVpMsg(
-        n < 3
-          ? `已录 ${n} 段。建议再追加 ${3 - n} 段（不同时间/坐姿各录一次），认「我」会更稳。`
-          : `已录 ${n} 段，合计 ${next.totalSeconds ?? 0} 秒。样本量足够了。`,
-      );
-      onChange({
-        ...persisted,
-        voiceprintEnabled: true,
-        meThreshold: persisted.meThreshold ?? 0.65,
-        asrProvider: persisted.asrProvider || "aliyun",
-      });
+      setVpMsg(`已保存 ${n} 段，后续线下会议自动使用，无需重复录制。`);
+      onChange(current => ({ ...current, voiceprintEnabled: true }));
       onNotify(`声纹已追加第 ${n} 段`);
     } catch (error) {
       setVpMsg(error instanceof Error ? error.message : "声纹录制失败");
@@ -9838,6 +10105,7 @@ function SettingsScreen({
     }
   }
   function chooseLlm(provider: string) {
+    setCompareModel("");
     onChange({ ...persisted, llmProvider: provider, llmModel: undefined });
     setProbe(null);
     setLlmTest(null);
@@ -9846,8 +10114,11 @@ function SettingsScreen({
     setUserToggledLlmCred(false);
   }
   function chooseModel(model: string) {
+    setLlmTest(null);
+    setBench(null);
+    setCompareModel("");
     onChange({ ...persisted, llmModel: model });
-    setProbe(null);
+
     onNotify(`已选用 ${model}，下场会议生效`);
   }
 
@@ -9949,12 +10220,13 @@ function SettingsScreen({
   }
 
   function renderCredentials(
-    fields: Array<{ key: string; label: string; hint?: string }>,
+    fields: CredentialField[],
     open: boolean,
     setOpen: (v: boolean) => void,
     onUserToggle: () => void,
     cred: { ready: number; total: number; allOk: boolean },
     site?: ProviderConsole,
+    title = "API 凭证",
   ) {
     if (!fields.length) return null;
     return (
@@ -9969,7 +10241,7 @@ function SettingsScreen({
         >
           <span className="settings-cred-toggle-left">
             <ChevronDown size={14} className={open ? "rot" : ""} />
-            API 凭证
+            {title}
           </span>
           <span className={cred.allOk ? "ok-text" : "warn-text"}>
             {cred.allOk
@@ -9989,16 +10261,16 @@ function SettingsScreen({
                     <span>
                       {field.label}
                       <em className={st.ok ? "ok-text" : "warn-text"}>
-                        {st.text}
+                        {field.optional && !st.ok ? "使用默认值" : st.text}
                       </em>
                     </span>
                     <div className="inline-row">
                       <input
-                        type="password"
+                        type={field.optional ? "text" : "password"}
                         autoComplete="off"
                         spellCheck={false}
                         placeholder={
-                          st.ok ? "留空保留 · 输入则覆盖" : "粘贴密钥"
+                          st.ok ? "留空保留 · 输入则覆盖" : field.optional ? "dashscope.aliyuncs.com" : "粘贴密钥"
                         }
                         value={secretDrafts[field.key] ?? ""}
                         onChange={(event) =>
@@ -10057,6 +10329,8 @@ function SettingsScreen({
 
   async function runProbe() {
     if (!bridge) return;
+    setModelQuery("");
+    setAllModels(false);
     setProbing(true);
     setProbe(null);
     try {
@@ -10076,18 +10350,16 @@ function SettingsScreen({
       const result = await bridge.testAsr({
         asrProvider,
         asrModel:
-          asrProvider === "aliyun"
-            ? persisted.asrModel || "qwen-audio-3.0-asr-flash-streaming"
+          localMode ? localModelId : asrProvider === "aliyun"
+            ? aliyunAsrModel
             : undefined,
-        asrLang: persisted.asrLang || "zh_en",
+        asrLang: localMode || aliyun8k ? undefined : persisted.asrLang || "zh_en",
       });
       setAsrTest(result);
       if (result.ok) {
         onNotify(
           `语音转写「${asrProvider}」测试成功（耗时 ${result.elapsed ?? 0}s）`,
         );
-      } else {
-        onNotify(`语音转写测试失败：${result.message || "连接失败"}`);
       }
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : "测试失败";
@@ -10189,10 +10461,11 @@ function SettingsScreen({
       .serviceStatus({
         provider: persisted.llmProvider,
         asrProvider: persisted.asrProvider,
+        asrModel: selectedAsrModel(persisted),
       })
       .then(setStatus)
       .catch(() => onNotify("读取服务状态失败"));
-  }, [persisted.llmProvider, persisted.asrProvider]);
+  }, [persisted.llmProvider, persisted.asrProvider, persisted.asrModel, persisted.localAsrModel]);
 
   async function runTest() {
     if (!bridge) return;
@@ -10226,23 +10499,27 @@ function SettingsScreen({
     }
   }
 
+  const [compareModel, setCompareModel] = useState("");
+  const [benchProgress, setBenchProgress] = useState("");
   async function runBench(all: boolean) {
-    if (!bridge) return;
+    if (!bridge || benching) return;
+    const extra = models.find(m => m.ok && m.model === compareModel && m.model !== currentModel);
+    const queue = !all && extra ? [currentModel, extra.model] : [currentModel];
+    if (all && !window.confirm("将向每家已配置的供应商发送 4 组模拟会议，可能消耗较多额度并需要数分钟。继续吗？")) return;
     setBenching(true);
     setBench(null);
-    onNotify(
-      all
-        ? "正在对比各家供应商，约需一到两分钟…"
-        : `正在测 ${currentModel || llmProvider}…`,
-    );
     try {
-      setBench(
-        await bridge.benchmarkProviders(
-          all
-            ? { all: true }
-            : { provider: llmProvider, model: currentModel || undefined },
-        ),
-      );
+      const results: BenchResult["results"] = [];
+      for (const [index, model] of queue.entries()) {
+        setBenchProgress(all ? "对比供应商中…" : `测速中 ${index + 1}/${queue.length}`);
+        const report = await bridge.benchmarkProviders({
+          all, provider: llmProvider, model: model || undefined,
+          scene: persisted.scene, tone: persisted.responseTone,
+        });
+        results.push(...report.results);
+        if (!report.results.length) onNotify("没有可测试的模型，请检查模型和密钥");
+        setBench({ ...report, results: [...results] });
+      }
     } catch (error) {
       onNotify(error instanceof Error ? error.message : "测速失败");
     } finally {
@@ -10256,7 +10533,7 @@ function SettingsScreen({
         <div>
           <div className="eyebrow">本机配置</div>
           <h1>设置</h1>
-          <p>选择服务商、填写密钥、验证连通。密钥仅保存在本机。</p>
+          <p>密钥和声纹仅保存在本机。</p>
         </div>
         <button
           className="button ghost"
@@ -10269,33 +10546,18 @@ function SettingsScreen({
 
       <div className="settings-layout">
         <aside className="settings-index" aria-label="设置分组">
-          <span>信号链</span>
           {[
-            ["settings-asr", "实时转写"],
-            ["settings-dsp", "收音优化"],
-            ["settings-voiceprint", "说话人识别"],
-            ["settings-llm", "话术模型"],
-            ["settings-retrieval", "知识与触发"],
-            ["settings-data", "数据与隐私"],
-            ["settings-about", "版本与关于"],
-          ].map(([id, label], index) => (
-            <button
-              key={id}
-              onClick={() =>
-                document.getElementById(id)?.scrollIntoView({
-                  behavior: "smooth",
-                  block: "start",
-                })
-              }
-            >
-              <em>{String(index + 1).padStart(2, "0")}</em>
-              {label}
-            </button>
+            ["asr", "语音转写"], ["audio", "收音与声纹"],
+            ["llm", "生成模型"], ["tips", "话术偏好"],
+            ["data", "数据与隐私"], ["about", "关于"],
+          ].map(([id, label]) => (
+            <button key={id} aria-pressed={settingsTab === id}
+              onClick={() => setSettingsTab(id)}>{label}</button>
           ))}
-          <p>设置会自动保存；服务与模型调整从下一场会议开始生效。</p>
+          <p>自动保存，下一场会议生效。</p>
         </aside>
 
-        <div className="settings-stack">
+        <div className="settings-stack" data-tab={settingsTab}>
         {/* ── ASR ── */}
         <section className="settings-card" id="settings-asr">
           <header className="settings-card-head">
@@ -10303,14 +10565,8 @@ function SettingsScreen({
               <span className="settings-card-kicker">语音识别</span>
               <h2>实时转写</h2>
             </div>
-            <span
-              className={
-                status?.asr.ok || asrCred.allOk
-                  ? "verified-tag"
-                  : "missing-badge"
-              }
-            >
-              {status?.asr.ok || asrCred.allOk ? "就绪" : "待配置"}
+            <span className={asrReady ? "verified-tag" : "missing-badge"}>
+              {asrReady ? "就绪" : localMode ? "待安装" : "待配置"}
             </span>
           </header>
 
@@ -10333,21 +10589,18 @@ function SettingsScreen({
               <label className="field grow">
                 <span>转写模型</span>
                 <select
-                  value={
-                    persisted.asrModel ||
-                    status?.asr.model ||
-                    "qwen-audio-3.0-asr-flash-streaming"
-                  }
-                  onChange={(e) =>
+                  value={aliyunAsrModel}
+                  onChange={(e) => {
+                    setAsrTest(null);
                     onChange({
                       ...persisted,
                       asrModel: e.target.value,
-                    })
-                  }
+                    });
+                  }}
                   disabled={!bridge}
                   title="选择阿里云实时语音转写模型"
                 >
-                  {ALIYUN_ASR_MODELS.map((m) => (
+                  {ALIYUN_ASR_MODELS.filter(m => m.id !== ALIYUN_ASR_8K_MODEL || m.id === aliyunAsrModel).map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.label}
                     </option>
@@ -10355,43 +10608,142 @@ function SettingsScreen({
                 </select>
               </label>
             )}
-            <label className="field grow">
-              <span>识别语种</span>
-              <select
-                value={persisted.asrLang || "zh_en"}
-                onChange={(e) =>
-                  onChange({
-                    ...persisted,
-                    asrLang: e.target.value as "zh" | "en" | "zh_en",
-                  })
-                }
-                disabled={!bridge}
-                title="限制自动识语种，避免串出日文等"
-              >
-                <option value="zh">中文</option>
-                <option value="en">英文</option>
-                <option value="zh_en">中英混用</option>
-              </select>
-            </label>
+            {localMode && (
+              <label className="field grow">
+                <span>转写模型</span>
+                <select
+                  value={localModels.length ? localModelId : ""}
+                  onChange={(e) => {
+                    setAsrTest(null);
+                    onChange({ ...persisted, localAsrModel: e.target.value });
+                  }}
+                  disabled={!localModels.length}
+                >
+                  {!localModels.length && <option value="">正在读取模型</option>}
+                  {localModels.map((model) => (
+                    <option key={model.id} value={model.id}>{model.label}</option>
+                  ))}
+                </select>
+              </label>
+            )}
+            {!localMode && !aliyun8k && (
+              <label className="field grow">
+                <span>识别语种</span>
+                <select
+                  value={persisted.asrLang || "zh_en"}
+                  onChange={(e) =>
+                    onChange({
+                      ...persisted,
+                      asrLang: e.target.value as "zh" | "en" | "zh_en",
+                    })
+                  }
+                  disabled={!bridge}
+                  title="限制自动识语种，避免串出日文等"
+                >
+                  <option value="zh">中文</option>
+                  <option value="en">英文</option>
+                  <option value="zh_en">中英混用</option>
+                </select>
+              </label>
+            )}
             <div className="field settings-action-field">
-              <span>连通性</span>
+              <span>{localMode ? "本地推理" : "连通性"}</span>
               <div className="inline-row">
                 <button
                   className="button secondary small"
                   onClick={() => void runAsrTest()}
-                  disabled={asrTesting || !bridge}
+                  disabled={asrTesting || !bridge || (localMode && !asrReady)}
                 >
-                  {asrTesting ? "测试中…" : "测试连接"}
+                  {asrTesting ? "测试中…" : localMode ? "测试模型" : "测试连接"}
                 </button>
-                {asrTest && (
-                  <span className={asrTest.ok ? "ok-text" : "warn-text"}>
-                    {asrTest.ok
-                      ? `✓ ${asrTest.elapsed}s`
-                      : asrTest.message?.slice(0, 48)}
-                  </span>
+                {asrTest?.ok && (
+                  <span className="ok-text">✓ {asrTest.elapsed}s</span>
                 )}
               </div>
             </div>
+          </div>
+          {asrTest && !asrTest.ok && (
+            <p className="warn-text" role="status">{asrTest.message || "转写测试失败"}</p>
+          )}
+          <div className="local-asr-models">
+              <label className="field">
+                <span>会后转写模型</span>
+                <select
+                  value={persisted.postMeetingAsrModel || ""}
+                  onChange={(e) => onChange({ ...persisted, postMeetingAsrModel: e.target.value })}
+                  disabled={!bridge}
+                >
+                  <option value="">关闭自动重新转写</option>
+                  <optgroup label="阿里云录音文件转写">
+                    {ALIYUN_FILE_ASR_MODELS.filter(m => !m.id.includes("8k") || m.id === persisted.postMeetingAsrModel).map((model) => (
+                      <option key={model.id} value={model.id}>{model.label}</option>
+                    ))}
+                  </optgroup>
+                  {localModels.length > 0 && (
+                    <optgroup label="本地模型">
+                      {localModels.map((model) => (
+                        <option key={model.id} value={model.id}>
+                          {model.label}{model.installed ? "" : "（待安装）"}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
+                <small className="field-hint">
+                  {cloudPostAsr
+                    ? "会议结束后自动将录音上传到百炼临时存储。线上会议的麦克风和系统音轨分别转写，额度与计费以百炼为准。"
+                    : "可独立选择会后模型。转写完成后，可在历史详情切换实时版和会后版。"}
+                </small>
+              </label>
+              {cloudPostAsr && asrProvider !== "aliyun" && renderCredentials(
+                postAsrFields,
+                postAsrCredOpen,
+                setPostAsrCredOpen,
+                () => {},
+                fieldsReady(postAsrFields),
+                ASR_CONSOLE.aliyun,
+                "阿里云会后转写凭证",
+              )}
+              <p>本地模型可供实时转写和会后转写分别选用。</p>
+              {localModelsError && <p className="warn-text">无法读取本地模型状态</p>}
+              {localModels.map((model) => {
+                const busy = Boolean(model.action || localAction[model.id]);
+                return (
+                  <div className="local-asr-model" key={model.id}>
+                    <div>
+                      <strong>{model.label}</strong>
+                      <small>{model.description} · {formatBytes(model.sizeBytes)}</small>
+                      {model.action === "installing" && (
+                        <div className="local-asr-download" aria-live="off">
+                          <progress max={model.sizeBytes} value={model.downloadedBytes} aria-label={`${model.label} 安装进度`} />
+                          <small>{formatBytes(model.downloadedBytes)} / {formatBytes(model.sizeBytes)}</small>
+                        </div>
+                      )}
+                    </div>
+                    <div className="inline-row">
+                      {model.inUse && <small>使用中</small>}
+                      {model.installed || model.hasDownload ? (
+                        <button
+                          className="button secondary small"
+                          disabled={busy || model.inUse}
+                          onClick={() => void manageLocalModel(model, false)}
+                        >
+                          {model.action === "removing" ? "卸载中…" : "卸载"}
+                        </button>
+                      ) : null}
+                      {!model.installed && model.action !== "removing" && (
+                        <button
+                          className="button secondary small"
+                          disabled={busy || model.inUse}
+                          onClick={() => void manageLocalModel(model, true)}
+                        >
+                          {model.action === "installing" ? "安装中…" : model.hasDownload ? "继续安装" : "安装"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
           </div>
           {(() => {
             const glossary = ASR_GLOSSARY_SUPPORT[asrProvider] || {
@@ -10414,14 +10766,14 @@ function SettingsScreen({
               </p>
             );
           })()}
-          <details className="settings-explanation">
+          {!localMode && <details className="settings-explanation">
             <summary>识别语种如何映射到不同供应商？</summary>
             <p>
               默认中英混用。不设语种时部分模型会自动识别，实测可能串出日文等。
               映射关系：阿里 language_hints · 讯飞 lang · 火山 language · 腾讯引擎 ·
               MiMo asr_options.language（混说仅 auto）。
             </p>
-          </details>
+          </details>}
 
           {renderCredentials(
             asrFields,
@@ -10506,7 +10858,7 @@ function SettingsScreen({
         <section className="settings-card" id="settings-voiceprint">
           <header className="settings-card-head">
             <div>
-              <span className="settings-card-kicker">方案 A + D1</span>
+              <span className="settings-card-kicker">线下会议</span>
               <h2>本地声纹认「我」</h2>
             </div>
             <span className={vpStatus?.ok ? "verified-tag" : "missing-badge"}>
@@ -10516,8 +10868,8 @@ function SettingsScreen({
             </span>
           </header>
           <p className="muted" style={{ marginTop: 0 }}>
-            会中用 CAM++ 判断每句是不是你。建议使用相同的麦克风与降噪设置，
-            在不同时间或坐姿下累计录制至少 3 段。
+            线上会议按音源区分，麦克风是「我」，系统声音是「对方」，无需录声纹。
+            线下共用麦克风时，可录一次自己的声音，以后自动复用。
           </p>
           <div className="settings-row">
             <label className="field grow">
@@ -10536,28 +10888,21 @@ function SettingsScreen({
                 <option value="off">关闭</option>
               </select>
             </label>
-            <label className="field">
-              <span>阈值</span>
-              <input
-                type="number"
-                min={0.4}
-                max={0.85}
-                step={0.01}
-                value={persisted.meThreshold ?? 0.65}
-                onChange={(e) =>
-                  onChange({
-                    ...persisted,
-                    meThreshold: Number(e.target.value) || 0.65,
-                  })
-                }
-                disabled={!bridge}
-              />
-            </label>
           </div>
+          <details className="settings-explanation">
+            <summary>高级选项 · 识别灵敏度</summary>
+            <label className="field">
+              <span>匹配阈值 {Number(persisted.meThreshold ?? 0.65).toFixed(2)} · 经常把别人认成我时调高</span>
+              <input type="range" min={0.4} max={0.85} step={0.01}
+                value={persisted.meThreshold ?? 0.65}
+                onChange={e => onChange({ ...persisted, meThreshold: Number(e.target.value) })}
+                disabled={!bridge} />
+            </label>
+          </details>
           <div className="settings-primary-action">
             <div>
-              <strong>补充声纹样本</strong>
-              <span>每次录制 20 秒，并追加到现有样本。</span>
+              <strong>{vpStatus?.ok ? "已保存本机声纹" : "首次录制"}</strong>
+              <span>{vpStatus?.ok ? "换麦克风或经常认错时再补录。" : "使用开会时的麦克风，正常说话 10 秒。"}</span>
             </div>
             <button
               className="button primary"
@@ -10567,8 +10912,8 @@ function SettingsScreen({
               {vpBusy
                 ? "处理中…"
                 : vpStatus?.ok
-                  ? "再追加一段 20 秒"
-                  : "录制声纹 20 秒"}
+                  ? "补录 10 秒"
+                  : "录制 10 秒"}
             </button>
           </div>
           {vpStatus?.ok && (
@@ -10607,24 +10952,7 @@ function SettingsScreen({
               </div>
             </details>
           )}
-          {asrProvider !== "aliyun" && (
-          <div className="settings-recommendation">
-            <div>
-              <strong>推荐搭配：阿里云 ASR</strong>
-              <span>声纹链路当前以阿里云实时转写作为主要验证底座。</span>
-            </div>
-            <button
-              className="text-button"
-              onClick={() => {
-                onChange({ ...persisted, asrProvider: "aliyun" });
-                onNotify("已切换 ASR 为阿里云");
-              }}
-              disabled={!bridge}
-            >
-              切换为阿里云
-            </button>
-          </div>
-          )}
+
           {vpMsg && (
             <p className="muted" style={{ marginBottom: 0 }}>
               {vpMsg}
@@ -10679,6 +11007,9 @@ function SettingsScreen({
                   {probing ? "探测中…" : "探测可用模型"}
                 </button>
               </div>
+              {llmProvider === "gemini" && !/flash/i.test(currentModel) && (
+                <small className="field-hint">会中经常超时？可在模型目录中选择 Flash 或 Flash Lite，再用下方的建议测速对比。</small>
+              )}
             </label>
           </div>
 
@@ -10695,17 +11026,21 @@ function SettingsScreen({
             <div className="settings-model-picker">
               <header>
                 <div>
-                  <strong>{probe.source === "catalog" ? "供应商模型目录" : "选择可用模型"}</strong>
-                  <span>
-                    {probe.source === "catalog"
-                      ? "以下来自供应商当前返回的目录；当前模型已验证，其余模型可按需测试。"
-                      : "已完成最短请求验证；点击一行即可切换。"}
-                  </span>
+                  <strong>{query ? "搜索结果" : allModels ? "全部模型" : "会议常用模型"}</strong>
+                  <span>优先显示稳定的对话模型。可在下方测速区选择另一款模型对比。</span>
                 </div>
-                <small>{(probe.results || []).filter((item) => item.ok).length} 个模型</small>
+                <small>{visibleModels.length} / {models.length}</small>
               </header>
+              <div className="settings-row">
+                <label className="field grow"><input type="search" aria-label="搜索全部模型" placeholder="搜索全部模型名称"
+                  value={modelQuery} onChange={e => setModelQuery(e.target.value)} /></label>
+                <button className="button ghost small" onClick={() => { setModelQuery(""); setAllModels(!allModels); }}>
+                  {allModels ? "只看常用" : "全部模型"}
+                </button>
+              </div>
+              {models.length > 0 && !visibleModels.length && <p>没有匹配的模型，请调整搜索或查看全部。</p>}
               <div className="model-choice-list" role="radiogroup" aria-label="可用模型">
-                {(probe.results || []).map((result) => {
+                {visibleModels.map((result) => {
                   const selected = currentModel === result.model;
                   return (
                     <button
@@ -10722,7 +11057,7 @@ function SettingsScreen({
                           ? "当前不可用"
                           : result.verified
                             ? `已验证 ${result.elapsed}s`
-                            : "目录可用，未试跑"}
+                            : "未验证"}
                       </small>
                       <em>
                         {selected ? (
@@ -10781,29 +11116,28 @@ function SettingsScreen({
               {llmTest && (
                 <small
                   className={
-                    llmTest.ok && llmTest.verdict === "pass"
-                      ? "ok-text"
-                      : "warn-text"
+                    llmTest.ok ? "ok-text" : "warn-text"
                   }
                 >
                   {llmTest.ok
-                    ? `${
-                        llmTest.verdict === "pass"
-                          ? "8 秒目标达标"
-                          : llmTest.verdict === "warning"
-                            ? "可用但延迟偏高"
-                            : "高风险：超过 12 秒"
-                      } · ${llmTest.elapsed}s${
-                        " · 已返回"
-                      }`
+                    ? `连接正常 · ${llmTest.elapsed}s（仅验证连接）`
                     : llmTest.hint || llmTest.message?.slice(0, 48)}
                 </small>
               )}
             </section>
             <section>
               <div>
-                <strong>真实建议测速</strong>
-                <span>使用完整提示词和上下文，结果才可用于模型选型。</span>
+                <strong>会议建议测速</strong>
+                <span>每款 4 轮，使用约千字模拟对话、示例资料和当前场景，生成 3 条建议。消耗 API 额度，不发送会议记录或自定义提示词。</span>
+                {models.some(m => m.ok && m.model !== currentModel) && (
+                  <label className="field">
+                    <select aria-label="同供应商对比模型" disabled={benching} value={compareModel} onChange={e => setCompareModel(e.target.value)}>
+                      <option value="">仅测当前模型</option>
+                      {models.filter(m => m.ok && m.model !== currentModel).map(m =>
+                        <option key={m.model} value={m.model}>对比 {m.model}</option>)}
+                    </select>
+                  </label>
+                )}
               </div>
               <div className="settings-tool-actions">
                 <button
@@ -10812,7 +11146,7 @@ function SettingsScreen({
                   disabled={benching || !bridge}
                 >
                   <Gauge size={14} />
-                  {benching ? "测速中…" : "测当前模型"}
+                  {benching ? benchProgress : compareModel ? "对比两款模型" : "测当前模型"}
                 </button>
                 <button
                   className="text-button"
@@ -10833,49 +11167,24 @@ function SettingsScreen({
           {bench && (
             <div className="settings-panel">
               <div className="settings-panel-title">
-                {bench.scope === "all" ? "各家对比" : "当前模型测速"}
-                {bench.fastest && bench.scope === "all" && (
-                  <em>
-                    最快 {bench.fastest.label} · {bench.fastest.avg}s
-                  </em>
-                )}
+                {bench.scope === "all" ? "各家默认模型" : "会议模拟测速"}
               </div>
-              <div className="bench-table compact">
+              <div className="bench-table compact meeting-bench">
                 <div className="bench-row head">
-                  <span>供应商</span>
-                  <span>模型</span>
-                  <span>均值</span>
-                  <span>最慢</span>
+                  <span>模型</span><span>均值</span><span>最慢</span><span>超时率</span><span>通过</span><span>评分</span>
                 </div>
-                {bench.results.map((row) => (
-                  <div
-                    className={`bench-row ${
-                      row.ok &&
-                      row.max !== null &&
-                      row.max < bench.targetSeconds
-                        ? "good"
-                        : ""
-                    }`}
-                    key={row.provider}
-                  >
-                    <span>{row.label}</span>
-                    <span className="mono">{row.model}</span>
-                    <span className="mono">
-                      {row.ok ? `${row.avg}s` : "—"}
-                    </span>
-                    <span className="mono">
-                      {row.ok
-                        ? `${row.max}s`
-                        : row.error?.slice(0, 28) || "失败"}
-                    </span>
+                {bench.results.map(row => (
+                  <div className={`bench-row ${row.passed === row.samples && (row.max ?? Infinity) < bench.targetSeconds ? "good" : ""}`}
+                    key={row.provider + row.model}>
+                    <span>{row.label} · {row.model}</span>
+                    <span>{row.avg}s</span><span>{row.max}s</span>
+                    <span>{Math.round(row.timeouts / row.samples * 100)}%</span>
+                    <span>{row.passed}/{row.samples}</span><span>{row.score}/100</span>
                   </div>
                 ))}
               </div>
               <p className="bench-note">
-                看<strong>最慢一次</strong>；目标 &lt; {bench.targetSeconds}s。
-                {bench.scope === "current"
-                  ? " 这是当前选中模型的完整建议生成耗时。"
-                  : " 仅包含已配置密钥的供应商。"}
+                计时含重试和失败等待。按引用、可读性、承诺风险等规则评分，未生成记 0 分。自动评分不能替代人工核实。
               </p>
             </div>
           )}
@@ -10945,17 +11254,8 @@ function SettingsScreen({
                 </select>
               </label>
             </div>
-            {/*
-              这两项此前只存在于界面、从没传到桥接层，用户改了没有任何效果。
-              现在真的生效了，就得把"它到底控制什么"说清楚——
-              等待时间不等于这个值，前面还有转写送达延迟，后面还有 20 秒冷却。
-            */}
             <p className="hint-text trigger-hint">
-              等的是<strong>转写出现后</strong>的静默时长，不是你听到对方停下的那一刻——
-              转写本身还有几秒延迟。两批自动建议之间另有 20 秒冷却，
-              调小只让单批更快出现，不会让建议变多。
-              <br />
-              下一场会议开始时生效；等不及可随时点「现在给建议」。
+              从收到转写后开始计时。自动建议间隔至少 20 秒，可随时手动获取。
             </p>
           </section>
         </div>

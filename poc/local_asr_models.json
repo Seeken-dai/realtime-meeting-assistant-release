@@ -1,0 +1,30 @@
+[
+  {
+    "id": "qwen3-asr-0.6b-int8",
+    "label": "Qwen3-ASR 0.6B INT8",
+    "description": "多语种，按语音停顿输出整段文字",
+    "repo": "csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25",
+    "revision": "68818b2313fe77bd06f6a7c5068ff3ef59d02b8a",
+    "files": [
+      { "path": "conv_frontend.onnx", "size": 44148281, "sha256": "d22dc4423e0940e49884e903d2ea2f7e5567c14fc1aed97e4e26d6b8f208ef9e" },
+      { "path": "decoder.int8.onnx", "size": 755914231, "sha256": "4f6885be5959ae26af3089d38ee7972c5fafbeeb1cf8d5e76eab6d8b61ca5771" },
+      { "path": "encoder.int8.onnx", "size": 182491662, "sha256": "60748d3e6744a57c9c91e1b17424a6c2990567e8adceb0783940c03ed98fa9d9" },
+      { "path": "tokenizer/merges.txt", "size": 1671853, "sha256": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5" },
+      { "path": "tokenizer/tokenizer_config.json", "size": 12487, "sha256": "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c" },
+      { "path": "tokenizer/vocab.json", "size": 2776833, "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910" }
+    ]
+  },
+  {
+    "id": "zipformer-zh-14m",
+    "label": "Zipformer 14M INT8",
+    "description": "中文流式，讲话时显示草稿",
+    "repo": "csukuangfj/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23",
+    "revision": "204ad334e2e683fd295359930cc16fc0432a23ac",
+    "files": [
+      { "path": "decoder-epoch-99-avg-1.int8.onnx", "size": 1888682, "sha256": "22f123bb8cba9b38974b3df18a3f45e7081f4985ebb2e075d9f21f618c468bbf" },
+      { "path": "encoder-epoch-99-avg-1.int8.onnx", "size": 21621684, "sha256": "1c556ea57cec304e55ec4b72e52c1cc098bb01476ed7d90f3de939fe126487b1" },
+      { "path": "joiner-epoch-99-avg-1.int8.onnx", "size": 1795562, "sha256": "a7cf9d82757bdcf786059454495a9ca95e4bd7347f72473fc08d794475c36169" },
+      { "path": "tokens.txt", "size": 48697, "sha256": "8b294db9045d6e5f94647f4c1eec1af4da143a75053c399611444b378ff966ac" }
+    ]
+  }
+]

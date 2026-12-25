@@ -3,8 +3,8 @@
   G6 热词短会会后一键评分（读本机 SQLite，不上传音频）。
 
 .EXAMPLE
-  .\run-g6-hotword-check.ps1
-  .\run-g6-hotword-check.ps1 -MeetingId meeting-1785999571869-kfd2ll
+  .\scripts\run-g6-hotword-check.ps1
+  .\scripts\run-g6-hotword-check.ps1 -MeetingId meeting-1785999571869-kfd2ll
 #>
 [CmdletBinding()]
 param(
@@ -17,7 +17,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$projectRoot = Split-Path -Parent $PSScriptRoot
 $pocRoot = Join-Path $projectRoot "poc"
 $pythonPath = Join-Path $pocRoot ".venv\Scripts\python.exe"
 $scriptPath = Join-Path $pocRoot "eval_hotword_from_db.py"

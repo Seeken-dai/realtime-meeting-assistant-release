@@ -47,13 +47,13 @@
 
 ```powershell
 # 评最近一场（默认 ≥40 秒）
-.\run-g6-hotword-check.ps1
+.\scripts\run-g6-hotword-check.ps1
 
 # 指定会议
-.\run-g6-hotword-check.ps1 -MeetingId meeting-xxxxxxxx
+.\scripts\run-g6-hotword-check.ps1 -MeetingId meeting-xxxxxxxx
 
 # 最近 2 场短会合并判定（适合「第一场缺 ERP、第二场只补 ERP」）
-.\run-g6-hotword-check.ps1 -UnionLast 2
+.\scripts\run-g6-hotword-check.ps1 -UnionLast 2
 ```
 
 **通过：** 会中热词 `loaded`，且 `智造云 / ERP / MES / SSO` 在转写里各至少出现 1 次。  

@@ -246,6 +246,7 @@ export interface MeetingTranscriptVersion {
   transcript: TranscriptItem[];
   speakers: SpeakerProfile[];
   generatedAt: number;
+  asrModel?: string;
   /** 用户最后一次修改该版本正文的时间；用于判断既有纪要是否已过期。 */
   editedAt?: number;
   /** 会后可读性校对的可追溯结果；实时版本通常没有此字段。 */
@@ -355,6 +356,8 @@ export interface PersistedState {
   asrProvider?: string;
   /** UI 选择的 ASR 模型名（如阿里云下可选 qwen-audio / fun-asr 等） */
   asrModel?: string;
+  localAsrModel?: string;
+  postMeetingAsrModel?: string;
   /**
    * 识别语种：zh（中文）/ en（英文）/ zh_en（中英混用，默认）。
    * 限制自动识语种串出日文等；下场会议生效。
@@ -451,6 +454,11 @@ export interface BenchResult {
     label: string;
     model: string;
     ok: boolean;
+    score: number;
+    timeouts: number;
+    samples: number;
+    passed: number;
+    successes: number;
     avg: number | null;
     max: number | null;
     error: string | null;
@@ -486,6 +494,18 @@ export interface AsrTestResult {
   label?: string;
   elapsed?: number;
   message?: string;
+}
+
+export interface LocalAsrModelStatus {
+  id: string;
+  label: string;
+  description: string;
+  sizeBytes: number;
+  installed: boolean;
+  hasDownload: boolean;
+  action: "installing" | "removing" | null;
+  downloadedBytes: number;
+  inUse: boolean;
 }
 
 /** 本机数据占用情况（SET-4） */
@@ -599,6 +619,7 @@ export interface DesktopBridge {
   /** 手动索取一批建议，绕过自动建议的冷却/增量闸门 */
   suggestNow(): Promise<{ ok: boolean }>;
   setMeSpeaker(speakerId: string | null): Promise<{ ok: boolean }>;
+  correctLiveSpeaker(meetingId: string, utteranceIds: string[], isMe: boolean): Promise<{ ok: boolean }>;
   voiceprintStatus(): Promise<{
     ok: boolean;
     path?: string;
@@ -618,6 +639,7 @@ export interface DesktopBridge {
     totalSeconds?: number;
   }>;
   enrollVoiceprint(options?: {
+    clip?: { meetingId: string; startMs: number; endMs: number };
     seconds?: number;
     device?: number;
     /** 默认追加一段；传 false 表示清空重来 */
@@ -719,6 +741,7 @@ export interface DesktopBridge {
   diarizeMeeting(
     id: string,
     opts?: {
+      asrModel?: string;
       enrollWav?: string;
       voiceprint?: boolean;
       meThreshold?: number;
@@ -815,6 +838,7 @@ export interface DesktopBridge {
   serviceStatus(opts?: {
     provider?: string;
     asrProvider?: string;
+    asrModel?: string;
   }): Promise<ServiceStatus>;
   testLlm(
     opts?: string | { provider?: string; model?: string; scene?: MeetingScene },
@@ -823,7 +847,12 @@ export interface DesktopBridge {
   testAsr(
     opts?: string | { asrProvider?: string; asrLang?: string; asrModel?: string },
   ): Promise<AsrTestResult>;
+  localAsrModels(): Promise<LocalAsrModelStatus[]>;
+  installLocalAsrModel(id: string): Promise<void>;
+  uninstallLocalAsrModel(id: string): Promise<void>;
   benchmarkProviders(opts?: {
+    scene?: MeetingScene;
+    tone?: ResponseTone;
     all?: boolean;
     provider?: string;
     model?: string;

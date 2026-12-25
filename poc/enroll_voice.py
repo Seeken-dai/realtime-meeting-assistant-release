@@ -31,7 +31,7 @@ except ImportError:
         FRAME_MS = 40
 
 
-PROMPT = """请用【平时开会的音量和语速】连续说话 20 秒，中途不要停。
+PROMPT = """请用【平时开会的音量和语速】连续说话 {seconds:g} 秒，中途不要停。
 
 可以照着念（念不完会自动截断，不影响）：
 
@@ -56,7 +56,35 @@ def main():
     ap.add_argument("--seconds", type=float, default=20)
     ap.add_argument("--device", type=int, default=None)
     ap.add_argument("--status", action="store_true")
+    ap.add_argument("--clip")
+    ap.add_argument("--start-ms", type=float)
+    ap.add_argument("--end-ms", type=float)
     args = ap.parse_args()
+    if args.clip:
+        import tempfile
+        from speaker_me import enroll_from_wav
+        with wave.open(args.clip, "rb") as src:
+            sr = src.getframerate()
+            first = round(args.start_ms * sr / 1000)
+            last = round(args.end_ms * sr / 1000)
+            if (src.getnchannels(), src.getsampwidth(), sr) != (1, 2, 16000) or not (
+                    0 <= first < last <= src.getnframes() and 3 * sr <= last - first <= 15 * sr):
+                raise ValueError("无效的发言范围或录音格式")
+            src.setpos(first)
+            pcm = src.readframes(last - first)
+        samples = np.abs(np.frombuffer(pcm, dtype="<i2").astype(np.float32))
+        if samples.mean() < 100 or (samples >= 32500).mean() > 0.01:
+            raise ValueError("音量过低或削波严重")
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(args.out)) as folder:
+            temp = os.path.join(folder, "sample.wav")
+            with wave.open(temp, "wb") as out:
+                out.setparams((1, 2, sr, 0, "NONE", ""))
+                out.writeframes(pcm)
+            _, _, count = enroll_from_wav(temp)
+            if not count:
+                raise ValueError("没有有效人声")
+            os.replace(temp, args.out)
+        return
 
     if args.status:
         ok = os.path.isfile(args.out)
@@ -75,7 +103,7 @@ def main():
     if parent:
         os.makedirs(parent, exist_ok=True)
 
-    emit({"type": "enroll_status", "status": "starting", "prompt": PROMPT})
+    emit({"type": "enroll_status", "status": "starting", "prompt": PROMPT.format(seconds=args.seconds)})
     frames = []
     started = time.time()
     try:

@@ -31,6 +31,8 @@ contextBridge.exposeInMainWorld("meetingCopilot", {
   ask: (question) => ipcRenderer.invoke("meeting:ask", question),
   suggestNow: () => ipcRenderer.invoke("meeting:suggest-now"),
   setMeSpeaker: (speakerId) => ipcRenderer.invoke("meeting:set-me", speakerId),
+  correctLiveSpeaker: (meetingId, utteranceIds, isMe) =>
+    ipcRenderer.invoke("meeting:correct-live-speaker", meetingId, utteranceIds, isMe),
   voiceprintStatus: () => ipcRenderer.invoke("voiceprint:status"),
   enrollVoiceprint: (options) => ipcRenderer.invoke("voiceprint:enroll", options || {}),
   clearVoiceprint: () => ipcRenderer.invoke("voiceprint:clear"),
@@ -92,6 +94,9 @@ contextBridge.exposeInMainWorld("meetingCopilot", {
   testLlm: (options) => ipcRenderer.invoke("services:test-llm", options),
   probeLlm: (provider) => ipcRenderer.invoke("services:probe-llm", provider),
   testAsr: (opts) => ipcRenderer.invoke("services:test-asr", opts),
+  localAsrModels: () => ipcRenderer.invoke("services:local-asr-models"),
+  installLocalAsrModel: (id) => ipcRenderer.invoke("services:install-local-asr-model", id),
+  uninstallLocalAsrModel: (id) => ipcRenderer.invoke("services:uninstall-local-asr-model", id),
   benchmarkProviders: (opts) => ipcRenderer.invoke("services:bench", opts || {}),
   loadState: () => ipcRenderer.invoke("storage:load"),
   saveState: (state) => ipcRenderer.invoke("storage:save", state),

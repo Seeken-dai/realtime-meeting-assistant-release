@@ -20,7 +20,7 @@ const electron = require("electron");
 // Test harness failures go to stderr instead of Electron's native error popup.
 process.on("uncaughtException", (error) => { console.error(error); electron.app.exit(1); });
 electron.app.setPath("appData", ${JSON.stringify(root)});
-if (${JSON.stringify(archive)}) process.resourcesPath = ${JSON.stringify(archive ? path.dirname(archive) : "")};
+const packagedResources = ${JSON.stringify(archive ? path.dirname(archive) : "")};
 electron.dialog.showSaveDialog = async () => ({ canceled: false, filePath: ${JSON.stringify(path.join(root, "notes.md"))} });
 const store = require(${JSON.stringify(path.join(appCodeRoot, "electron/meeting-store.cjs"))});
 const originalSave = store.saveMeetingNotes;
@@ -34,7 +34,7 @@ const entry = new Module(filename, module);
 entry.filename = filename;
 entry.paths = Module._nodeModulePaths(path.dirname(filename));
 let source = fs.readFileSync(filename, "utf8").replaceAll("new BrowserWindow({", "new BrowserWindow({ show: false,");
-if (${JSON.stringify(archive)}) source = source.replaceAll("app.isPackaged", "true");
+if (${JSON.stringify(archive)}) source = source.replaceAll("app.isPackaged", "true").replaceAll("process.resourcesPath", JSON.stringify(packagedResources));
 entry._compile(source, filename);
 `);
 fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "notes-desktop-test", version: "0.1.8", main: "harness.cjs" }));

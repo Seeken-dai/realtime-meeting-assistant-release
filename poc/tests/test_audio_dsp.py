@@ -7,7 +7,30 @@ from __future__ import annotations
 import math
 import numpy as np
 
-from audio_dsp import HighPassFilter, AdaptiveGainControl, AudioPreprocessor
+from audio_dsp import HighPassFilter, AdaptiveGainControl, AudioPreprocessor, Pcm16Downsampler
+
+
+def test_downsampler_filters_and_preserves_stream_continuity():
+    t = np.arange(1600) / 16000
+    speech_band = (12000 * np.sin(2 * math.pi * 1000 * t)).astype("<i2").tobytes()
+    alias_band = (12000 * np.sin(2 * math.pi * 6000 * t)).astype("<i2").tobytes()
+    downsampler = Pcm16Downsampler()
+    expected = downsampler.process_pcm(speech_band)
+    assert len(expected) == len(speech_band) // 2
+
+    downsampler.reset()
+    edges = (0, 2, 640, 1282, len(speech_band))
+    streamed = b"".join(
+        downsampler.process_pcm(speech_band[start:end])
+        for start, end in zip(edges, edges[1:])
+    )
+    assert streamed == expected
+
+    downsampler.reset()
+    high = np.frombuffer(downsampler.process_pcm(alias_band), dtype="<i2")[64:]
+    low = np.frombuffer(expected, dtype="<i2")[64:]
+    assert np.linalg.norm(low) > 7000 * np.sqrt(low.size)
+    assert np.linalg.norm(high) < np.linalg.norm(low) / 30
 
 
 def test_hpf_dc_and_low_frequency_attenuation():
@@ -134,6 +157,7 @@ def test_audio_preprocessor_switches():
 
 
 if __name__ == "__main__":
+    test_downsampler_filters_and_preserves_stream_continuity()
     test_hpf_dc_and_low_frequency_attenuation()
     test_hpf_frame_continuity()
     test_agc_noise_floor_protection()

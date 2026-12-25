@@ -88,14 +88,20 @@ Write-Host "========================================"
 Write-Host "This suite is local-only: it does not call ASR/LLM services or use real meeting recordings."
 
 $pythonTests = @(
+    @{ Name = "Python / early capture"; Module = "tests.test_early_capture" },
+    @{ Name = "Python / clip enrollment"; Module = "tests.test_history_enroll" },
     @{ Name = "Python / transcript turn splitting"; Module = "tests.test_turn_split" },
     @{ Name = "Python / adaptive me-speaker threshold"; Module = "tests.test_adaptive_cut" },
     @{ Name = "Python / offline transcript alignment"; Module = "tests.test_align_transcript" },
+    @{ Name = "Python / post-meeting local ASR"; Module = "tests.test_post_meeting_asr" },
+    @{ Name = "Python / post-meeting Aliyun file ASR"; Module = "tests.test_aliyun_file_asr" },
     @{ Name = "Python / offline me-cluster decision"; Module = "tests.test_diarize_decision" },
     @{ Name = "Python / speaker regression metrics"; Module = "tests.test_eval_speaker_regression" },
     @{ Name = "Python / PCM recording clock"; Module = "tests.test_audio_clock" },
+    @{ Name = "Python / PCM filters and 8 kHz resampling"; Module = "tests.test_audio_dsp" },
     @{ Name = "Python / ASR backpressure recording isolation"; Module = "tests.test_asr_backpressure" },
     @{ Name = "Python / bridge timestamp mapping"; Module = "tests.test_bridge_timing" },
+    @{ Name = "Python / live speaker calibration"; Module = "tests.test_live_speaker_calibration" },
     @{ Name = "Python / meeting warmup and recording gate"; Module = "tests.test_meeting_startup" },
     @{ Name = "Python / anonymous startup stage timing"; Module = "tests.test_startup_timing" },
     @{ Name = "Python / voiceprint feature cache"; Module = "tests.test_voiceprint_cache" },
@@ -124,6 +130,8 @@ foreach ($test in $pythonTests) {
         -Arguments @("-m", $test.Module)
 }
 
+Invoke-RegressionStep -Name "Renderer / model shortlist" -WorkingDirectory $appRoot -FilePath (Get-Command node).Source -Arguments @("--experimental-strip-types", "tests/test-meeting-models.ts")
+
 Invoke-RegressionStep `
     -Name "SQLite / legacy migration and persistence" `
     -WorkingDirectory $appRoot `
@@ -147,6 +155,12 @@ Invoke-RegressionStep `
     -WorkingDirectory $appRoot `
     -FilePath $npmCommand.Source `
     -Arguments @("run", "test:startup")
+
+Invoke-RegressionStep `
+    -Name "Electron / local ASR model maintenance" `
+    -WorkingDirectory $appRoot `
+    -FilePath (Get-Command node).Source `
+    -Arguments @("tests/test-local-asr-models.cjs")
 
 Invoke-RegressionStep `
     -Name "Electron renderer / playback timeline" `

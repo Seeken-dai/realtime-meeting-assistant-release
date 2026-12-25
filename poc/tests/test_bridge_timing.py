@@ -1,3 +1,6 @@
+from pathlib import Path
+from types import SimpleNamespace
+
 import desktop_bridge
 from audio_clock import RecordingSampleClock
 
@@ -83,13 +86,14 @@ if asr_aliyun is not None:
 
         def __init__(self, **kwargs):
             self.kwargs = kwargs
+            self.frames = []
             type(self).instances.append(self)
 
         def start(self):
             pass
 
         def send_audio_frame(self, pcm):
-            pass
+            self.frames.append(pcm)
 
         def stop(self):
             pass
@@ -168,6 +172,80 @@ if asr_aliyun is not None:
         ali2.send(frame)  # 冷却期内：快速丢弃帧，绝不重试
         assert FailingRecognition.attempts == 1, "冷却期内发生了重连（风暴未消除）"
         ali2.stop()
+
+        # SDK 在工作线程返回额度错误，随后仍会回调 close。
+        asr_aliyun.Recognition = FakeRecognition
+        states.clear()
+        ali.start(lambda **kwargs: None)
+        session_count = len(FakeRecognition.instances)
+        blocked_session = FakeRecognition.instances[-1]
+        callback = blocked_session.kwargs["callback"]
+        callback.on_error(
+            SimpleNamespace(
+                code="AllocationQuota.FreeTierOnly",
+                message="The free quota has been exhausted",
+            )
+        )
+        callback.on_close()
+        callback.on_open()
+        for _ in range(3):
+            ali.send(frame)
+        assert states == ["failed"], states
+        assert not blocked_session.frames, "额度耗尽后仍在发送音频帧"
+        assert len(FakeRecognition.instances) == session_count, "额度耗尽后仍在重连"
+        ali.stop()
+
+        ali.start(lambda **kwargs: None)
+        FakeRecognition.instances[-1].kwargs["callback"].on_open()
+        assert states[-1] == "connected", "下一场会议必须重新尝试连接"
+        ali.stop()
+
+        class QuotaProbe(FakeRecognition):
+            def call(self, _audio_path):
+                return SimpleNamespace(
+                    status_code=44,
+                    code="AllocationQuota.FreeTierOnly",
+                    request_id="test-request-id",
+                    message="The free quota has been exhausted",
+                )
+
+        asr_aliyun.Recognition = QuotaProbe
+        diagnostic = asr_aliyun.AliyunASR(api_key="k", model="paraformer-realtime-v2")
+        try:
+            diagnostic.check_connection()
+        except RuntimeError as exc:
+            assert all(field in str(exc) for field in (
+                "paraformer-realtime-v2", "AllocationQuota.FreeTierOnly", "test-request-id",
+            )), exc
+        else:
+            raise AssertionError("quota rejection should fail the test connection")
+
+        class NarrowbandRecognition(FakeRecognition):
+            def call(self, audio_path):
+                assert Path(audio_path).read_bytes() == bytes(3200)
+                return SimpleNamespace(status_code=200)
+
+        asr_aliyun.Recognition = NarrowbandRecognition
+        narrowband = asr_aliyun.AliyunASR(
+            api_key="k",
+            sample_rate=16000,
+            model="paraformer-realtime-8k-v2",
+            language_hints=["en"],
+            vocabulary_id="test-vocabulary",
+        )
+        narrowband.check_connection()
+        probe = FakeRecognition.instances[-1]
+        assert probe.kwargs["model"] == "paraformer-realtime-8k-v2"
+        assert probe.kwargs["sample_rate"] == 8000
+        assert "language_hints" not in probe.kwargs
+        assert probe.kwargs["vocabulary_id"] == "test-vocabulary"
+
+        narrowband.start(lambda **kwargs: None)
+        live = FakeRecognition.instances[-1]
+        assert live.kwargs["sample_rate"] == 8000
+        narrowband.send(bytes(1280))  # 40 ms of 16 kHz PCM
+        assert live.frames == [bytes(640)]  # 40 ms of 8 kHz PCM
+        narrowband.stop()
     finally:
         asr_aliyun.Recognition = original_recognition
 

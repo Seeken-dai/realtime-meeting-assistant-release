@@ -7,6 +7,7 @@ PCM 采样数为真值，并记录“送给 ASR 的采样位置 → WAV 采样�
 
 from __future__ import annotations
 
+import math
 import threading
 from typing import List, Optional, Tuple
 
@@ -22,6 +23,7 @@ class RecordingSampleClock:
         self._recorded_frames = 0
         self._session_submitted_frames = 0
         self._accepting_audio = True
+        self._has_reconnected = False
         # (ASR会话开始帧, ASR会话结束帧, WAV开始帧)
         self._runs: List[Tuple[int, int, int]] = []
 
@@ -36,6 +38,7 @@ class RecordingSampleClock:
             self._session_submitted_frames = 0
             self._runs.clear()
             self._accepting_audio = True
+            self._has_reconnected = True
 
     def advance(
         self,
@@ -92,7 +95,7 @@ class RecordingSampleClock:
             value = float(session_ms)
         except (TypeError, ValueError):
             return None
-        if value < 0:
+        if not math.isfinite(value) or value < 0:
             return None
         target = int(round(value * self.sample_rate / 1000.0))
         with self._lock:
@@ -112,6 +115,25 @@ class RecordingSampleClock:
                     )
                 previous_recorded_end = recorded_start + (stream_end - stream_start)
             return self._frames_to_ms(previous_recorded_end)
+
+    def map_contiguous_range(self, start_ms: float, end_ms: float) -> Optional[Tuple[int, int]]:
+        """只映射一段完整保存在同一录音区间内的 ASR 音频。"""
+        start = round(start_ms * self.sample_rate / 1000.0)
+        end = round(end_ms * self.sample_rate / 1000.0)
+        if start >= end:
+            return None
+        with self._lock:
+            # 重连时发送线程可能还持有排队的旧帧，现有会话映射不足以安全选取声纹。
+            if not self._accepting_audio or self._has_reconnected:
+                return None
+            for stream_start, stream_end, recorded_start in self._runs:
+                if stream_start <= start and end <= stream_end:
+                    offset = recorded_start - stream_start
+                    return (
+                        self._frames_to_ms(start + offset),
+                        self._frames_to_ms(end + offset),
+                    )
+        return None
 
     @property
     def recorded_ms(self) -> int:

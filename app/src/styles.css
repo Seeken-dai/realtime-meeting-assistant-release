@@ -903,6 +903,16 @@ h2 { font-size: 17px; margin-bottom: 4px; letter-spacing: -.01em; }
   align-items: flex-end;
 }
 .settings-row .field.grow { min-width: 0; }
+.local-asr-models { margin: 12px 0; }
+.local-asr-models > p { margin: 0 0 8px; color: var(--graphite-2); font-size: 12px; }
+.local-asr-model {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+  gap: 10px; padding: 10px 0; border-top: 1px solid var(--rule-soft);
+}
+.local-asr-model strong, .local-asr-model small { display: block; }
+.local-asr-model small { color: var(--graphite-3); }
+.local-asr-download { margin-top: 5px; }
+.local-asr-download progress { width: min(24ch, 100%); accent-color: var(--cyan); }
 .settings-action-field { min-width: 0; }
 .settings-card > .muted {
   max-width: 74ch; margin-bottom: 10px;
@@ -1262,12 +1272,9 @@ h2 { font-size: 17px; margin-bottom: 4px; letter-spacing: -.01em; }
   word-break: break-word;
   line-height: 1.55;
 }
-/* 逐段改派：整行可点，但平时不显形，免得转写读起来像一堆按钮 */
+/* 逐段改派可点；会中气泡沿用自己的内边距和边框。 */
 .utterance-text.actionable-line {
   cursor: pointer;
-  border-radius: 5px;
-  margin: 0 -6px;
-  padding: 1px 6px;
   transition: background 0.12s;
 }
 .utterance-text.actionable-line:hover {
@@ -1280,6 +1287,9 @@ h2 { font-size: 17px; margin-bottom: 4px; letter-spacing: -.01em; }
   gap: 4px;
   position: relative;
 }
+.utterance-line-row.has-playback {
+  grid-template-columns: 22px minmax(0, 1fr) 26px 24px 52px;
+}
 .utterance-line-row.no-playback {
   grid-template-columns: minmax(0, 1fr) 26px 24px;
 }
@@ -1288,6 +1298,7 @@ h2 { font-size: 17px; margin-bottom: 4px; letter-spacing: -.01em; }
 }
 .utterance-line-row .utterance-text.actionable-line {
   margin: 0;
+  padding: 1px 6px;
   min-width: 0;
 }
 .transcript-edit-button {
@@ -1315,7 +1326,7 @@ h2 { font-size: 17px; margin-bottom: 4px; letter-spacing: -.01em; }
   color: var(--brass);
 }
 .transcript-correction-form {
-  grid-column: 2 / 5;
+  grid-column: 2 / -1;
   min-width: 0;
   padding: 7px;
   border: 1px solid color-mix(in srgb, var(--speaker-color, var(--cyan)) 48%, var(--rule));
@@ -3942,4 +3953,43 @@ h2 { font-size: 17px; margin-bottom: 4px; letter-spacing: -.01em; }
   .scene-picker-wrap, .meeting-mode-picker, .device-check, .online-mode-note, .document-check, .inline-error, .project-picker-wrap, .document-picker-wrap { grid-column: 1; }
   .scene-picker { grid-template-columns: 1fr; }
   .project-docs-head { flex-direction: column; align-items: flex-start; gap: 8px; }
+}
+
+/* Keep form state and in-progress service checks when switching categories. */
+.settings-stack:not([data-tab="asr"]) > #settings-asr,
+.settings-stack:not([data-tab="audio"]) > :is(#settings-dsp, #settings-voiceprint),
+.settings-stack:not([data-tab="llm"]) > #settings-llm,
+.settings-stack:not([data-tab="tips"]) > :is(#settings-retrieval, #settings-response-tone),
+.settings-stack:not([data-tab="data"]) > #settings-data,
+.settings-stack:not([data-tab="about"]) > #settings-about { display: none; }
+.settings-index button[aria-pressed="true"] {
+  background: var(--inset);
+  color: var(--graphite);
+  font-weight: 650;
+  box-shadow: inset 3px 0 currentColor;
+}
+.settings-page .settings-index { display: flex; gap: 5px; }
+.settings-page .settings-index button { padding: 0 14px; height: 38px; }
+.settings-page .settings-card { padding: 24px; border-radius: 12px; }
+.settings-page .settings-stack { gap: 18px; }
+@media (max-width: 1000px) {
+  .settings-page .settings-layout { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .settings-page .settings-index { position: static; flex-direction: row; flex-wrap: wrap; }
+  .settings-page .settings-index p { display: none; }
+  .settings-page .settings-card { padding: 16px; }
+}
+.learn-voice { opacity: 0; pointer-events: none; white-space: nowrap; background: var(--inset); color: var(--graphite-2); border: 0; border-radius: 5px; padding: 4px 7px; font-size: 12px; cursor: pointer; }
+.learn-voice:hover { color: var(--cyan); }
+.utterance-line-row:is(:hover, :focus-within) .learn-voice {
+  opacity: 1;
+  pointer-events: auto;
+}
+.utterance-line-row:is(:hover, :focus-within) .learn-voice:disabled { opacity: .65; }
+.model-choice-list { max-height: 360px; overflow: auto; }
+
+.meeting-bench { overflow-x: auto; }
+.bench-table.compact.meeting-bench .bench-row {
+  grid-template-columns: minmax(130px, 2fr) repeat(5, minmax(60px, 1fr));
+  min-width: 500px;
+  overflow-wrap: anywhere;
 }

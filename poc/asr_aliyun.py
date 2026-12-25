@@ -1,7 +1,7 @@
 """
 阿里云百炼（DashScope）实时语音识别适配器。
 
-模型：paraformer-realtime-v2（推荐）或 fun-asr-realtime（新一代）
+模型支持 paraformer-realtime-v2、paraformer-realtime-8k-v2 与 fun-asr-realtime 等。
 鉴权：API Key（SDK 内部处理）
 
 ✅ 已确认（官方文档 + 本项目实测）：
@@ -13,14 +13,22 @@
 官方：https://help.aliyun.com/zh/model-studio/real-time-speech-recognition-user-guide
 """
 
+import tempfile
 import threading
 import time
+from http import HTTPStatus
+from pathlib import Path
 
 import dashscope
 from dashscope.audio.asr import Recognition, RecognitionCallback, RecognitionResult
 
+from audio_dsp import Pcm16Downsampler
 from base import ASRBase
 from providers import DEFAULT_ALIYUN_ASR_MODEL
+
+_FREE_QUOTA_ERROR = "AllocationQuota.FreeTierOnly"
+_FREE_QUOTA_MESSAGE = "阿里云拒绝了本次免费额度调用。请在百炼控制台核对该模型的剩余额度和 API Key 所属业务空间。"
+_MODEL_8K = "paraformer-realtime-8k-v2"
 
 
 class _Callback(RecognitionCallback):
@@ -31,6 +39,8 @@ class _Callback(RecognitionCallback):
 
     def on_open(self):
         owner = self._owner
+        if owner._quota_exhausted:
+            return
         owner._connected = True
         owner._reconnect_attempts = 0
         owner._next_reconnect_at = 0.0
@@ -47,6 +57,8 @@ class _Callback(RecognitionCallback):
 
     def on_close(self):
         self._owner._connected = False
+        if self._owner._quota_exhausted:
+            return
         if self._owner._running:
             self._owner._needs_reconnect = True
             print("[阿里云] 连接已断开（将自动平滑重连）")
@@ -61,8 +73,12 @@ class _Callback(RecognitionCallback):
             or repr(result)
         )
         print(f"[阿里云] 错误: {msg}")
-        if self._owner._running:
-            self._owner._needs_reconnect = True
+        owner = self._owner
+        if owner._running:
+            if getattr(result, "code", None) == _FREE_QUOTA_ERROR:
+                owner._notify_state("failed", _FREE_QUOTA_MESSAGE, quota_exhausted=True)
+            else:
+                owner._needs_reconnect = True
 
     def on_event(self, result: RecognitionResult):
         sentence = result.get_sentence()
@@ -131,14 +147,20 @@ class AliyunASR(ASRBase):
         **_ignored,
     ):
         # **_ignored：兼容旧调用方传入的 diarization / speaker_count，静默丢弃
-        # language_hints：仅 paraformer-realtime-v2 等模型生效；不设则自动识语种，
-        # 实测易串出日文等。默认中英，评审会场景用 zh / en / zh_en 显式限定。
         # vocabulary_id：预编译热词列表 ID（专有名词库同步后传入）。
         dashscope.api_key = api_key
         self.sample_rate = sample_rate
         self.model = model or DEFAULT_ALIYUN_ASR_MODEL
+        self.output_sample_rate = 8000 if self.model == _MODEL_8K else sample_rate
+        self._downsampler = None
+        if self.model == _MODEL_8K and sample_rate != 8000:
+            if sample_rate != 16000:
+                raise ValueError("Paraformer 8 kHz 转写需要 8 kHz 或 16 kHz 单声道 PCM 输入")
+            self._downsampler = Pcm16Downsampler()
         self.name = f"阿里云 {self.model}"
-        self.language_hints = list(language_hints) if language_hints else ["zh", "en"]
+        self.language_hints = []
+        if self.model.startswith("paraformer") and self.model != _MODEL_8K:
+            self.language_hints = list(language_hints or ["zh", "en"])
         self.vocabulary_id = vocabulary_id or None
         self.debug = debug
         self._recognition = None
@@ -146,6 +168,7 @@ class AliyunASR(ASRBase):
         self._on_state = None
         self._running = False
         self._connected = False
+        self._quota_exhausted = False
         self._needs_reconnect = False
         self._reconnect_pending_open = False
         self._session_start_time = 0.0
@@ -156,27 +179,32 @@ class AliyunASR(ASRBase):
         # 最近一次 is_final 的时刻（软轮换判据）
         self._last_final_at = 0.0
         self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
 
     def set_state_callback(self, callback):
         """注册连接状态回调，用于向用户展示转写连接状态并重置时钟。"""
         self._on_state = callback
 
-    def _notify_state(self, state, message=""):
-        if self._on_state:
-            try:
-                self._on_state(state, message)
-            except Exception:
-                pass
+    def _notify_state(self, state, message="", *, quota_exhausted=False):
+        # SDK 的错误回调与发送线程可能同时上报状态，额度错误须保留到本场结束。
+        with self._state_lock:
+            if self._quota_exhausted:
+                return
+            self._quota_exhausted = quota_exhausted
+            if self._on_state:
+                try:
+                    self._on_state(state, message)
+                except Exception:
+                    pass
 
     def _build_recognition(self):
         kw = dict(
             model=self.model,
             format="pcm",
-            sample_rate=self.sample_rate,
+            sample_rate=self.output_sample_rate,
             callback=_Callback(self._on_result, owner=self, debug=self.debug),
         )
-        # language_hints 仅在 paraformer 系列生效，避免向 qwen-audio / fun-asr 传入不支持参数
-        if self.language_hints and self.model.startswith("paraformer"):
+        if self.language_hints:
             kw["language_hints"] = self.language_hints
         # 官方实时接口支持 vocabulary_id；部分 SDK 版本也认 phrase_id
         if self.vocabulary_id:
@@ -184,18 +212,41 @@ class AliyunASR(ASRBase):
             kw["phrase_id"] = self.vocabulary_id
         return Recognition(**kw)
 
+    def check_connection(self):
+        """等待服务端完成一次合成静音识别，检测鉴权和模型额度。"""
+        with tempfile.TemporaryDirectory() as directory:
+            pcm = Path(directory) / "silence.pcm"
+            pcm.write_bytes(bytes(self.output_sample_rate * 2 // 5))
+            result = self._build_recognition().call(str(pcm))
+        if result.status_code != HTTPStatus.OK:
+            reason = (
+                _FREE_QUOTA_MESSAGE if result.code == _FREE_QUOTA_ERROR
+                else result.message or "阿里云转写检测失败"
+            )
+            details = [self.model, result.code]
+            if result.request_id:
+                details.append(f"请求 ID {result.request_id}")
+            raise RuntimeError(f"{' · '.join(detail for detail in details if detail)}。{reason}")
+
     def start(self, on_result):
         with self._lock:
             self._on_result = on_result
             self._running = True
+            self._quota_exhausted = False
             self._needs_reconnect = False
             self._reconnect_pending_open = False
             self._reconnect_attempts = 0
             self._next_reconnect_at = 0.0
             self._last_final_at = 0.0
+            if self._downsampler is not None:
+                self._downsampler.reset()
             self._recognition = self._build_recognition()
             self._session_start_time = time.time()
-            self._recognition.start()
+            try:
+                self._recognition.start()
+            except Exception:
+                if not self._quota_exhausted:
+                    raise
 
     def _reconnect(self):
         old_rec = self._recognition
@@ -211,12 +262,16 @@ class AliyunASR(ASRBase):
         attempt = self._reconnect_attempts
         print("[阿里云] 正在重建 ASR 流式会话...")
         try:
+            if self._downsampler is not None:
+                self._downsampler.reset()
             self._recognition = self._build_recognition()
             self._session_start_time = time.time()
             self._last_final_at = 0.0
             self._needs_reconnect = False
             self._recognition.start()
         except Exception as exc:
+            if self._quota_exhausted:
+                return
             self._reconnect_attempts = attempt + 1
             self._next_reconnect_at = time.time() + min(
                 2.0 ** self._reconnect_attempts, self.MAX_RECONNECT_COOLDOWN
@@ -235,7 +290,7 @@ class AliyunASR(ASRBase):
 
     def send(self, pcm_bytes):
         with self._lock:
-            if not self._running:
+            if not self._running or self._quota_exhausted:
                 return
             now = time.time()
             if now < self._next_reconnect_at:
@@ -246,11 +301,14 @@ class AliyunASR(ASRBase):
             if self._needs_reconnect or session_age > self.MAX_SESSION_SECONDS:
                 self._reconnect()
 
-            if self._recognition is None:
+            if self._recognition is None or self._quota_exhausted:
                 return
 
             try:
-                self._recognition.send_audio_frame(pcm_bytes)
+                if self._downsampler is not None:
+                    pcm_bytes = self._downsampler.process_pcm(pcm_bytes)
+                if pcm_bytes:
+                    self._recognition.send_audio_frame(pcm_bytes)
             except Exception as exc:
                 print(f"[阿里云] 发送音频帧异常: {exc}")
                 self._needs_reconnect = True

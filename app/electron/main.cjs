@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, protocol, safeStorage } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, shell, protocol, safeStorage, net } = require("electron");
 const { spawn } = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs/promises");
@@ -48,7 +48,9 @@ const {
 const { recommendMeetingScene } = require("./meeting-scene.cjs");
 const { SettingsStore } = require("./settings-store.cjs");
 const { StartupRun, createJsonlWriter } = require("./startup-metrics.cjs");
-const { createMeetingAudioHandler } = require("./meeting-audio-protocol.cjs");
+const { allowedAudioPath, createMeetingAudioHandler } = require("./meeting-audio-protocol.cjs");
+const { LocalAsrModels } = require("./local-asr-models.cjs");
+const ALIYUN_FILE_ASR_MODELS = new Set(["paraformer-v2", "paraformer-8k-v2"]);
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -95,6 +97,7 @@ let bridgeStderr = "";
 let bridgeReportedFatalError = false;
 let bridgeReportedEnded = false;
 let recordWriteQueue = Promise.resolve();
+const postProcessingMeetings = new Set();
 let currentScopeFile;
 let currentHotwordsFile;
 let meetingWarmupCache = null;
@@ -235,6 +238,15 @@ const projectRoot = app.isPackaged
   ? path.join(process.resourcesPath, "runtime")
   : path.resolve(__dirname, "..", "..");
 const pocRoot = path.join(projectRoot, "poc");
+const localAsrModels = new LocalAsrModels(
+  path.join(stableUserDataPath, "local-asr-models"),
+  require(path.join(pocRoot, "local_asr_models.json")),
+  (url, options) => net.fetch(url, options),
+  (id) => Boolean(
+    (bridgeProcess && (bridgeProcess.localAsrModel === id || bridgeProcess.localAsrModel === undefined)) ||
+    [...backgroundChildProcesses].some((child) => child.localAsrModel === id),
+  ),
+);
 // 打包态优先用 package.ps1 组装的独立可移植运行时 poc/.python/python.exe；
 // 开发态回落到常规 .venv。不存在 python.exe 的 .venv 会被打包流程排除。
 const pythonPath = fsSync.existsSync(path.join(pocRoot, ".python", "python.exe"))
@@ -322,6 +334,7 @@ const KNOWN_SECRET_KEYS = [
   "XFYUN_LLM_ASR_KEY_ID",
   "XFYUN_LLM_ASR_KEY_SECRET",
   "ALIYUN_ASR_KEY",
+  "ALIYUN_ASR_FILE_HOST",
   "VOLC_APP_KEY",
   "VOLC_ACCESS_KEY",
   "TENCENT_APP_ID",
@@ -433,6 +446,7 @@ function pythonProcessEnv(options = {}) {
   if (options.includeSecrets === false) return env;
   const secrets = loadSecretsSync();
   for (const [key, value] of Object.entries(secrets)) {
+    if (options.secretKeys && !options.secretKeys.includes(key)) continue;
     if (value != null && String(value).trim() !== "") {
       env[key] = String(value);
     }
@@ -1357,6 +1371,9 @@ app.whenReady().then(() => {
   ) => {
     if (bridgeProcess) throw new Error("已有会议正在运行");
     if (enrollProcess) throw new Error("声纹录制正在进行，请先结束录制");
+    const localAsrModel = options.asrProvider === "local"
+      ? localAsrModels.requireReady(options.asrModel)
+      : options.asrProvider ? null : undefined;
     activeStartupRun = new StartupRun({
       initialStage: prepared ? "preparation_started" : "click_received",
       metadata: {
@@ -1542,6 +1559,7 @@ app.whenReady().then(() => {
       stdio: ["pipe", "pipe", "pipe"],
       env: pythonProcessEnv(),
     });
+    bridgeProcess.localAsrModel = localAsrModel;
     if (prepared) {
       preparedBridge = {
         key: String(preparationKey || ""),
@@ -1686,7 +1704,15 @@ app.whenReady().then(() => {
     }
   };
 
-  ipcMain.handle("meeting:prepare", async (_event, options = {}) => {
+  // A click may arrive while the standby child is still being spawned.
+  let lifecycle = Promise.resolve();
+  const serializeBridge = (handler) => (...args) => {
+    const result = lifecycle.then(() => handler(...args));
+    lifecycle = result.catch(() => {});
+    return result;
+  };
+
+  ipcMain.handle("meeting:prepare", serializeBridge(async (_event, options = {}) => {
     const preparationKey = String(options.preparationKey || "");
     if (!preparationKey || !options.meetingId) {
       return { ok: false, reason: "invalid-preparation" };
@@ -1710,9 +1736,9 @@ app.whenReady().then(() => {
       preparationKey,
     });
     return { ...result, reused: false, ready: false };
-  });
+  }));
 
-  ipcMain.handle("meeting:discard-preparation", async (_event, preparationKey) => {
+  ipcMain.handle("meeting:discard-preparation", serializeBridge(async (_event, preparationKey) => {
     if (
       !preparedBridge ||
       preparedBridge.activated ||
@@ -1722,9 +1748,9 @@ app.whenReady().then(() => {
     }
     const closed = await discardPreparedBridge();
     return { ok: closed, discarded: true };
-  });
+  }));
 
-  ipcMain.handle("meeting:start", async (_event, options = {}) => {
+  ipcMain.handle("meeting:start", serializeBridge(async (_event, options = {}) => {
     const preparationKey = String(options.preparationKey || "");
     if (bridgeProcess && preparedBridge && !preparedBridge.activated) {
       if (preparedBridge.key !== preparationKey) {
@@ -1743,11 +1769,14 @@ app.whenReady().then(() => {
           persistBridgeError(event);
           sendMeetingEvent({ ...event, replayed: true });
         }
+        bridgeProcess.stdin.write(JSON.stringify({ command: "begin_recording" }) + "\n");
         return { ok: true, reused: true, ready: preparedBridge.ready };
       }
     }
-    return launchMeetingBridge(options);
-  });
+    const result = await launchMeetingBridge(options);
+    if (result.ok) bridgeProcess.stdin.write(JSON.stringify({ command: "begin_recording" }) + "\n");
+    return result;
+  }));
 
   ipcMain.handle("meeting:stop", async () => {
     // ⚠️ 必须如实回报"没有在跑的会议"。此前无论如何都返回 ok，渲染进程便
@@ -1793,6 +1822,18 @@ app.whenReady().then(() => {
     return { ok: true };
   });
 
+  ipcMain.handle("meeting:correct-live-speaker", async (_event, meetingId, utteranceIds, isMe) => {
+    if (
+      !bridgeProcess?.stdin.writable || !meetingId || meetingId !== activeMeetingRecordId ||
+      typeof isMe !== "boolean" || !Array.isArray(utteranceIds) ||
+      !utteranceIds.length || !utteranceIds.every((id) => typeof id === "string" && /^live-\d+$/.test(id))
+    ) return { ok: false };
+    bridgeProcess.stdin.write(
+      `${JSON.stringify({ command: "correct_live_speaker", utteranceIds, isMe })}\n`,
+    );
+    return { ok: true };
+  });
+
   // ── 声纹注册（方案 D1）────────────────────────────────
   ipcMain.handle("voiceprint:status", async () => {
     const paths = enrollSamplePaths();
@@ -1830,8 +1871,21 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle("voiceprint:enroll", async (_event, options = {}) => {
-    if (bridgeProcess) throw new Error("请先结束当前会议再录制声纹");
+  ipcMain.handle("voiceprint:enroll", serializeBridge(async (_event, options = {}) => {
+    const clip = options.clip;
+    const liveChild = clip && activeMeetingRecordId && clip.meetingId === activeMeetingRecordId ? bridgeProcess : null;
+    let input;
+    if (clip) {
+      const { meetingId, startMs, endMs } = clip;
+      const record = loadMeetingRecord(meetingDatabasePath(), meetingId);
+      input = meetingRecordingPaths(meetingId).mixed;
+      if (!record?.audioPath || path.resolve(record.audioPath) !== path.resolve(input) ||
+          record.meetingMode === "online" || !Number.isFinite(startMs) || !Number.isFinite(endMs) ||
+          startMs < 0 || endMs - startMs < 3000 || endMs - startMs > 15000 || options.append === false)
+        throw new Error("请选择至少 3 秒、有准确时间的线下原话");
+      await discardPreparedBridge();
+    }
+    if (bridgeProcess && !liveChild) throw new Error("请先结束当前会议再录制声纹");
     if (deviceTestProcess) throw new Error("请先结束麦克风测试");
     if (enrollProcess) throw new Error("声纹录制正在进行，请勿重复录制");
     fsSync.mkdirSync(voiceprintDir(), { recursive: true });
@@ -1845,6 +1899,7 @@ app.whenReady().then(() => {
       : nextEnrollSamplePath();
     const seconds = Math.min(60, Math.max(10, Number(options.seconds) || 20));
     const args = [enrollVoicePath, "--out", outPath, "--seconds", String(seconds)];
+    if (clip) args.push("--clip", input, "--start-ms", String(clip.startMs), "--end-ms", String(clip.endMs));
     if (Number.isInteger(options.device)) {
       args.push("--device", String(options.device));
     }
@@ -1884,8 +1939,16 @@ app.whenReady().then(() => {
       child.on("close", (code) => {
         enrollProcess = undefined;
         if (code === 0) {
+          if (liveChild && bridgeProcess === liveChild && activeMeetingRecordId === clip.meetingId &&
+              liveChild.stdin.writable && !liveChild.killed) {
+            liveChild.stdin.write(JSON.stringify({ command: "reload_voiceprint", samples: enrollSamplePaths() }) + "\n");
+          }
           resolve({ ok: true, path: outPath });
         } else {
+          if (clip) {
+            reject(new Error("这段声音不足以注册，请换一段清晰、连续的独白"));
+            return;
+          }
           reject(
             new Error(
               stderr.trim() ||
@@ -1896,7 +1959,7 @@ app.whenReady().then(() => {
         }
       });
     });
-  });
+  }));
 
   ipcMain.handle("voiceprint:clear", async () => {
     try {
@@ -1922,16 +1985,17 @@ app.whenReady().then(() => {
   });
 
   // ── 服务诊断与测速（SET-1 / SET-5 / SET-7）──────────
-  function runServiceCheck(flags, timeoutMs) {
+  function runServiceCheck(flags, timeoutMs, localAsrModel = null) {
     const argv = Array.isArray(flags) ? flags : [flags];
     return new Promise((resolve, reject) => {
       const child = trackBackgroundChild(
         spawn(pythonPath, [serviceCheckPath, ...argv], {
           cwd: pocRoot,
           windowsHide: true,
-          env: pythonProcessEnv(),
+          env: pythonProcessEnv({ includeSecrets: !localAsrModel }),
         }),
       );
+      child.localAsrModel = localAsrModel;
       let stdout = "";
       let stderr = "";
       const timer = setTimeout(() => {
@@ -1963,6 +2027,7 @@ app.whenReady().then(() => {
     const argv = ["--status"];
     if (opts.provider) argv.push("--provider", String(opts.provider));
     if (opts.asrProvider) argv.push("--asr-provider", String(opts.asrProvider));
+    if (opts.asrModel) argv.push("--asr-model", String(opts.asrModel));
     return runServiceCheck(argv, 30_000);
   });
 
@@ -1995,12 +2060,17 @@ app.whenReady().then(() => {
     if (asrProvider) argv.push("--asr-provider", String(asrProvider));
     if (asrModel) argv.push("--asr-model", String(asrModel));
     if (asrLang) argv.push("--asr-lang", String(asrLang));
-    return runServiceCheck(argv, 40_000);
+    const localAsrModel = asrProvider === "local" ? localAsrModels.requireReady(asrModel) : null;
+    return runServiceCheck(argv, 40_000, localAsrModel);
   });
+
+  ipcMain.handle("services:local-asr-models", () => localAsrModels.list());
+  ipcMain.handle("services:install-local-asr-model", (_event, id) => localAsrModels.install(id));
+  ipcMain.handle("services:uninstall-local-asr-model", (_event, id) => localAsrModels.uninstall(id));
 
   // 测速：默认当前供应商；opts.all=true 时对比全部已配置家
   ipcMain.handle("services:bench", async (_event, opts = {}) => {
-    const argv = ["--bench"];
+    const argv = ["--bench", "--scene", opts.scene || "general", "--bench-tone", opts.tone || "direct"];
     if (opts && opts.all) {
       argv.push("--bench-all");
     } else {
@@ -2008,7 +2078,7 @@ app.whenReady().then(() => {
       if (opts?.model) argv.push("--llm-model", String(opts.model));
     }
     // 全量对比要跑多家，给足超时；单家短一些
-    return runServiceCheck(argv, opts?.all ? 300_000 : 90_000);
+    return runServiceCheck(argv, opts?.all ? 1_500_000 : 130_000);
   });
 
   // ── 项目 ──────────────────────────────────────────
@@ -2419,14 +2489,22 @@ app.whenReady().then(() => {
     }
   });
 
-  // 会后本地说话人分离（录音 + 可选声纹注册）
+  // 会后重新转写（可选）并在本机分离说话人。
   ipcMain.handle("records:diarize", async (_event, meetingId, opts = {}) => {
     const record = loadMeetingRecord(meetingDatabasePath(), meetingId);
     if (!record) return { ok: false, message: "找不到会议" };
+    if (record.status === "active") return { ok: false, message: "请先结束录音" };
+    if (postProcessingMeetings.has(meetingId)) return { ok: false, message: "这场会议正在处理" };
     if (!record.audioPath || !fsSync.existsSync(record.audioPath)) {
       return { ok: false, message: "本场没有可用录音，无法离线分离" };
     }
     const isOnline = record.meetingMode === "online";
+    const cloudAsr = ALIYUN_FILE_ASR_MODELS.has(opts.asrModel);
+    let asrModel = opts.asrModel || null;
+    if (asrModel && !cloudAsr) asrModel = localAsrModels.requireReady(asrModel);
+    if (asrModel && isOnline && (!record.micAudioPath || !fsSync.existsSync(record.micAudioPath))) {
+      return { ok: false, message: "本场缺少麦克风独立音轨，无法重新转写完整录音" };
+    }
     if (isOnline && (!record.systemAudioPath || !fsSync.existsSync(record.systemAudioPath))) {
       return {
         ok: false,
@@ -2434,11 +2512,19 @@ app.whenReady().then(() => {
           "本场线上会议只有历史混音，没有系统独立音轨；为避免把“我”重新猜错，已保留实时版，不执行破坏性会后分离。",
       };
     }
+    if (cloudAsr) {
+      const recordingsRoot = path.join(app.getPath("userData"), "recordings");
+      const tracks = isOnline ? [record.systemAudioPath, record.micAudioPath] : [record.audioPath];
+      if (tracks.some((track) => !allowedAudioPath(track, recordingsRoot))) {
+        return { ok: false, message: "录音路径不在应用录音目录内，无法上传做会后转写" };
+      }
+    }
     const tmpDir = fsSync.mkdtempSync(path.join(os.tmpdir(), "mc-diarize-"));
     const transcriptFile = path.join(tmpDir, "transcript.json");
     const outFile = path.join(tmpDir, "result.json");
     const cleanupInputFile = path.join(tmpDir, "cleanup-input.json");
     const cleanupOutFile = path.join(tmpDir, "cleanup-result.json");
+    postProcessingMeetings.add(meetingId);
     try {
       // 会后分离永远从“实时转写”版本重新生成，不能拿上一次离线结果继续分，
       // 否则用户来回切换几次后两个版本会互相污染。
@@ -2465,6 +2551,7 @@ app.whenReady().then(() => {
             )
           : Number(record.startedAt || 0);
       const args = [diarizeOfflinePath];
+      if (asrModel) args.push("--asr-model", asrModel);
       if (isOnline) {
         args.push(
           "--meeting-mode",
@@ -2515,15 +2602,18 @@ app.whenReady().then(() => {
       }
 
       const { code, stdout, stderr } = await new Promise((resolve) => {
-        // 会后分离是纯本地离线任务，不注入云端密钥。
+        const env = cloudAsr
+          ? pythonProcessEnv({ secretKeys: ["ALIYUN_ASR_KEY", "ALIYUN_API_KEY", "ALIYUN_ASR_FILE_HOST"] })
+          : pythonProcessEnv({ includeSecrets: false });
         const child = trackBackgroundChild(
           spawn(pythonPath, args, {
             cwd: pocRoot,
             windowsHide: true,
             stdio: ["ignore", "pipe", "pipe"],
-            env: pythonProcessEnv({ includeSecrets: false }),
+            env,
           }),
         );
+        if (!cloudAsr) child.localAsrModel = asrModel;
         let stdout = "";
         let stderr = "";
         child.stdout.on("data", (c) => {
@@ -2550,13 +2640,13 @@ app.whenReady().then(() => {
           .pop();
         if (line) result = JSON.parse(line);
       }
-      if (!result || !result.ok) {
+      if (!result?.ok || (asrModel && !result.transcript?.length)) {
         return {
           ok: false,
           message:
             (result && result.error) ||
             stderr.trim() ||
-            `分离失败（退出码 ${code}）`,
+            `会后处理未返回有效结果（退出码 ${code}）`,
         };
       }
 
@@ -2596,7 +2686,7 @@ app.whenReady().then(() => {
         model: null,
         reason: null,
       };
-      try {
+      if (!asrModel && opts.cleanTranscript !== false) try {
         const glossaryTerms = listGlossaryTermsForMeeting(
           meetingDatabasePath(),
           record.projectId || null,
@@ -2735,37 +2825,32 @@ app.whenReady().then(() => {
       }
 
       const databasePath = meetingDatabasePath();
-      const latestRecord = loadMeetingRecord(databasePath, meetingId) || record;
-      const updated = {
-        ...latestRecord,
-        transcript: readableTranscript,
-        speakers,
-        // realtime 保留为原始基线；会后默认展示分离 + 可读性校对版本。
-        transcriptVersion: "offline",
-        transcriptVersions: {
-          ...(latestRecord.transcriptVersions || record.transcriptVersions || {}),
-          realtime: realtimeVersion,
-          offline: {
-            transcript: readableTranscript,
-            speakers,
-            generatedAt: Date.now(),
-            cleanup: {
-              status: cleanupSummary.status,
-              changed: cleanupSummary.changed,
-              fallbackChunks: cleanupSummary.fallbackChunks,
-              chunks: cleanupSummary.chunks,
-              elapsedSec: cleanupSummary.elapsedSec,
-              provider: cleanupSummary.provider,
-              model: cleanupSummary.model,
-              reason: cleanupSummary.reason,
-            },
-          },
-        },
-      };
       // 与 records:save / 纪要生成共用同一写队列，避免并发整存覆盖。
       recordWriteQueue = recordWriteQueue
         .catch(() => undefined)
-        .then(() => saveMeetingRecord(databasePath, updated));
+        .then(() => {
+          const latest = loadMeetingRecord(databasePath, meetingId);
+          if (!latest) throw new Error("该会议已删除");
+          return saveMeetingRecord(databasePath, {
+            ...latest,
+            transcript: readableTranscript,
+            speakers,
+            transcriptVersion: "offline",
+            transcriptVersions: {
+              realtime: latest.transcriptVersions?.realtime || {
+                ...realtimeVersion,
+                transcript: latest.transcript,
+                speakers: latest.speakers || [],
+              },
+              offline: {
+                transcript: readableTranscript,
+                speakers,
+                generatedAt: Date.now(),
+                ...(asrModel ? { asrModel: cloudAsr ? asrModel : localAsrModels.model(asrModel).label } : { cleanup: cleanupSummary }),
+              },
+            },
+          });
+        });
       const saved = await recordWriteQueue;
       return {
         ok: true,
@@ -2799,6 +2884,7 @@ app.whenReady().then(() => {
     } catch (error) {
       return { ok: false, message: String(error.message || error) };
     } finally {
+      postProcessingMeetings.delete(meetingId);
       try {
         fsSync.rmSync(tmpDir, { recursive: true, force: true });
       } catch (_) {
@@ -3036,9 +3122,10 @@ app.whenReady().then(() => {
   ipcMain.on("notes:close-result", async (event, ok) => {
     if (event.sender !== mainWindow?.webContents || !notesClosePending) return;
     if (!ok) {
-      // 渲染层明确放弃保存：同样放行关闭，否则窗口会永远卡在"保存中"。
-      releaseNotesClose();
-      app.quit();
+      // 保存失败时取消这次关闭，保留编辑器供用户重试。
+      clearTimeout(notesCloseTimer);
+      notesCloseTimer = null;
+      notesClosePending = false;
       return;
     }
     try { await recordWriteQueue; }

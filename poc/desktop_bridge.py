@@ -413,7 +413,8 @@ def test_device(device_index, duration):
 class BridgeSession:
     def __init__(self, engine, me_label, me_detector=None, voiceprint_mode=False,
                  debounce_sec=DEBOUNCE_SEC, suggestion_count=3,
-                 audio_clock=None, scene="general", on_first_final=None):
+                 audio_clock=None, scene="general", on_first_final=None,
+                 voiceprint_audio_path=None):
         self.engine = engine
         self.scene = normalize_scene(scene)
         # 设置页「建议触发」两项：静默阈值与每次条数。
@@ -428,6 +429,8 @@ class BridgeSession:
         )
         self.me_detector = me_detector
         self.voiceprint_mode = bool(voiceprint_mode)
+        self.voiceprint_audio_path = voiceprint_audio_path
+        self._calibration_ranges = {}
         self._announced_cut = False   # 自适应门槛只提示一次
         self.transcript = []
         self._transcript_seq = 0
@@ -475,6 +478,49 @@ class BridgeSession:
         if sid == SPEAKER_ID_OTHER:
             return "对方"
         return f"说话人{speaker}"
+
+    def activate_voiceprint(self, replacement, processed_samples):
+        replacement.start_at_sample(processed_samples)
+        old = self.me_detector
+        self.me_detector = replacement
+        self.voiceprint_mode = True
+        self._announced_cut = False
+        self.set_me(SPEAKER_ID_ME)
+        emit("voiceprint_ready", enrollSegments=replacement.enroll_segments)
+        if old:
+            threading.Thread(target=old.close, daemon=True).start()
+
+    def correct_live_speaker(self, utterance_ids, is_me):
+        detector = self.me_detector
+        if not self.voiceprint_mode or detector is None or not detector.ready:
+            return
+        if not isinstance(utterance_ids, list) or not isinstance(is_me, bool):
+            return
+        selected = {item_id for item_id in utterance_ids if isinstance(item_id, str)}
+        with self._lock:
+            ranges = {}
+            for item in self.transcript:
+                if item["id"] in selected:
+                    item["speakerId"] = SPEAKER_ID_ME if is_me else SPEAKER_ID_OTHER
+                    item["speaker"] = "我" if is_me else "对方"
+                    ranges[item["id"]] = self._calibration_ranges.get(item["id"])
+        if not ranges:
+            return
+        if is_me:
+            removed = [detector.forget_other(item_id) for item_id in ranges]
+            if any(removed):
+                emit("speaker_calibration", status="removed")
+            return
+        outcomes = {
+            detector.remember_other(item_id, self.voiceprint_audio_path, *audio_range)
+            if audio_range and self.voiceprint_audio_path else "unaligned"
+            for item_id, audio_range in ranges.items()
+        }
+        if "applied" in outcomes:
+            emit("speaker_calibration", status="applied")
+        else:
+            reason = next(iter(outcomes)) if len(outcomes) == 1 else "multiple"
+            emit("speaker_calibration", status="skipped", reason=reason)
 
     def _split_final(self, text, begin_ms, end_ms, words):
         """把一条 final 按声纹时间轴切片。切不开返回 None。
@@ -531,6 +577,12 @@ class BridgeSession:
         # 新会议以实际写入 WAV 的采样数为唯一时间轴。供应商时间只作为
         # “当前 ASR 会话中的位置”，必须先映射，不能直接当播放器时间。
         active_clock = audio_clock or self.audio_clock
+        calibration_range = None
+        if (
+            is_final and self.voiceprint_mode and active_clock is not None
+            and _valid_audio_range(begin_ms, end_ms)
+        ):
+            calibration_range = active_clock.map_contiguous_range(float(begin_ms), float(end_ms))
         speaker_clock_key = str(speaker) if speaker is not None else "_unknown"
         if active_clock is not None:
             mapped_end = active_clock.map_ms(end_ms) if end_ms else None
@@ -577,7 +629,7 @@ class BridgeSession:
         splittable = False
         if self.voiceprint_mode and self.me_detector and self.me_detector.ready:
             if is_final:
-                sid, score = self.me_detector.label_at(end_ms)
+                sid, score = self.me_detector.label_at(end_ms, begin_ms)
                 speaker = sid
                 splittable = True
                 cut = self.me_detector.adaptive_cut
@@ -693,6 +745,11 @@ class BridgeSession:
                     continue
                 self._transcript_seq += 1
                 item_id = f"live-{self._transcript_seq}"
+                if calibration_range and _valid_audio_range(piece_start_ms, piece_end_ms):
+                    left = max(calibration_range[0], piece_start_ms)
+                    right = min(calibration_range[1], piece_end_ms)
+                    if left < right:
+                        self._calibration_ranges[item_id] = (left, right)
                 piece_name = self.speaker_name(piece_speaker)
                 piece_at = now_wall
                 if end_ms and piece_end_ms:
@@ -720,7 +777,7 @@ class BridgeSession:
                 if piece_name != "我":
                     # 只统计对方的发言量：闸门问的是"对方有没有说出新东西"
                     new_chars += len(piece_text)
-            if self._suggestions_paused or new_chars == 0:
+            if self.engine is None or self._suggestions_paused or new_chars == 0:
                 pass
             else:
                 self._new_chars += new_chars
@@ -873,7 +930,7 @@ class BridgeSession:
                     "retryable": (result.get("error") or {}).get("retryable"),
                     "attempts": (result.get("error") or {}).get("attempts"),
                     "timeoutSeconds": (result.get("error") or {}).get(
-                        "timeoutSeconds", 12.0
+                        "timeoutSeconds", getattr(self.engine, "live_suggestion_timeout", 12.0)
                     ),
                     "mergeCount": merge_count,
                     "contextChars": sum(len(str(item.get("text") or "")) for item in context),
@@ -896,6 +953,9 @@ class BridgeSession:
                     self._pending_merge_count = 0
 
     def suggest_now(self):
+        if self.engine is None:
+            emit("suggestion_status", status="skipped", message="本场未配置可用的 AI 建议模型")
+            return
         """用户手动要建议：绕过冷却与增量门槛，立刻生成。"""
         with self._lock:
             if self._pending_timer is not None:
@@ -919,6 +979,9 @@ class BridgeSession:
                 self._pending_timer = None
 
     def ask(self, question):
+        if self.engine is None:
+            emit("error", stage="answer", message="本场未配置可用的 AI 问答模型", fatal=False)
+            return
         # 同一时间只允许一条提问：防止连发两问时两条流式回答的
         # answer_delta token 在协议通道上交错混拼。
         with self._ask_lock:
@@ -987,7 +1050,13 @@ def command_loop(
             continue
         session = (session_holder or {}).get("session")
         if session is None:
-            # 等待 begin 期间仅处理 stop / begin
+            if command.get("command") == "set_controls":
+                if isinstance(command.get("recordingPaused"), bool):
+                    (recording_paused.set if command["recordingPaused"] else recording_paused.clear)()
+                if isinstance(command.get("suggestionsPaused"), bool):
+                    session_holder["suggestionsPaused"] = command["suggestionsPaused"]
+                emit("controls", recordingPaused=recording_paused.is_set(),
+                     suggestionsPaused=session_holder.get("suggestionsPaused", False))
             continue
         if command.get("command") == "set_controls":
             if isinstance(command.get("recordingPaused"), bool):
@@ -1002,10 +1071,17 @@ def command_loop(
                 recordingPaused=recording_paused.is_set(),
                 suggestionsPaused=session._suggestions_paused,
             )
+        if command.get("command") == "reload_voiceprint":
+            samples = command.get("samples")
+            if isinstance(samples, list) and samples and all(isinstance(p, str) for p in samples):
+                session_holder["reload_samples"] = samples
+            continue
         if command.get("command") == "suggest_now":
             session.suggest_now()
         if command.get("command") == "set_me":
             session.set_me(command.get("speakerId"))
+        if command.get("command") == "correct_live_speaker":
+            session.correct_live_speaker(command.get("utteranceIds"), command.get("isMe"))
         if command.get("command") == "ask" and command.get("question"):
             threading.Thread(
                 target=session.ask,
@@ -1077,6 +1153,125 @@ def classify_startup_error(component, error):
     return f"{component}_service"
 
 
+class LiveCapture:
+    """Write WAV independently of model startup. Only the ASR backlog is bounded."""
+    def __init__(self, source, begin, stop, paused, open_recorder, online, startup):
+        self.source, self.stop, self.paused = source, stop, paused
+        self.pending = queue.Queue(maxsize=max(1, 120000 // config.FRAME_MS))
+        self.frame_paused = False
+        self.reported = False
+        self.saved = None
+        self.error = None
+        self.done = threading.Event()
+        self.worker = threading.Thread(target=self._capture, args=(begin, open_recorder, online, startup), daemon=True)
+        self.worker.start()
+
+    def _capture(self, begin, open_recorder, online, startup):
+        recorder = None
+        try:
+            begin.wait()
+            if self.stop.is_set():
+                return
+            startup.mark("begin_command_received")
+            with self.source as stream:
+                startup.mark("audio_source_opened")
+                recorder = open_recorder()
+                first = True
+                overflow = False
+                for frame in stream.frames():
+                    if self.stop.is_set():
+                        break
+                    paused = self.paused.is_set()
+                    if not paused:
+                        mixed, mic, system = frame if online else (frame, None, None)
+                        if recorder:
+                            recorder.write_tracks(mixed=mixed, mic=mic, system=system)
+                        if first:
+                            if recorder:
+                                startup.mark("first_pcm_written")
+                            emit("status", stage="listening", message="正在录音")
+                            first = False
+                    if not overflow:
+                        try:
+                            self.pending.put_nowait((frame if not paused else self._silence(frame, online), paused))
+                        except queue.Full:
+                            overflow = True
+                            emit("error", stage="asr", message="转写积压超过两分钟，已保留录音，请会后转写", fatal=False)
+        except Exception as exc:
+            self.error = exc
+            self.stop.set()
+            emit("error", stage="audio", message=str(exc), fatal=True)
+        finally:
+            try:
+                if recorder:
+                    self.saved = recorder.close()
+            finally:
+                self.done.set()
+
+    @staticmethod
+    def _silence(frame, online):
+        return tuple(bytes(len(track)) for track in frame) if online else bytes(len(frame))
+
+    def frames(self):
+        while not self.stop.is_set():
+            try:
+                frame, self.frame_paused = self.pending.get(timeout=.1)
+                yield frame
+            except queue.Empty:
+                if self.done.is_set():
+                    break
+
+    def __getattr__(self, key):
+        return getattr(self.source, key)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def close(self):
+        self.stop.set()
+        self.worker.join(timeout=3)
+        return self.saved
+
+
+def _open_recorder(args, online_mode):
+    recorder = None
+    if args.audio_out:
+        try:
+            os.makedirs(os.path.dirname(args.audio_out), exist_ok=True)
+            track_paths = {"mixed": args.audio_out}
+            if online_mode:
+                if args.mic_audio_out:
+                    track_paths["mic"] = args.mic_audio_out
+                if args.system_audio_out:
+                    track_paths["system"] = args.system_audio_out
+            recorder = AudioRecorder(
+                args.audio_out,
+                config.SAMPLE_RATE,
+                config.CHANNELS,
+                track_paths=track_paths,
+            )
+            emit(
+                "recording_file",
+                path=args.audio_out,
+                tracks=recorder.status(),
+            )
+            for failure in recorder.failures:
+                emit(
+                    "error",
+                    stage="recording_file",
+                    channel=failure["name"],
+                    message=failure["error"],
+                )
+        except Exception as exc:
+            # 录音落盘失败不应中断会议：转写和建议才是核心价值。
+            # 但时间轴必须退回「无录音」口径，否则时钟会把没写盘的帧
+            # 算进录音时间，转写映射从此与真实文件错位。
+            emit("error", stage="recording_file", message=str(exc))
+    return recorder
+
 def run(args):
     startup = StartupTimeline(
         lambda stage, **details: emit(
@@ -1084,6 +1279,54 @@ def run(args):
         )
     )
     startup.mark("bridge_started")
+    begin, stop, paused = threading.Event(), threading.Event(), threading.Event()
+    holder = {}
+    threading.Thread(target=command_loop, args=(holder, stop, paused, begin), daemon=True).start()
+    capture = None
+    if not getattr(args, "wav_in", None):
+        online_mode = getattr(args, "meeting_mode", "in_person") == "online"
+        online = _load_online_stream() if online_mode else None
+        OnlineMeetingStream = online[0] if online else None
+        if online_mode:
+            if OnlineMeetingStream is None:
+                emit(
+                    "error",
+                    stage="system_audio",
+                    message="线上会议音频组件未安装，请重新安装项目依赖",
+                    fatal=True,
+                )
+                return
+            source = OnlineMeetingStream(
+                sample_rate=config.SAMPLE_RATE,
+                channels=config.CHANNELS,
+                frame_ms=config.FRAME_MS,
+                device=args.device,
+                enable_hpf=getattr(args, "audio_hpf", False),
+                enable_agc=getattr(args, "audio_agc", False),
+            )
+        else:
+            source = MicStream(
+                sample_rate=config.SAMPLE_RATE,
+                channels=config.CHANNELS,
+                frame_ms=config.FRAME_MS,
+                device=args.device,
+                enable_hpf=getattr(args, "audio_hpf", False),
+                enable_agc=getattr(args, "audio_agc", False),
+            )
+
+        capture = LiveCapture(source, begin, stop, paused, lambda: _open_recorder(args, online_mode), online_mode, startup)
+    try:
+        return _run_session(args, holder, stop, paused, begin, capture, startup)
+    finally:
+        stop.set()
+        begin.set()
+        if capture:
+            saved = capture.close()
+            if saved and not capture.reported:
+                emit("ended", transcriptCount=0, audio=saved)
+
+
+def _run_session(args, session_holder, stop_event, recording_paused, begin_event, capture, startup):
     emit("status", stage="initializing", message="正在加载知识库与模型配置")
     online_mode = getattr(args, "meeting_mode", "in_person") == "online"
     online_stream = _load_online_stream() if online_mode else None
@@ -1115,6 +1358,7 @@ def run(args):
         documentCount=len({c["source"] for c in kb.chunks}),
         chunkCount=len(kb.chunks),
     )
+    local_asr = (args.asr_provider or providers._cfg("ASR_PROVIDER", default="xfyun")) == "local"
     try:
         engine = providers.build_llm(
             kb,
@@ -1132,9 +1376,13 @@ def run(args):
             "error",
             stage=classify_startup_error("llm", exc),
             message=str(exc) or "建议模型配置不可用",
-            fatal=True,
+            fatal=not local_asr,
         )
-        return
+        if not local_asr:
+            return
+        engine = None
+    if getattr(engine, "provider", "") == "gemini":
+        engine.live_suggestion_timeout = 22.0
     startup.mark("llm_ready")
     try:
         # 专有名词库 → 仅阿里 Paraformer 实时会同步 vocabulary_id；
@@ -1381,8 +1629,11 @@ def run(args):
         audio_clock=audio_clock,
         scene=getattr(args, "scene", "general"),
         on_first_final=lambda: startup.mark("first_final"),
+        voiceprint_audio_path=args.audio_out,
     )
-    session_holder = {"session": session}
+    session_holder["session"] = session
+    if "suggestionsPaused" in session_holder:
+        session.set_suggestions_paused(session_holder["suggestionsPaused"])
     emit(
         "suggestion_config",
         silenceSeconds=session.debounce_sec,
@@ -1394,7 +1645,7 @@ def run(args):
         toneLabel=getattr(engine, "tone_label", "直率务实（产研内推）"),
         provider=getattr(engine, "provider", ""),
         model=getattr(engine, "model", ""),
-        timeoutSeconds=12,
+        timeoutSeconds=getattr(engine, "live_suggestion_timeout", 12),
         retryAttempts=2,
     )
     emit(
@@ -1407,21 +1658,11 @@ def run(args):
     if voiceprint_mode:
         # 固定立场：me；UI 仍可改名，但不需要再手动认领角色号
         emit("me_changed", speakerId=SPEAKER_ID_ME, source="voiceprint")
-    stop_event = threading.Event()
-    recording_paused = threading.Event()
-    begin_event = threading.Event()
-    # 准备阶段即可收 stop / begin_recording；session 命令在 session 建好后才处理
-    threading.Thread(
-        target=command_loop,
-        args=(session_holder, stop_event, recording_paused, begin_event),
-        daemon=True,
-    ).start()
-
     # 麦克风/ASR 在桌面端确认「正式开始」后再启动，避免准备期计入会议时间与录音轴。
     emit(
         "status",
         stage="ready",
-        message="设备与模型已就绪，等待正式开始录制",
+        message="模型已就绪" if begin_event.is_set() else "设备与模型已就绪，等待正式开始录制",
         model=getattr(engine, "label", ""),
     )
     startup.mark("ready")
@@ -1434,7 +1675,8 @@ def run(args):
         timeout_seconds=(None if getattr(args, "require_begin", False) else 120),
     ):
         startup.mark("cancelled")
-        emit("status", stage="cancelled", message="已在正式开录前取消")
+        if not capture or not capture.saved:
+            emit("status", stage="cancelled", message="已停止准备")
         # 会前取消：未创建任何录音文件，也无需收尾
         if me_detector is not None:
             try:
@@ -1443,51 +1685,18 @@ def run(args):
                 pass
         return
 
-    startup.mark("begin_command_received")
-
-    # 录音器必须在 ASR 会话和音频源之前打开（第一块真正写入 WAV 的 PCM
-    # 就是播放器 t=0），但已经晚于 begin 确认 —— 准备待命期磁盘上没有 .wav。
     recorder = None
-    if args.audio_out:
-        try:
-            os.makedirs(os.path.dirname(args.audio_out), exist_ok=True)
-            track_paths = {"mixed": args.audio_out}
-            if online_mode:
-                if args.mic_audio_out:
-                    track_paths["mic"] = args.mic_audio_out
-                if args.system_audio_out:
-                    track_paths["system"] = args.system_audio_out
-            recorder = AudioRecorder(
-                args.audio_out,
-                config.SAMPLE_RATE,
-                config.CHANNELS,
-                track_paths=track_paths,
-            )
-            emit(
-                "recording_file",
-                path=args.audio_out,
-                tracks=recorder.status(),
-            )
-            for failure in recorder.failures:
-                emit(
-                    "error",
-                    stage="recording_file",
-                    channel=failure["name"],
-                    message=failure["error"],
-                )
-        except Exception as exc:
-            # 录音落盘失败不应中断会议：转写和建议才是核心价值。
-            # 但时间轴必须退回「无录音」口径，否则时钟会把没写盘的帧
-            # 算进录音时间，转写映射从此与真实文件错位。
-            emit("error", stage="recording_file", message=str(exc))
-            audio_clock = None
-            channel_clocks = {}
+    if capture is None:
+        startup.mark("begin_command_received")
+        recorder = _open_recorder(args, online_mode)
+        if not recorder:
             session.audio_clock = None
+            channel_clocks = {}
 
     emit(
         "status",
         stage="connecting",
-        message="正在连接实时语音识别并开始录制",
+        message="正在连接实时转写",
         model=getattr(engine, "label", ""),
     )
     # 断网重连状态上报（PRD TRS-6）：录音不受影响，但必须让用户知道
@@ -1497,23 +1706,19 @@ def run(args):
         if is_aliyun:
             language_hints = list(getattr(asr_client, "language_hints", []) or [])
             model = str(getattr(asr_client, "model", "") or "")
-            sample_rate = int(getattr(asr_client, "sample_rate", 0) or 0)
-            # languageHints 只对 paraformer 系列生效（见 asr_aliyun._build_recognition）；
-            # 其它模型如 qwen-audio / fun-asr 传了也不读 —— 如实上报空列表，
-            # 不让界面显示一组"看起来在生效、实际被忽略"的语种限制。
-            hints_effective = language_hints if model.startswith("paraformer") else []
+            sample_rate = asr_client.output_sample_rate
             emit(
                 "status",
                 stage="asr_config",
                 provider="aliyun",
                 model=model,
-                languageHints=hints_effective,
+                languageHints=language_hints,
                 sampleRate=sample_rate,
                 vocabularyConfigured=bool(getattr(asr_client, "vocabulary_id", None)),
                 channel=channel,
                 message=(
                     f"阿里 ASR 实际启动参数：model={model}，"
-                    f"language_hints={hints_effective}，sample_rate={sample_rate}"
+                    f"language_hints={language_hints}，sample_rate={sample_rate}"
                 ),
             )
         if hasattr(asr_client, "set_state_callback"):
@@ -1625,7 +1830,7 @@ def run(args):
 
     emit(
         "status",
-        stage="listening",
+        stage="listening" if capture is None else "transcription_ready",
         message=(
             f"正在回放录音（{os.path.basename(args.wav_in)}）"
             if getattr(args, "wav_in", None)
@@ -1659,32 +1864,22 @@ def run(args):
                 at=time.time(),
             ),
         )
-    elif online_mode:
-        if OnlineMeetingStream is None:
-            emit(
-                "error",
-                stage="system_audio",
-                message="线上会议音频组件未安装，请重新安装项目依赖",
-                fatal=True,
-            )
-            return
-        source = OnlineMeetingStream(
-            sample_rate=config.SAMPLE_RATE,
-            channels=config.CHANNELS,
-            frame_ms=config.FRAME_MS,
-            device=args.device,
-            enable_hpf=getattr(args, "audio_hpf", False),
-            enable_agc=getattr(args, "audio_agc", False),
-        )
     else:
-        source = MicStream(
-            sample_rate=config.SAMPLE_RATE,
-            channels=config.CHANNELS,
-            frame_ms=config.FRAME_MS,
-            device=args.device,
-            enable_hpf=getattr(args, "audio_hpf", False),
-            enable_agc=getattr(args, "audio_agc", False),
-        )
+        source = capture
+    # Swap only between PCM frames, leaving capture and ASR running during loading.
+    voice_loader = None
+    processed_samples = 0
+    def load_voice(samples):
+        try:
+            detector = _load_me_identifier()(samples, threshold=me_threshold,
+                cache_dir=getattr(args, "voiceprint_cache_dir", None))
+            if not detector.ready:
+                detector.close()
+                raise RuntimeError("voiceprint unavailable")
+            session_holder["next_detector"] = detector
+        except Exception:
+            emit("status", stage="voiceprint", message="声纹已保存，本场加载失败，将在下次会议重试")
+
     emitted_audio_source_errors = set()
 
     def emit_audio_source_errors():
@@ -1705,7 +1900,8 @@ def run(args):
 
     try:
         with source as mic:
-            startup.mark("audio_source_opened")
+            if capture is None:
+                startup.mark("audio_source_opened")
             if online_mode:
                 emit(
                     "system_audio_ready",
@@ -1721,7 +1917,7 @@ def run(args):
                     system_pcm = None
                 if stop_event.is_set():
                     break
-                if recording_paused.is_set():
+                if (capture.frame_paused if capture else recording_paused.is_set()):
                     if throttle.should_emit(0):
                         emit("audio_level", level=0)
                     # 保持实时 ASR 连接存活，但绝不发送暂停期间的真实音频。
@@ -1761,6 +1957,16 @@ def run(args):
                     startup.mark("first_pcm_written")
                 # 声纹和 ASR 回调都消费录音轴时间，所以先登记/喂入本地数据，
                 # 再发送给可能同步触发回调的供应商 SDK。
+                if not online_mode and (voice_loader is None or not voice_loader.is_alive()):
+                    replacement = session_holder.pop("next_detector", None)
+                    if replacement is not None:
+                        session.activate_voiceprint(replacement, processed_samples)
+                        me_detector = replacement
+                    samples = session_holder.pop("reload_samples", None)
+                    if samples:
+                        voice_loader = threading.Thread(target=load_voice, args=(samples,), daemon=True)
+                        voice_loader.start()
+                processed_samples += len(pcm) // 2
                 if me_detector is not None and me_detector.ready:
                     me_detector.feed_pcm(pcm)
                 if online_mode:
@@ -1821,6 +2027,11 @@ def run(args):
             except Exception:
                 audio_source_status = None
         stop_event.set()
+        if voice_loader:
+            voice_loader.join(timeout=1)
+            pending = session_holder.pop("next_detector", None)
+            if pending:
+                pending.close()
         asr_delivery = {
             sender.channel: sender.close()
             for sender in asr_senders.values()
@@ -1850,7 +2061,9 @@ def run(args):
                     message=str(exc),
                 )
         try:
-            saved = recorder.close() if recorder is not None else None
+            if capture:
+                capture.reported = True
+            saved = capture.close() if capture else (recorder.close() if recorder is not None else None)
         except Exception as exc:
             saved = None
             emit("error", stage="recording_file", message=str(exc))
