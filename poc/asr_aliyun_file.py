@@ -11,9 +11,12 @@ from uuid import uuid4
 import httpx
 
 from audio_dsp import Pcm16Downsampler
-from providers import _cfg
+from providers import _cfg, sanitize_option
 
-FILE_MODELS = {"paraformer-v2": 16000, "paraformer-8k-v2": 8000}
+DEFAULT_FILE_MODEL = "paraformer-v2"
+FILE_MODELS = {"paraformer-v2": 16000}
+# 已废弃的 8 kHz 窄带模型仅保留向后兼容回退，不再作为默认推荐项。
+_LEGACY_FILE_MODELS = {"paraformer-8k-v2": 8000}
 _PUBLIC_HOST = "dashscope.aliyuncs.com"
 _POLL_SECONDS = 5
 _MAX_WAIT_SECONDS = 45 * 60
@@ -139,7 +142,10 @@ def transcribe_recording(model, filename, started_at, *, speaker_id=None, scratc
     if not api_key:
         raise ValueError("请在设置中填写阿里云 API Key")
     host = _cfg("ALIYUN_ASR_FILE_HOST", default=_PUBLIC_HOST)
-    target_rate = FILE_MODELS[model]
+    model = sanitize_option(model) or DEFAULT_FILE_MODEL
+    target_rate = FILE_MODELS.get(model) or _LEGACY_FILE_MODELS.get(model)
+    if target_rate is None:
+        raise ValueError(f"不支持的阿里云会后转写模型：{model}")
     filename = Path(filename)
     rows = []
 

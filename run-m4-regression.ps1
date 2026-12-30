@@ -80,6 +80,9 @@ if (-not (Test-Path -LiteralPath (Join-Path $appRoot "node_modules"))) {
 
 $env:PYTHONIOENCODING = "utf-8"
 $env:PYTHONUTF8 = "1"
+$env:PYTHONNOUSERSITE = "1"
+Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
 
 Write-Host ""
 Write-Host "========================================"
@@ -161,6 +164,18 @@ Invoke-RegressionStep `
     -WorkingDirectory $appRoot `
     -FilePath (Get-Command node).Source `
     -Arguments @("tests/test-local-asr-models.cjs")
+
+Invoke-RegressionStep `
+    -Name "Electron / main/preload IPC wiring and legacy sanitization" `
+    -WorkingDirectory $appRoot `
+    -FilePath (Get-Command node).Source `
+    -Arguments @("tests/test-main-wiring.cjs")
+
+Invoke-RegressionStep `
+    -Name "Electron / meeting export and evidence stripping" `
+    -WorkingDirectory $appRoot `
+    -FilePath (Get-Command node).Source `
+    -Arguments @("tests/test-meeting-export.cjs")
 
 Invoke-RegressionStep `
     -Name "Electron renderer / playback timeline" `

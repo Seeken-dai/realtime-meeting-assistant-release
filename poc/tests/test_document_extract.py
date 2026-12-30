@@ -70,7 +70,6 @@ def test_docx_pdf_extraction_and_search():
 
         kb = KnowledgeBase(
             docs_dir=root,
-            backend="local",
             doc_paths=[docx_path, pdf_path],
             verbose=False,
         ).build()

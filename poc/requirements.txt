@@ -1,6 +1,3 @@
-# POC 依赖入口（向后兼容）：完整依赖清单见 requirements-dev.txt，
+# POC 依赖入口（向后兼容）：完整开发依赖见 requirements-dev.txt，
 # 生产运行时的最小依赖清单见 requirements.runtime.txt。
 -r requirements-dev.txt
-
-# 腾讯云实时语音识别 SDK（未在 PyPI 稳定发布，需从源码安装）：
-#   pip install git+https://github.com/TencentCloud/tencentcloud-speech-sdk-python.git

@@ -23,11 +23,10 @@ import providers
 from model_catalog import FALLBACK_MODEL_CANDIDATES
 from suggest import PROVIDERS
 
-# 生产就绪的 ASR 供应商：火山 / 腾讯 / MiMo 已移入 poc/experimental，
-# 不在桌面端正式状态列表中展示（providers.build_asr 会给出明确提示）。
 _ASR_LABEL = {
-    "xfyun": "讯飞 RTASR（标准版）", "xfyun-llm": "讯飞实时转写大模型",
-    "aliyun": "阿里云", "local": "本地转写",
+    "aliyun": "阿里云",
+    "xfyun-llm": "讯飞实时转写大模型",
+    "local": "本地转写",
 }
 
 
@@ -44,20 +43,27 @@ def out(payload):
 
 
 def status(provider=None, asr_provider=None, asr_model=None):
-    """三类服务各自的配置状态。provider/asr_provider 非空时按指定的报。
+    """三类服务各自的配置状态。provider / asr_provider / asr_model 非空时按指定的报。"""
+    clean_provider = providers.sanitize_option(provider)
+    clean_asr_provider = providers.sanitize_option(asr_provider)
+    clean_asr_model = providers.sanitize_option(asr_model)
 
-    ⚠️ SET-7：必须报告【实际使用的是哪个凭证变量】。讯飞每个模型的
-    APIPassword 相互独立，静默回退会让用户以为自己填的密钥在生效。
-    """
-    asr = asr_provider or providers._cfg("ASR_PROVIDER", default="xfyun")
-    llm = provider or providers._cfg("LLM_PROVIDER", default="xfyun")
-    retrieval = providers._cfg("RETRIEVAL_BACKEND", default="local")
+    asr = (
+        clean_asr_provider
+        or providers.sanitize_option(providers._cfg("ASR_PROVIDER"))
+        or providers.DEFAULT_ASR_PROVIDER
+    )
+    llm = (
+        clean_provider
+        or providers.sanitize_option(providers._cfg("LLM_PROVIDER"))
+        or providers.DEFAULT_LLM_PROVIDER
+    )
 
     # 探测 LLM 凭证来源而不真正发请求
     llm_key_var, llm_key = None, None
     try:
         with contextlib.redirect_stdout(sys.stderr):
-            engine = providers.build_llm(kb=None, provider=provider)
+            engine = providers.build_llm(kb=None, provider=clean_provider)
         llm_key_var, llm_key = providers.LAST_KEY_SOURCE.get("llm", (None, None))
         llm_info = {
             "ok": True,
@@ -70,36 +76,33 @@ def status(provider=None, asr_provider=None, asr_model=None):
     except Exception as exc:
         llm_info = {"ok": False, "message": str(exc)}
 
-    # 各 ASR 供应商所需的 config 变量，用于判断是否已配置
-    # ⚠️ 仅保留生产就绪的三家；volcano / tencent / mimo 已移入 experimental。
-    _ASR_KEYS = {
-        "xfyun": ["XFYUN_APP_ID", "XFYUN_API_KEY"],
-        "xfyun-llm": [
-            "XFYUN_LLM_ASR_APP_ID",  # 可回退 XFYUN_APP_ID，见下方 ready 判断
-            "XFYUN_LLM_ASR_KEY_ID",
-            "XFYUN_LLM_ASR_KEY_SECRET",
-        ],
-        # 兼容旧配置：实时 ASR 可复用 DashScope 的 ALIYUN_API_KEY。
-        "aliyun": ["ALIYUN_ASR_KEY", "ALIYUN_API_KEY"],
-    }
-    asr_key_vars = _ASR_KEYS.get(asr, [])
     model = None
     if asr == "xfyun-llm":
         asr_ready = bool(
-            (providers._cfg("XFYUN_LLM_ASR_APP_ID") or providers._cfg("XFYUN_APP_ID"))
+            providers._cfg("XFYUN_LLM_ASR_APP_ID")
             and providers._cfg("XFYUN_LLM_ASR_KEY_ID")
             and providers._cfg("XFYUN_LLM_ASR_KEY_SECRET")
         )
+        key_var = "XFYUN_LLM_ASR_APP_ID + XFYUN_LLM_ASR_KEY_ID/SECRET"
     elif asr == "aliyun":
         asr_ready = bool(providers._cfg("ALIYUN_ASR_KEY", "ALIYUN_API_KEY"))
-        model = providers._cfg("ALIYUN_ASR_MODEL", default=providers.DEFAULT_ALIYUN_ASR_MODEL)
+        model = (
+            clean_asr_model
+            or providers.sanitize_option(providers._cfg("ALIYUN_ASR_MODEL"))
+            or providers.DEFAULT_ALIYUN_ASR_MODEL
+        )
+        key_var = "ALIYUN_ASR_KEY"
     elif asr == "local":
         from asr_local import local_model_status
 
-        selected, _, asr_ready = local_model_status(asr_model)
+        selected, _, asr_ready = local_model_status(clean_asr_model)
         model = selected["id"]
+        key_var = None
     else:
-        asr_ready = all(providers._cfg(v) for v in asr_key_vars) if asr_key_vars else True
+        asr_ready = False
+        key_var = None
+
+    caps = providers.asr_capabilities(asr, model)
 
     out({
         "type": "status",
@@ -108,16 +111,10 @@ def status(provider=None, asr_provider=None, asr_model=None):
             "label": _ASR_LABEL.get(asr, asr),
             "model": model,
             "ok": asr_ready,
-            "keyVar": (
-                "XFYUN_APP_ID + XFYUN_LLM_ASR_KEY_ID/SECRET"
-                if asr == "xfyun-llm"
-                else (
-                    "ALIYUN_ASR_KEY 或 ALIYUN_API_KEY"
-                    if asr == "aliyun"
-                    else (" / ".join(asr_key_vars) if asr_key_vars else None)
-                )
-            ),
+            "keyVar": key_var,
             "options": list(_ASR_LABEL.keys()),
+            "supportsHotwords": caps["supports_hotwords"],
+            "supportsLang": caps["supports_lang"],
         },
         "llm": {
             "provider": llm,
@@ -126,10 +123,10 @@ def status(provider=None, asr_provider=None, asr_model=None):
             **llm_info,
         },
         "retrieval": {
-            "backend": retrieval,
-            "label": "本地关键词检索" if retrieval == "local" else "云端向量检索",
+            "backend": "local",
+            "label": "本地关键词检索",
             "ok": True,
-            "note": "不依赖外部账号" if retrieval == "local" else "需 Embedding 密钥",
+            "note": "本地 BM25 + 字符二元组，不依赖外部账号",
         },
         "providers": [
             {"id": key, "label": value["label"], "model": value["model"]}
@@ -141,7 +138,7 @@ def status(provider=None, asr_provider=None, asr_model=None):
 def _hint_for(message):
     low = message.lower().replace(" ", "")
     if "appidnoauth" in low or "noauth" in low:
-        return "模型名正确，但当前密钥没有该模型的权限。讯飞每个模型的 APIPassword 独立。"
+        return "模型名正确，但当前密钥没有该模型的权限。讯飞星火 X2-Flash 需填写对应的 APIPassword。"
     if "invalidparammodel" in low:
         return "模型名不对，请检查该供应商的模型标识符。"
     return ""
@@ -152,7 +149,10 @@ def test_llm(provider=None, model=None, scene="general"):
     try:
         with contextlib.redirect_stdout(sys.stderr):
             engine = providers.build_llm(
-                kb=_EmptyKB(), provider=provider, model=model, scene=scene
+                kb=_EmptyKB(),
+                provider=providers.sanitize_option(provider),
+                model=providers.sanitize_option(model),
+                scene=scene,
             )
             started = time.time()
             reply = engine._call(
@@ -221,7 +221,6 @@ def _discover_model_ids(engine):
     """读取供应商的 OpenAI 兼容模型目录，失败时返回空列表和原因。"""
     try:
         client = engine._client
-        # 目录请求不能沿用 SDK 默认的长超时，否则供应商不支持 /models 时会卡住。
         with_options = getattr(client, "with_options", None)
         if callable(with_options):
             client = with_options(timeout=8.0)
@@ -271,11 +270,12 @@ def _probe_one_model(engine, model):
 
 
 def probe_llm(provider):
-    """优先读取供应商模型目录，再验证当前模型；目录不可用时试探回退候选。
-
-    这样新模型只要已出现在供应商的 /models 目录中，桌面端无需更新即可展示。
-    不提供模型目录的供应商仍保留旧的候选名探测能力。
-    """
+    """优先读取供应商模型目录，再验证当前模型；目录不可用时试探回退候选。"""
+    provider = (
+        providers.sanitize_option(provider)
+        or providers.sanitize_option(providers._cfg("LLM_PROVIDER"))
+        or providers.DEFAULT_LLM_PROVIDER
+    )
     try:
         with contextlib.redirect_stdout(sys.stderr):
             engine = providers.build_llm(kb=None, provider=provider)
@@ -290,8 +290,6 @@ def probe_llm(provider):
 
     catalog_models, catalog_error = _discover_model_ids(engine)
     if catalog_models:
-        # 目录是账号当前可见模型的动态来源，不再逐个发送昂贵的生成请求。
-        # 仅验证当前模型，其他模型由设置页的“测试连接”按需验证。
         ordered = [engine.model] + [model for model in catalog_models
                                     if model != engine.model]
         results = [{"model": model, "ok": True, "verified": False,
@@ -308,7 +306,6 @@ def probe_llm(provider):
              "fastest": working[0] if working else None})
         return
 
-    # 供应商未实现 /models、网关屏蔽了目录或目录请求失败时，继续使用静态回退。
     cands = [engine.model] + [model for model in FALLBACK_MODEL_CANDIDATES.get(provider, [])
                               if model != engine.model]
     results = []
@@ -327,12 +324,17 @@ def probe_llm(provider):
 
 def test_asr(asr_provider, asr_lang=None, asr_model=None):
     """测某个 ASR 供应商能否接收转写任务。"""
+    asr_provider = (
+        providers.sanitize_option(asr_provider)
+        or providers.sanitize_option(providers._cfg("ASR_PROVIDER"))
+        or providers.DEFAULT_ASR_PROVIDER
+    )
     try:
         with contextlib.redirect_stdout(sys.stderr):
             asr = providers.build_asr(
                 provider=asr_provider,
-                lang=asr_lang,
-                model=asr_model,
+                lang=providers.sanitize_option(asr_lang),
+                model=providers.sanitize_option(asr_model),
             )
             check_connection = getattr(asr, "check_connection", None)
             started = time.time()
@@ -358,6 +360,7 @@ def test_asr(asr_provider, asr_lang=None, asr_model=None):
 
 class _BenchKB:
     """Fixed synthetic search results, independent of private project files."""
+
     def search(self, query, top_k=4):
         return [
             {"source": "产品功能清单.md", "text": "标准版支持固定三级审批，不支持任意增减节点。按金额设置条件分支属于定制，须另行评估。开放 REST API，订单状态变化可通过 Webhook 推送。"},
@@ -367,6 +370,7 @@ class _BenchKB:
 
 def bench_cases():
     from suggestion_benchmark import CASES
+
     context = []
     for topic in ["部门权限", "表格导入", "多语言导出", "批量操作", "异常重试", "消息通知", "操作日志", "历史数据迁移"]:
         context.extend([
@@ -380,15 +384,24 @@ def bench_cases():
 
 def bench(provider=None, model=None, scene="general", tone="direct"):
     from suggestion_benchmark import evaluate_result
-    names = [provider] if provider else [n for n in PROVIDERS if n != "custom"]
+
+    clean_provider = providers.sanitize_option(provider)
+    clean_model = providers.sanitize_option(model)
+    names = [clean_provider] if clean_provider else [n for n in PROVIDERS if n != "custom"]
     results = []
     for name in names:
         try:
             with contextlib.redirect_stdout(sys.stderr):
-                engine = providers.build_llm(kb=_BenchKB(), provider=name, model=model,
-                                             me_name="我", scene=scene, tone=tone)
+                engine = providers.build_llm(
+                    kb=_BenchKB(),
+                    provider=name,
+                    model=clean_model,
+                    me_name="我",
+                    scene=scene,
+                    tone=tone,
+                )
         except (SystemExit, Exception):
-            if provider:
+            if clean_provider:
                 out({"type": "bench", "scope": "current", "targetSeconds": 5, "results": [],
                      "fastest": None})
                 return
@@ -414,14 +427,28 @@ def bench(provider=None, model=None, scene="general", tone="direct"):
             check = evaluate_result(case, result)
             passed += int(check["passed"])
             scores.append(check["score"])
-        results.append(dict(provider=name, label=engine.label, model=engine.model,
-                            ok=successes == len(times), avg=round(sum(times)/len(times), 2),
-                            max=round(max(times), 2), passed=passed, samples=len(times),
-                            successes=successes, timeouts=timeouts, score=round(sum(scores)/len(scores), 1),
-                            error=None if successes else "无有效建议"))
+        results.append(dict(
+            provider=name,
+            label=engine.label,
+            model=engine.model,
+            ok=successes == len(times),
+            avg=round(sum(times) / len(times), 2),
+            max=round(max(times), 2),
+            passed=passed,
+            samples=len(times),
+            successes=successes,
+            timeouts=timeouts,
+            score=round(sum(scores) / len(scores), 1),
+            error=None if successes else "无有效建议",
+        ))
     good = [row for row in results if row["passed"] == row["samples"]]
-    out(dict(type="bench", scope="current" if provider else "all", results=results,
-             fastest=min(good, key=lambda row: row["avg"], default=None), targetSeconds=5))
+    out(dict(
+        type="bench",
+        scope="current" if clean_provider else "all",
+        results=results,
+        fastest=min(good, key=lambda row: row["avg"], default=None),
+        targetSeconds=5,
+    ))
 
 
 def main():
@@ -447,24 +474,32 @@ def main():
     args = parser.parse_args()
     try:
         if args.probe_llm:
-            probe_llm(args.provider or providers._cfg("LLM_PROVIDER",
-                                                      default="xfyun"))
+            probe_llm(
+                providers.sanitize_option(args.provider)
+                or providers.sanitize_option(providers._cfg("LLM_PROVIDER"))
+                or providers.DEFAULT_LLM_PROVIDER
+            )
         elif args.test_asr:
             test_asr(
-                args.asr_provider or providers._cfg("ASR_PROVIDER",
-                                                    default="xfyun"),
+                providers.sanitize_option(args.asr_provider)
+                or providers.sanitize_option(providers._cfg("ASR_PROVIDER"))
+                or providers.DEFAULT_ASR_PROVIDER,
                 asr_lang=args.asr_lang,
                 asr_model=args.asr_model,
             )
         elif args.bench:
-            # 默认测当前供应商；--bench-all 才横比各家
             if args.bench_all:
                 bench(scene=args.scene, tone=args.bench_tone)
             else:
                 bench(
-                    provider=args.provider or providers._cfg(
-                    "LLM_PROVIDER", default="xfyun"),
-                    model=args.llm_model, scene=args.scene, tone=args.bench_tone,
+                    provider=(
+                        providers.sanitize_option(args.provider)
+                        or providers.sanitize_option(providers._cfg("LLM_PROVIDER"))
+                        or providers.DEFAULT_LLM_PROVIDER
+                    ),
+                    model=args.llm_model,
+                    scene=args.scene,
+                    tone=args.bench_tone,
                 )
         elif args.test_llm:
             test_llm(args.provider, args.llm_model, args.scene)

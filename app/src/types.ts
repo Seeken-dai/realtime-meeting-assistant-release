@@ -28,6 +28,8 @@ export type ResponseTone =
   | "collaborative"
   | "custom";
 
+export type RewriteSuggestionMode = "shorter" | "softer" | "firmer";
+
 export interface ResponseToneMeta {
   label: string;
   short: string;
@@ -112,8 +114,8 @@ export interface TranscriptItem {
  * mergedInto 用于把误分的两个编号指向同一人，保留原编号以便撤销。
  */
 export interface SpeakerProfile {
-  id: string;              // 讯飞角色编号
-  name: string;            // 用户自定义显示名
+  id: string;
+  name: string;
   isMe: boolean;
   mergedInto?: string | null;
 }
@@ -162,6 +164,8 @@ export interface SuggestionBatch {
   at: number;
   /** 本批建议所依据的转写上下文范围（旧批次可缺省）。 */
   context?: SuggestionContextRange | null;
+  /** 触发本批建议的对方核心原话锚点（≤48 字），用于会中一眼对应话题。 */
+  triggerExcerpt?: string;
   /**
    * 本批生成失败（模型没吐出合法 JSON，重试后仍失败）。
    * ⚠️ 失败必须显式表达，绝不能把模型原始输出伪装成一条建议 —— 用户会
@@ -179,11 +183,20 @@ export interface SuggestionBatch {
     model?: string;
     cause?: string;
   };
+  /** 流式渐进出卡中（已吐出部分建议，仍在接收剩余条数）。 */
+  streaming?: boolean;
+  /** 本批预期建议条数（用于流式出卡进度提示）。 */
+  expectedCount?: number;
   /** 诊断用：实际模型、触发方式、超时阶段和生成期间合并的新上下文次数。 */
   runtime?: {
     provider?: string;
     model?: string;
+    tone?: string;
     elapsed?: number;
+    firstLatency?: number | null;
+    streamedCount?: number;
+    hasBrief?: boolean;
+    hasNotes?: boolean;
     trigger?: string;
     timeoutStage?: string | null;
     errorKind?: string;
@@ -207,11 +220,11 @@ export interface Project {
 
 export interface KnowledgeDocument {
   id: string;
-  projectId: string | null;   // null = 公共资料
+  projectId: string | null;
   name: string;
   path: string;
   addedAt: number;
-  exists: boolean;            // 路径引用可能失效
+  exists: boolean;
   size: number;
   modifiedAt: number;
 }
@@ -219,7 +232,7 @@ export interface KnowledgeDocument {
 /**
  * 专有名词（ASR 热词）。
  * projectId === null → 通用词库；非空 → 绑定项目。
- * 开会时合并「通用 + 本场项目」；仅部分 ASR 会真正读取（见 ASR_GLOSSARY_SUPPORT）。
+ * 开会时合并「通用 + 本场项目」；仅支持热词的 ASR/模型会实际下发。
  */
 export interface GlossaryTerm {
   id: string;
@@ -343,18 +356,64 @@ export interface MeetingEvent {
   [key: string]: unknown;
 }
 
+export interface VoiceprintEnrollEvent {
+  type: "voiceprint_enroll";
+  event: "enroll_status" | "enroll_level" | string;
+  status?: "starting" | "recording" | "completed" | "error";
+  prompt?: string;
+  elapsed?: number;
+  total?: number;
+  level?: number;
+  path?: string;
+  seconds?: number;
+  peak?: number;
+  mean?: number;
+  enrollSegments?: number;
+  warning?: string | null;
+  message?: string;
+}
+
+export interface FloatingPreferences {
+  opacity: number;
+  tint: string;
+  fontSize: "small" | "medium" | "large";
+  alwaysOnTop: boolean;
+  contentProtection: boolean;
+  collapsed: boolean;
+  /** 打开悬浮窗时是否自动收起主窗口，关闭悬浮窗后自动还原（默认 true）。 */
+  minimizeMain?: boolean;
+  /** 用户调整后记住的展开态宽度（默认 560）。 */
+  width?: number;
+  /** 用户调整后记住的展开态高度（默认 460）。 */
+  height?: number;
+}
+
+export type AsrProviderId = "aliyun" | "xfyun-llm" | "local";
+export type LlmProviderId =
+  | "aliyun"
+  | "gemini"
+  | "xfyun-x2-flash"
+  | "deepseek"
+  | "custom";
+
 export interface PersistedState {
-  meetingTitle: string;
-  scene?: MeetingScene;
+  schemaVersion?: number;
   theme: "light" | "dark";
   /** 线下：单麦克风 + 说话人识别；线上：麦克风/系统播放双通道。 */
   meetingMode?: "in_person" | "online";
   selectedDevice?: number;
+  /** 优先按名称匹配麦克风，找不到时回退 selectedDevice 或系统默认。 */
+  selectedDeviceName?: string;
+  railExpanded?: boolean;
+  playbackBoost?: 1 | 2.5 | 4;
+  floatingPrefs?: FloatingPreferences;
+  /** 对方停顿几秒触发自动建议，统一默认 3。 */
   silenceSeconds: number;
+  /** 每批建议条数，默认 3。 */
   suggestionCount: number;
-  /** UI 选择的供应商（下场会议生效），空则用 config.py 默认 */
-  asrProvider?: string;
-  /** UI 选择的 ASR 模型名（如阿里云下可选 qwen-audio / fun-asr 等） */
+  /** 实时转写供应商：aliyun | xfyun-llm | local */
+  asrProvider?: AsrProviderId | string;
+  /** 实时转写模型（如 paraformer-realtime-v2 / fun-asr-realtime / qwen-audio-3.1-asr-flash-streaming） */
   asrModel?: string;
   localAsrModel?: string;
   postMeetingAsrModel?: string;
@@ -363,30 +422,41 @@ export interface PersistedState {
    * 限制自动识语种串出日文等；下场会议生效。
    */
   asrLang?: "zh" | "en" | "zh_en";
-  llmProvider?: string;
+  /** 阿里云会后文件转写可选公网/内网文件服务地址（明文非密钥） */
+  aliyunAsrFileHost?: string;
+  /** 对话模型供应商：aliyun | gemini | xfyun-x2-flash | deepseek | custom */
+  llmProvider?: LlmProviderId | string;
   llmModel?: string;
-  /** 会中启用本地声纹认「我」（需已注册 enroll wav） */
+  /** 自定义 OpenAI 兼容服务 Base URL（明文非密钥） */
+  customLlmBaseUrl?: string;
+  /** 自定义 OpenAI 兼容模型 ID（明文非密钥） */
+  customLlmModel?: string;
+  /** 会中/会后启用本地声纹认「我」（PRD SPK-6，默认 true） */
   voiceprintEnabled?: boolean;
-  /** 声纹阈值，默认 0.65 */
-  meThreshold?: number;
   /** 话术应答风格 */
   responseTone?: ResponseTone;
   /** 自定义话术风格补充指令 */
   customTonePrompt?: string;
-  /** 实验性：130Hz 数字高通滤波抗低频风噪 */
+  /** 实验性：130Hz 数字高通滤波抗低频风噪（默认 false） */
   audioHpfEnabled?: boolean;
-  /** 实验性：平滑自动增益控制（AGC）与软限幅 */
+  /** 实验性：平滑自动增益控制（AGC）与软限幅（默认 false） */
   audioAgcEnabled?: boolean;
+  /** v1 -> v2 自动迁移提示，用户确认后可清空 */
+  migrationNotices?: string[];
 }
 
-/** 设置页凭证字段状态（主进程只回传打码预览） */
+/** 设置页凭证字段状态（敏感密钥只回传打码预览；非敏感 ID 如 App ID 明文可见） */
 export interface SecretFieldStatus {
   configured: boolean;
   preview: string;
   source: "app" | "config" | null;
+  sensitive?: boolean;
+  plainValue?: string;
 }
 
 export interface SecretsStatus {
+  encryptionAvailable: boolean;
+  storageMode: "safeStorage" | "plaintext";
   fields: Record<string, SecretFieldStatus>;
 }
 
@@ -418,6 +488,8 @@ export interface ServiceStatus {
     keyVar: string | null;
     /** 所有可选 ASR 供应商 id，供设置页下拉 */
     options?: string[];
+    supportsHotwords?: boolean;
+    supportsLang?: boolean;
   };
   llm: {
     provider: string;
@@ -500,11 +572,13 @@ export interface LocalAsrModelStatus {
   id: string;
   label: string;
   description: string;
+  arch?: string | null;
   sizeBytes: number;
   installed: boolean;
   hasDownload: boolean;
   action: "installing" | "removing" | null;
   downloadedBytes: number;
+  activeMirror?: string | null;
   inUse: boolean;
 }
 
@@ -544,7 +618,6 @@ export interface DesktopBridge {
   startMeeting(options: {
     /** 用于决定录音落盘路径 */
     meetingId?: string;
-    me?: string;
     device?: number;
     meetingMode?: "in_person" | "online";
     scene?: MeetingScene;
@@ -552,16 +625,15 @@ export interface DesktopBridge {
     customTonePrompt?: string;
     /** 本场归属项目：用于合并项目专有名词 */
     projectId?: string | null;
-    provider?: string;      // LLM 供应商
-    llmModel?: string;      // LLM 模型名（UI 探测选中）
-    asrProvider?: string;   // ASR 供应商
-    asrModel?: string;      // ASR 模型名（如阿里云下模型选型）
+    provider?: string;
+    llmModel?: string;
+    asrProvider?: string;
+    asrModel?: string;
     /** 识别语种：zh / en / zh_en */
     asrLang?: string;
     /** false 时不附带声纹注册文件 */
     voiceprint?: boolean;
     enrollWav?: string;
-    meThreshold?: number;
     /** 设置页「建议触发」：对方停顿多久后给建议 / 每批几条 */
     silenceSeconds?: number;
     suggestionCount?: number;
@@ -574,7 +646,7 @@ export interface DesktopBridge {
     warmupElapsedMs?: number;
     /** 会前待命 Bridge 的作用域键；点击开始时必须与准备请求一致。 */
     preparationKey?: string;
-  }): Promise<{ ok: boolean }>;
+  }): Promise<{ ok: boolean; reused?: boolean; ready?: boolean }>;
   /** 在会前页启动实际 Bridge 并停在 ready；不打开音频源、不开始计时。 */
   prepareMeeting?(options: Parameters<DesktopBridge["startMeeting"]>[0]): Promise<{
     ok: boolean;
@@ -618,6 +690,30 @@ export interface DesktopBridge {
   ask(question: string): Promise<{ ok: boolean }>;
   /** 手动索取一批建议，绕过自动建议的冷却/增量闸门 */
   suggestNow(): Promise<{ ok: boolean }>;
+  /** 会中实时热切换应答风格 */
+  setMeetingTone(
+    tone: ResponseTone,
+    customTonePrompt?: string,
+  ): Promise<{ ok: boolean }>;
+  /** 记录本轮已采纳话术（供下轮去重，并同步主窗口与悬浮窗） */
+  adoptSuggestion(payload: {
+    batchId: string;
+    position: number;
+    intent?: string;
+    script?: string;
+  }): Promise<{ ok: boolean }>;
+  /** 单条话术快速换个说法（更精简/更委婉/更坚定） */
+  rewriteSuggestion(payload: {
+    batchId: string;
+    position: number;
+    script: string;
+    intent?: string;
+    mode: RewriteSuggestionMode;
+    level?: Suggestion["level"];
+    hits?: ReferenceHit[];
+    references?: string[];
+    evidence?: Suggestion["evidence"];
+  }): Promise<{ ok: boolean }>;
   setMeSpeaker(speakerId: string | null): Promise<{ ok: boolean }>;
   correctLiveSpeaker(meetingId: string, utteranceIds: string[], isMe: boolean): Promise<{ ok: boolean }>;
   voiceprintStatus(): Promise<{
@@ -645,6 +741,7 @@ export interface DesktopBridge {
     /** 默认追加一段；传 false 表示清空重来 */
     append?: boolean;
   }): Promise<{ ok: boolean; path?: string }>;
+  cancelVoiceprintEnroll(): Promise<{ ok: boolean; reason?: string }>;
   clearVoiceprint(): Promise<{ ok: boolean; message?: string }>;
   removeLastVoiceprintSample(): Promise<{
     ok: boolean;
@@ -678,7 +775,11 @@ export interface DesktopBridge {
   exportMeetingRecord(
     id: string,
     format: "md" | "txt",
+    options?: { transcriptVersion?: TranscriptVersionKind },
   ): Promise<{ ok: boolean; canceled?: boolean; path?: string }>;
+  exportMeetingMinutes(
+    id: string,
+  ): Promise<{ ok: boolean; canceled?: boolean; path?: string; message?: string }>;
   listProjects(): Promise<Project[]>;
   saveProject(project: {
     id?: string;
@@ -819,14 +920,11 @@ export interface DesktopBridge {
   completeNotesClose(ok: boolean): void;
   openFloatingStrategy(): Promise<{ ok: boolean }>;
   closeFloatingStrategy(): Promise<{ ok: boolean }>;
-  setFloatingStrategyPreferences(preferences: {
-    alwaysOnTop?: boolean;
-    contentProtection?: boolean;
-    collapsed?: boolean;
-    fontSize?: "small" | "medium" | "large";
-    tint?: string;
-    opacity?: number;
-  }): Promise<{ ok: boolean; alwaysOnTop?: boolean }>;
+  restoreMainWindow(): Promise<{ ok: boolean }>;
+  setFloatingStrategyPreferences(
+    preferences: Partial<FloatingPreferences>,
+  ): Promise<{ ok: boolean; alwaysOnTop?: boolean; preferences?: FloatingPreferences }>;
+  setTheme(theme: "light" | "dark"): Promise<{ ok: boolean; theme: "light" | "dark" }>;
   dataInfo(): Promise<DataInfo>;
   revealDataFolder(): Promise<{ ok: boolean }>;
   /** 用系统浏览器打开供应商密钥申请页；主进程有 https + 域名白名单校验 */
@@ -849,6 +947,7 @@ export interface DesktopBridge {
   ): Promise<AsrTestResult>;
   localAsrModels(): Promise<LocalAsrModelStatus[]>;
   installLocalAsrModel(id: string): Promise<void>;
+  cancelLocalAsrModel(id: string): Promise<{ ok: boolean; reason?: string }>;
   uninstallLocalAsrModel(id: string): Promise<void>;
   benchmarkProviders(opts?: {
     scene?: MeetingScene;
@@ -859,7 +958,8 @@ export interface DesktopBridge {
   }): Promise<BenchResult>;
   loadState(): Promise<PersistedState | null>;
   saveState(state: PersistedState): Promise<{ ok: boolean }>;
-  /** 凭证状态（仅打码预览，不含明文） */
+  dismissMigrationNotices(): Promise<{ ok: boolean }>;
+  /** 凭证状态（含加密模式，敏感字段仅打码预览，非敏感 ID 明文回传） */
   secretsStatus(): Promise<SecretsStatus>;
   /** 部分写入/清除密钥（空字符串=清除该键） */
   saveSecrets(patch: Record<string, string>): Promise<{ ok: boolean }>;

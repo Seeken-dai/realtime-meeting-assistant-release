@@ -7,19 +7,9 @@
 
 # 各供应商的候选模型名（仅用于动态目录不可用时的连通性回退）。
 FALLBACK_MODEL_CANDIDATES = {
-    "xfyun": ["4.0Ultra", "max-32k", "generalv3.5", "pro-128k",
-              "ultra-32k", "Ultra", "generalv3", "lite"],
-    # X 系列模型名统一为 spark-x，靠端点区分版本。
-    "xfyun-x2-flash": ["spark-x"],
-    "xfyun-x2": ["spark-x"],
-    "xfyun-x1.5": ["spark-x"],
-    "aliyun": ["qwen-flash", "qwen-plus", "qwen-max",
-               "deepseek-v4-flash"],
-    "mimo": ["mimo-v2-flash", "mimo-v2.5-pro"],
+    "aliyun": ["qwen-flash", "qwen-turbo", "qwen-plus", "qwen-max"],
     "gemini": ["gemini-3.5-flash-lite", "gemini-3.6-flash"],
-    "zhipu": ["glm-4-flash", "glm-4.7-flash", "glm-4-flashx", "glm-4-air"],
-    "deepseek": ["deepseek-chat", "deepseek-reasoner"],
-    "moonshot": ["kimi-k2-turbo-preview", "moonshot-v1-32k", "moonshot-v1-8k"],
-    "grok": ["grok-4-fast-non-reasoning", "grok-4.5"],
+    "xfyun-x2-flash": ["spark-x"],
+    "deepseek": ["deepseek-flash", "deepseek-v4-pro"],
     "custom": [],
 }

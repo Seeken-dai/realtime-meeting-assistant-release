@@ -202,8 +202,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--wav", required=True)
     ap.add_argument("--md", required=True)
-    ap.add_argument("--vendors", default="aliyun,xfyun",
-                    help="逗号分隔：aliyun,xfyun,...")
+    ap.add_argument("--vendors", default="aliyun,xfyun-llm",
+                    help="逗号分隔：aliyun,xfyun-llm,local")
     ap.add_argument("--minutes", type=float, default=8.0,
                     help="只评测前 N 分钟（控制耗时与费用）")
     ap.add_argument("--start", type=float, default=0.0,

@@ -161,7 +161,6 @@ def main() -> int:
         try:
             kb = KnowledgeBase(
                 docs_dir=str(root_path),
-                backend="local",
                 doc_paths=[str(docx_path), str(pdf_path)],
                 verbose=False,
             ).build()

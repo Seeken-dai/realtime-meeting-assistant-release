@@ -3,16 +3,14 @@
 
 用法：
     python -m tests.test_llm                    # 检测 config.py 里配置的供应商
-    python -m tests.test_llm --provider mimo    # 临时指定供应商
+    python -m tests.test_llm --provider gemini  # 临时指定供应商
     python -m tests.test_llm --probe            # 逐个试探候选模型名，找出可用的
 
-为什么需要它：各家的「模型标识符」常与控制台显示的名称不同
-（例：讯飞界面写 "Spark Max-32K"，API 里要填 "max-32k"），
+为什么需要它：各家的「模型标识符」常与控制台显示的名称不同，
 猜错就是一句 404，看不出是密钥错还是模型名错。本脚本把这两种情况分开。
 """
 
 import argparse
-import sys
 import time
 
 import providers
@@ -44,7 +42,7 @@ _BENCH_PROMPT = """客户说："你们这个模块能不能支持自定义审批
 
 def bench(engine, models):
     """对比各模型在真实长度请求下的耗时 —— 建议延迟是 P0 指标（PRD < 5s）"""
-    print(f"\n用真实长度的建议生成请求测速（每个模型 2 次取均值）\n")
+    print("\n用真实长度的建议生成请求测速（每个模型 2 次取均值）\n")
     results = []
     for m in models:
         times = []
@@ -73,18 +71,13 @@ def bench(engine, models):
         print(f"\n最快：{results[0][1]}（{results[0][0]:.1f}s）")
         if results[0][0] >= 5:
             print("⚠️ 均未达到 PRD 的 <5s 目标 —— 开发时需用流式输出改善首字延迟，")
-            print("   或考虑更换供应商（阿里云 qwen-plus 实测 5.5-7.2s）。")
+            print("   或考虑更换供应商（阿里云 qwen-flash / Gemini Flash Lite）。")
         else:
             print(f'建议在 config.py 设置：LLM_MODEL = "{results[0][1]}"')
 
 
 def bench_all(runs=3):
-    """跨供应商基准测速 —— 对所有已配置密钥的供应商跑同一请求并排名。
-
-    ⚠️ 只看均值会漏掉真问题：实测 X2-Flash 多数在 8-9s，偶尔飙到 19s。
-    会议现场偶尔卡 20 秒同样毁体验，因此同时报告最慢一次（近似 P95）。
-    """
-    from suggest import PROVIDERS
+    """跨供应商基准测速 —— 对所有已配置密钥的供应商跑同一请求并排名。"""
     print("\n跨供应商基准测速（仅测已配置密钥的供应商）")
     print(f"每家跑 {runs} 次真实长度请求，同时看均值与最慢一次\n")
     print(f"  {'供应商':22s} {'模型':18s} {'均值':>7s} {'最慢':>7s}")
@@ -153,9 +146,8 @@ def main():
     print(f"配置的模型：{engine.model}")
     print(f"使用的密钥：{src} = {providers.mask(key)}\n")
 
-    prov = args.provider or providers._cfg("LLM_PROVIDER", default="xfyun")
+    prov = args.provider or providers._cfg("LLM_PROVIDER", default="aliyun")
 
-    # 先试配置的模型
     ok, msg = try_model(engine, engine.model)
     if ok:
         print(f"✅ 连接正常 —— 模型「{engine.model}」可用")
@@ -165,23 +157,19 @@ def main():
                                       if m != engine.model]
             bench(engine, cands)
         else:
-            print(f"\n可以继续跑验证了：")
-            print(f"   python run_suggest.py --case 4")
-            print(f"若想对比各模型速度：python -m tests.test_llm --bench")
+            print("\n可以继续跑验证了：")
+            print("   python run_suggest.py --case 4")
+            print("若想对比各模型速度：python -m tests.test_llm --bench")
         return
 
     print(f"❌ 模型「{engine.model}」调用失败：\n   {msg}\n")
 
     low = msg.lower()
 
-    # 这个错最有价值：模型名是对的，但当前凭证没有该模型的权限
     if "appidnoauth" in low.replace(" ", "") or "noauth" in low:
         print("👉 【模型名正确，但这个 APIPassword 没有该模型的权限】")
-        print("   讯飞每个模型的 APIPassword 是独立的。请到控制台找到")
-        print("   该模型自己的 APIPassword，填到 config.py 对应变量：")
-        print("      星火 X2   → XFYUN_X2_PASSWORD")
-        print("      星火 X1.5 → XFYUN_X15_PASSWORD")
-        print("      经典系列  → XFYUN_SPARK_PASSWORD")
+        print("   讯飞星火 X2-Flash 的 APIPassword 独立，请到控制台获取并填入：")
+        print("      星火 X2-Flash → XFYUN_X2_PASSWORD")
         print("   （若控制台未开通该模型，需先开通）")
         return
 
@@ -194,8 +182,7 @@ def main():
                               "licc", "密钥", "鉴权")):
         print("👉 看起来是【密钥问题】，请检查：")
         print("   · APIPassword 是否复制完整（讯飞的形如 AK:SK，中间有冒号）")
-        print("   · 是否用错了凭证 —— RTASR 的 APIKey 不能用于星火，")
-        print("     且各模型的 APIPassword 相互独立")
+        print("   · 语音转写大模型密钥与星火 X2-Flash APIPassword 相互独立")
         print("   · 控制台是否已开通该模型服务")
         return
 
@@ -221,13 +208,11 @@ def main():
     print()
     if no_auth and not works:
         print(f"👉 找到有效模型名：{'、'.join(no_auth)}")
-        print("   但当前 APIPassword 没有它的权限 —— 讯飞每个模型的密钥独立。")
-        print("   请到控制台取【该模型自己的 APIPassword】填入 config.py：")
-        print("      星火 X2 → XFYUN_X2_PASSWORD")
+        print("   但当前 APIPassword 没有它的权限 —— 请填入星火 X2-Flash 的 XFYUN_X2_PASSWORD")
         return
     if works:
         print(f"✅ 可用的模型名：{'、'.join(works)}")
-        print(f"\n请在 config.py 中设置：")
+        print("\n请在 config.py 中设置：")
         print(f'   LLM_MODEL = "{works[0]}"')
     else:
         print("❌ 所有候选都失败了。请到控制台确认已开通的模型及其 API 标识符。")

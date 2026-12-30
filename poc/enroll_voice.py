@@ -2,7 +2,6 @@
 
 用法：
   python enroll_voice.py --out enroll_me.wav --seconds 20 --device 1
-  python enroll_voice.py --status --out enroll_me.wav
 """
 
 import argparse
@@ -14,6 +13,7 @@ import wave
 
 import numpy as np
 
+import audio_constants
 from mic_stream import MicStream
 
 # Windows 控制台默认 GBK，注册提示/事件 JSON 含中文时会编码失败
@@ -23,12 +23,13 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
 try:
-    import config
+    import config as _user_config
 except ImportError:
-    class config:
-        SAMPLE_RATE = 16000
-        CHANNELS = 1
-        FRAME_MS = 40
+    _user_config = None
+
+SAMPLE_RATE = int(getattr(_user_config, "SAMPLE_RATE", audio_constants.SAMPLE_RATE) or audio_constants.SAMPLE_RATE)
+CHANNELS = int(getattr(_user_config, "CHANNELS", audio_constants.CHANNELS) or audio_constants.CHANNELS)
+FRAME_MS = int(getattr(_user_config, "FRAME_MS", audio_constants.FRAME_MS) or audio_constants.FRAME_MS)
 
 
 PROMPT = """请用【平时开会的音量和语速】连续说话 {seconds:g} 秒，中途不要停。
@@ -55,7 +56,6 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--seconds", type=float, default=20)
     ap.add_argument("--device", type=int, default=None)
-    ap.add_argument("--status", action="store_true")
     ap.add_argument("--clip")
     ap.add_argument("--start-ms", type=float)
     ap.add_argument("--end-ms", type=float)
@@ -67,7 +67,7 @@ def main():
             sr = src.getframerate()
             first = round(args.start_ms * sr / 1000)
             last = round(args.end_ms * sr / 1000)
-            if (src.getnchannels(), src.getsampwidth(), sr) != (1, 2, 16000) or not (
+            if (src.getnchannels(), src.getsampwidth(), sr) != (1, 2, SAMPLE_RATE) or not (
                     0 <= first < last <= src.getnframes() and 3 * sr <= last - first <= 15 * sr):
                 raise ValueError("无效的发言范围或录音格式")
             src.setpos(first)
@@ -86,19 +86,6 @@ def main():
             os.replace(temp, args.out)
         return
 
-    if args.status:
-        ok = os.path.isfile(args.out)
-        size = os.path.getsize(args.out) if ok else 0
-        secs = 0.0
-        if ok and size > 44:
-            try:
-                with wave.open(args.out, "rb") as f:
-                    secs = f.getnframes() / float(f.getframerate() or 16000)
-            except Exception:
-                secs = 0.0
-        emit({"ok": ok, "path": args.out, "bytes": size, "seconds": round(secs, 1)})
-        return
-
     parent = os.path.dirname(os.path.abspath(args.out))
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -108,9 +95,9 @@ def main():
     started = time.time()
     try:
         with MicStream(
-            sample_rate=getattr(config, "SAMPLE_RATE", 16000),
-            channels=getattr(config, "CHANNELS", 1),
-            frame_ms=getattr(config, "FRAME_MS", 40),
+            sample_rate=SAMPLE_RATE,
+            channels=CHANNELS,
+            frame_ms=FRAME_MS,
             device=args.device,
         ) as mic:
             emit({"type": "enroll_status", "status": "recording"})
@@ -131,12 +118,10 @@ def main():
         sys.exit(1)
 
     audio = b"".join(frames)
-    sr = getattr(config, "SAMPLE_RATE", 16000)
-    ch = getattr(config, "CHANNELS", 1)
     with wave.open(args.out, "wb") as f:
-        f.setnchannels(ch)
+        f.setnchannels(CHANNELS)
         f.setsampwidth(2)
-        f.setframerate(sr)
+        f.setframerate(SAMPLE_RATE)
         f.writeframes(audio)
 
     samples = np.frombuffer(audio, dtype=np.int16)
@@ -156,7 +141,7 @@ def main():
             "type": "enroll_status",
             "status": "completed",
             "path": args.out,
-            "seconds": round(len(samples) / sr, 1),
+            "seconds": round(len(samples) / SAMPLE_RATE, 1),
             "peak": peak,
             "mean": mean,
             "enrollSegments": n,

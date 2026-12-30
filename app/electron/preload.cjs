@@ -30,11 +30,18 @@ contextBridge.exposeInMainWorld("meetingCopilot", {
   stopMeeting: () => ipcRenderer.invoke("meeting:stop"),
   ask: (question) => ipcRenderer.invoke("meeting:ask", question),
   suggestNow: () => ipcRenderer.invoke("meeting:suggest-now"),
+  setMeetingTone: (tone, customTonePrompt) =>
+    ipcRenderer.invoke("meeting:set-tone", tone, customTonePrompt),
+  adoptSuggestion: (payload) =>
+    ipcRenderer.invoke("meeting:adopt-suggestion", payload || {}),
+  rewriteSuggestion: (payload) =>
+    ipcRenderer.invoke("meeting:rewrite-suggestion", payload || {}),
   setMeSpeaker: (speakerId) => ipcRenderer.invoke("meeting:set-me", speakerId),
   correctLiveSpeaker: (meetingId, utteranceIds, isMe) =>
     ipcRenderer.invoke("meeting:correct-live-speaker", meetingId, utteranceIds, isMe),
   voiceprintStatus: () => ipcRenderer.invoke("voiceprint:status"),
   enrollVoiceprint: (options) => ipcRenderer.invoke("voiceprint:enroll", options || {}),
+  cancelVoiceprintEnroll: () => ipcRenderer.invoke("voiceprint:cancel"),
   clearVoiceprint: () => ipcRenderer.invoke("voiceprint:clear"),
   removeLastVoiceprintSample: () => ipcRenderer.invoke("voiceprint:remove-last"),
   listMeetingRecords: () => ipcRenderer.invoke("records:list"),
@@ -45,8 +52,10 @@ contextBridge.exposeInMainWorld("meetingCopilot", {
   deleteMeetingRecords: (ids) => ipcRenderer.invoke("records:delete", ids),
   saveMeetingDocuments: (meetingId, documents) =>
     ipcRenderer.invoke("records:save-documents", meetingId, documents),
-  exportMeetingRecord: (id, format) =>
-    ipcRenderer.invoke("records:export", id, format),
+  exportMeetingRecord: (id, format, options) =>
+    ipcRenderer.invoke("records:export", id, format, options || {}),
+  exportMeetingMinutes: (id) =>
+    ipcRenderer.invoke("records:minutes:export", id),
   listProjects: () => ipcRenderer.invoke("projects:list"),
   saveProject: (project) => ipcRenderer.invoke("projects:save", project),
   deleteProject: (id) => ipcRenderer.invoke("projects:delete", id),
@@ -83,8 +92,10 @@ contextBridge.exposeInMainWorld("meetingCopilot", {
   completeNotesClose: (ok) => ipcRenderer.send("notes:close-result", ok),
   openFloatingStrategy: () => ipcRenderer.invoke("floating:open"),
   closeFloatingStrategy: () => ipcRenderer.invoke("floating:close"),
+  restoreMainWindow: () => ipcRenderer.invoke("floating:restore-main"),
   setFloatingStrategyPreferences: (preferences) =>
     ipcRenderer.invoke("floating:set-preferences", preferences || {}),
+  setTheme: (theme) => ipcRenderer.invoke("theme:set", theme),
   dataInfo: () => ipcRenderer.invoke("data:info"),
   revealDataFolder: () => ipcRenderer.invoke("data:reveal"),
   openExternal: (url) => ipcRenderer.invoke("shell:open-external", url),
@@ -96,10 +107,12 @@ contextBridge.exposeInMainWorld("meetingCopilot", {
   testAsr: (opts) => ipcRenderer.invoke("services:test-asr", opts),
   localAsrModels: () => ipcRenderer.invoke("services:local-asr-models"),
   installLocalAsrModel: (id) => ipcRenderer.invoke("services:install-local-asr-model", id),
+  cancelLocalAsrModel: (id) => ipcRenderer.invoke("services:cancel-local-asr-model", id),
   uninstallLocalAsrModel: (id) => ipcRenderer.invoke("services:uninstall-local-asr-model", id),
   benchmarkProviders: (opts) => ipcRenderer.invoke("services:bench", opts || {}),
   loadState: () => ipcRenderer.invoke("storage:load"),
   saveState: (state) => ipcRenderer.invoke("storage:save", state),
+  dismissMigrationNotices: () => ipcRenderer.invoke("storage:dismiss-migration-notices"),
   secretsStatus: () => ipcRenderer.invoke("secrets:status"),
   saveSecrets: (patch) => ipcRenderer.invoke("secrets:save", patch),
   importSecretsFromConfig: () => ipcRenderer.invoke("secrets:import-config"),

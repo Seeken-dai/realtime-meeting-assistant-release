@@ -35,10 +35,25 @@ except ImportError:                      # 没有声纹依赖时不影响纯转�
     clip_spans = None  # type: ignore
     split_text_by_spans = None  # type: ignore
 
+import audio_constants
+
 try:
-    import config
+    import config as _user_config
 except ImportError:
-    sys.exit("未找到 config.py")
+    _user_config = None
+
+SAMPLE_RATE = int(
+    getattr(_user_config, "SAMPLE_RATE", audio_constants.SAMPLE_RATE)
+    or audio_constants.SAMPLE_RATE
+)
+CHANNELS = int(
+    getattr(_user_config, "CHANNELS", audio_constants.CHANNELS)
+    or audio_constants.CHANNELS
+)
+FRAME_MS = int(
+    getattr(_user_config, "FRAME_MS", audio_constants.FRAME_MS)
+    or audio_constants.FRAME_MS
+)
 
 try:
     from suggest import normalize_scene
@@ -291,6 +306,54 @@ MAX_CONTEXT_ITEMS = 40
 DEBOUNCE_SEC = 3.0
 MIN_INTERVAL_SEC = 20.0
 MIN_NEW_CHARS = 40
+# 意图感知快通参数：对方抛明确短问句或典型需求/商务风险钩子时，
+# 不再被 40 字死门槛和 20s 死冷却吞掉。
+URGENT_DEBOUNCE_SEC = 1.5
+URGENT_MIN_INTERVAL_SEC = 12.0
+URGENT_MIN_CHARS = 6
+# 滚动会议摘要触发阈值：已滑出最近 1200 字上下文窗口的旧对话每新增 ≥900 字时后台更新摘要。
+BRIEF_UPDATE_MIN_CHARS = 900
+
+# 纯寒暄/附和短句：不计入有效发言增量，避免浪费冷却窗口或刷出废卡。
+_FILLER_TOKEN_PATTERN = re.compile(
+    r"^(?:嗯+|哦+|啊+|哈+|哎+|呃+|行|好|好的|好嘞|好吧|可以|可以的|没问题|明白|明白了|"
+    r"收到|了解|了解了|对|对的|对对对|是的|没错|确实|挺好|挺好的|知道了|听到了|"
+    r"您说|你说|您继续|你继续|继续吧|往下说|接着说|谢谢|感谢|辛苦|辛苦了|没事|没事儿|"
+    r"ok|okay|yes|yeah|gotit|sure)+$",
+    re.IGNORECASE,
+)
+
+# 明确发问/高信号意图短语：命中时即使字数不足 40 字也应尽快给建议。
+_URGENT_QUESTION_PATTERN = re.compile(
+    r"[？?]\s*$|"
+    r"(?:吗|么)\s*[。！!]*\s*$|"
+    r"(?:多少钱|怎么报价|报价多少|费用怎么|收费标准|多久能|什么时候能|几周|几天能|"
+    r"能不能|支不支持|支持吗|有没有|可以吗|行不行|可不可以|包含吗|算不算|免费吗|"
+    r"怎么做|怎么对接|怎么集成|怎么部署|怎么迁移|怎么保证|为什么|啥区别|什么区别|"
+    r"如何对接|如何保证|是否支持|能否支持|能否提供)"
+)
+
+_URGENT_RISK_PATTERN = re.compile(
+    r"(?:简单改一下|顺手改|加个字段|免费送|底线|来不及|高并发|私有化|信创|等保|国产化|"
+    r"SLA|兜底|赔偿|违约|排期|工期|上线时间|合同|报价)"
+)
+
+
+def classify_utterance_trigger(text):
+    """对对方单条发言做零延迟触发分类：'filler' | 'urgent' | 'normal'。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return "filler"
+    compact = re.sub(r"[\s，。、！!；;：:…,.~～\-—]+", "", raw)
+    if not compact:
+        return "filler"
+    if len(compact) <= 16 and _FILLER_TOKEN_PATTERN.match(compact):
+        return "filler"
+    if len(compact) >= URGENT_MIN_CHARS and _URGENT_QUESTION_PATTERN.search(raw):
+        return "urgent"
+    if len(compact) >= 8 and _URGENT_RISK_PATTERN.search(raw):
+        return "urgent"
+    return "normal"
 
 # --wav-in 回放放完后的收尾等待（真实会议里这段由"用户点结束"覆盖）。
 # 下限要盖住「最后一句 final 的送达延迟 + debounce」，否则最后一轮建议会被切掉。
@@ -393,9 +456,9 @@ def test_device(device_index, duration):
     started = time.time()
     try:
         with MicStream(
-            sample_rate=config.SAMPLE_RATE,
-            channels=config.CHANNELS,
-            frame_ms=config.FRAME_MS,
+            sample_rate=SAMPLE_RATE,
+            channels=CHANNELS,
+            frame_ms=FRAME_MS,
             device=device_index,
         ) as mic:
             emit("device_test_status", status="listening", device=device_index)
@@ -442,9 +505,17 @@ class BridgeSession:
         self._last_final_at = 0
         self.audio_clock = audio_clock
         self._last_final_audio_end_ms = {}
-        # 频率闸门状态：上批自动建议的时刻，以及此后对方新说的字数
+        # 频率闸门状态：上批自动建议的时刻，以及此后对方新说的字数与高信号标记
         self._last_auto_fire_at = 0.0
         self._new_chars = 0
+        self._urgent_pending = False
+        self._suggestion_seq = 0
+        # P1 会中记忆：滚动会议摘要、最近建议去重/采纳历史、以及会中实时 Markdown 笔记
+        self._running_brief = ""
+        self._brief_summarized_idx = 0
+        self._brief_busy = False
+        self._recent_feedback = []
+        self._meeting_notes = ""
         self._on_first_final = on_first_final
         # 生成期间的新转写只保留一个“最新上下文待处理”标记；
         # 当前请求结束后最多补一轮，避免持续讲话形成排队刷屏。
@@ -739,6 +810,7 @@ class BridgeSession:
         transcript_events = []
         with self._lock:
             new_chars = 0
+            has_urgent = False
             for piece_text, piece_speaker, piece_start_ms, piece_end_ms in parts:
                 piece_text = (piece_text or "").strip()
                 if not piece_text:
@@ -775,17 +847,29 @@ class BridgeSession:
                     "audioEndMs": piece_end_ms,
                 })
                 if piece_name != "我":
-                    # 只统计对方的发言量：闸门问的是"对方有没有说出新东西"
-                    new_chars += len(piece_text)
+                    # 只统计对方有信息量的发言：纯附和/寒暄不计入增量，不消耗冷却窗口；
+                    # 明确短问句或风险钩子标记为 urgent，走快通门槛。
+                    kind = classify_utterance_trigger(piece_text)
+                    if kind != "filler":
+                        new_chars += len(piece_text)
+                        if kind == "urgent":
+                            has_urgent = True
             if self.engine is None or self._suggestions_paused or new_chars == 0:
                 pass
             else:
                 self._new_chars += new_chars
+                if has_urgent:
+                    self._urgent_pending = True
                 if self._busy:
                     self._latest_context_pending = True
                     self._pending_merge_count += 1
                 else:
-                    self._arm_timer(self.debounce_sec)
+                    delay = (
+                        min(self.debounce_sec, URGENT_DEBOUNCE_SEC)
+                        if self._urgent_pending
+                        else self.debounce_sec
+                    )
+                    self._arm_timer(delay)
         for event in transcript_events:
             emit("transcript", isFinal=True, **event)
 
@@ -871,17 +955,150 @@ class BridgeSession:
         with self._lock:
             if self._suggestions_paused or self._busy:
                 return
-            remaining = MIN_INTERVAL_SEC - (time.time() - self._last_auto_fire_at)
+            urgent = self._urgent_pending
+            min_interval = URGENT_MIN_INTERVAL_SEC if urgent else MIN_INTERVAL_SEC
+            min_chars = URGENT_MIN_CHARS if urgent else MIN_NEW_CHARS
+            remaining = min_interval - (time.time() - self._last_auto_fire_at)
             if remaining > 0:
                 self._arm_timer(remaining)
                 return
             # 新增内容不足时等待下一轮对话，不再提取结构化决策或待办。
-            if self._new_chars < MIN_NEW_CHARS:
+            if self._new_chars < min_chars:
                 return
             self._pending_timer = None
-        self.fire_suggestion(trigger="auto")
+        self.fire_suggestion(trigger="auto_urgent" if urgent else "auto")
+
+    @staticmethod
+    def _extract_trigger_excerpt(context):
+        """提取触发本批建议的对方核心原话锚点（≤48 字），帮助用户一眼对应话题。"""
+        if not context:
+            return ""
+        text = ""
+        for item in reversed(context):
+            if item.get("speaker") != "我":
+                candidate = str(item.get("text") or "").strip()
+                if candidate:
+                    text = candidate
+                    break
+        if not text:
+            text = str(context[-1].get("text") or "").strip()
+        text = re.sub(r"\s+", " ", text)
+        if len(text) > 48:
+            text = text[:47] + "…"
+        return text
+
+    def _maybe_schedule_brief_update(self):
+        """若已有足够多旧对话滑出最近 1200 字窗口，后台异步刷新滚动会议摘要。"""
+        if self.engine is None or not hasattr(self.engine, "summarize_brief"):
+            return
+        with self._lock:
+            if self._brief_busy:
+                return
+            recent_len = len(self._recent_context())
+            cutoff = max(0, len(self.transcript) - recent_len)
+            if cutoff <= self._brief_summarized_idx:
+                return
+            older = self.transcript[self._brief_summarized_idx:cutoff]
+            older_chars = sum(len(str(item.get("text") or "")) for item in older)
+            if older_chars < BRIEF_UPDATE_MIN_CHARS:
+                return
+            prev_brief = self._running_brief
+            self._brief_busy = True
+
+        def _worker():
+            try:
+                updated = self.engine.summarize_brief(prev_brief, older)
+                with self._lock:
+                    if updated:
+                        self._running_brief = updated
+                    self._brief_summarized_idx = max(self._brief_summarized_idx, cutoff)
+            finally:
+                with self._lock:
+                    self._brief_busy = False
+
+        threading.Thread(target=_worker, daemon=True, name="running-brief").start()
+
+    def set_tone(self, tone, custom_tone_prompt=None):
+        """会中动态热切换应答风格，并广播给主窗口与悬浮窗。"""
+        if self.engine is None or not hasattr(self.engine, "set_tone"):
+            return
+        with self._lock:
+            info = self.engine.set_tone(tone, custom_tone_prompt=custom_tone_prompt)
+        emit("tone_changed", responseTone=info["tone"], label=info["label"])
+
+    def update_notes(self, markdown):
+        """同步会中 Markdown 笔记（截断至最新 800 字）供后续建议与问答参考。"""
+        with self._lock:
+            self._meeting_notes = str(markdown or "").strip()[-800:]
+
+    def record_adopted(self, batch_id, position=None, intent="", script=""):
+        """记录用户采纳的话术，用于下轮去重，并同步广播给主窗口/悬浮窗。"""
+        batch_id = str(batch_id or "").strip()
+        with self._lock:
+            matched = None
+            for entry in reversed(self._recent_feedback):
+                if batch_id and entry.get("streamId") == batch_id:
+                    matched = entry
+                    break
+            if matched is not None:
+                matched["adoptedIntent"] = str(intent or "").strip()
+                matched["adoptedScript"] = str(script or "").strip()
+            elif script or intent:
+                self._recent_feedback.append({
+                    "streamId": batch_id,
+                    "intents": [str(intent or "").strip()] if intent else [],
+                    "adoptedIntent": str(intent or "").strip(),
+                    "adoptedScript": str(script or "").strip(),
+                })
+                self._recent_feedback = self._recent_feedback[-2:]
+        if batch_id and isinstance(position, int):
+            emit(
+                "suggestion_adopted",
+                batchId=batch_id,
+                position=position,
+            )
+
+    def rewrite_suggestion(
+        self,
+        batch_id,
+        position,
+        script,
+        intent="",
+        mode="shorter",
+        hits=None,
+        original_type="advisory",
+        original_references=None,
+        original_evidence=None,
+    ):
+        """单卡一键换个说法（异步执行，不阻塞自动建议主通道）。"""
+        if self.engine is None or not hasattr(self.engine, "rewrite_suggestion"):
+            emit("error", stage="rewrite", message="当前模型不支持单条改写", fatal=False)
+            return
+        started = time.time()
+        try:
+            rewritten = self.engine.rewrite_suggestion(
+                script=script,
+                intent=intent,
+                mode=mode,
+                hits=hits or [],
+                original_type=original_type,
+                original_references=original_references or [],
+                original_evidence=original_evidence or [],
+            )
+            emit(
+                "suggestion_rewritten",
+                batchId=str(batch_id or ""),
+                position=int(position),
+                mode=str(mode or "shorter"),
+                suggestion=_public_suggestion(rewritten),
+                elapsed=round(time.time() - started, 3),
+                at=time.time(),
+            )
+        except Exception as exc:
+            emit("error", stage="rewrite", message=f"换个说法失败：{exc}", fatal=False)
 
     def fire_suggestion(self, trigger="auto"):
+        self._maybe_schedule_brief_update()
         with self._lock:
             if self._suggestions_paused:
                 return
@@ -893,37 +1110,109 @@ class BridgeSession:
             if not context:
                 return
             context_range = self._context_range(context)
+            trigger_excerpt = self._extract_trigger_excerpt(context)
+            running_brief = self._running_brief
+            recent_feedback = [dict(x) for x in self._recent_feedback[-2:]]
+            meeting_notes = self._meeting_notes
             merge_count = self._pending_merge_count
             self._pending_merge_count = 0
             self._latest_context_pending = False
             self._new_chars = 0
+            self._urgent_pending = False
+            self._suggestion_seq += 1
+            stream_id = f"sug-{self._suggestion_seq}-{int(time.time() * 1000)}"
             self._busy = True
-        emit("suggestion_status", status="generating", trigger=trigger, scene=self.scene)
+        emit(
+            "suggestion_status",
+            status="generating",
+            streamId=stream_id,
+            trigger=trigger,
+            triggerExcerpt=trigger_excerpt,
+            scene=self.scene,
+            expectedCount=self.suggestion_count,
+        )
         started = time.time()
-        try:
-            # 主程序入口已把 fd1 重定向到 stderr（_install_protocol_stdout），
-            # 引擎的 print 天然落 stderr，无需不可靠的 redirect_stdout 补丁。
-            result = self.engine.suggest(
-                context, count=self.suggestion_count
-            )
+        first_latency_box = [None]
+        streamed_count_box = [0]
+
+        def _on_suggestion_item(index, item, hits, first_lat):
             with self._lock:
                 if self._suggestions_paused:
                     return
+            if first_latency_box[0] is None and first_lat is not None:
+                first_latency_box[0] = first_lat
+            streamed_count_box[0] += 1
+            emit(
+                "suggestion_item",
+                streamId=stream_id,
+                index=index,
+                suggestion=_public_suggestion(item),
+                hits=hits,
+                context=context_range,
+                triggerExcerpt=trigger_excerpt,
+                firstLatency=first_latency_box[0],
+                elapsed=round(time.time() - started, 3),
+                trigger=trigger,
+                expectedCount=self.suggestion_count,
+                at=time.time(),
+            )
+
+        try:
+            import inspect
+
+            suggest_params = inspect.signature(self.engine.suggest).parameters
+            suggest_kwargs = {"count": self.suggestion_count}
+            if "on_suggestion" in suggest_params:
+                suggest_kwargs["on_suggestion"] = _on_suggestion_item
+            if "running_brief" in suggest_params:
+                suggest_kwargs["running_brief"] = running_brief
+            if "recent_feedback" in suggest_params:
+                suggest_kwargs["recent_feedback"] = recent_feedback
+            if "meeting_notes" in suggest_params:
+                suggest_kwargs["meeting_notes"] = meeting_notes
+            result = self.engine.suggest(context, **suggest_kwargs)
+            public_suggestions = [
+                _public_suggestion(s) for s in result.get("suggestions", [])
+            ]
+            with self._lock:
+                if self._suggestions_paused:
+                    return
+                if public_suggestions and not result.get("error"):
+                    self._recent_feedback.append({
+                        "streamId": stream_id,
+                        "intents": [
+                            str(s.get("intent") or "").strip()
+                            for s in public_suggestions
+                            if s.get("intent")
+                        ],
+                        "adoptedIntent": "",
+                        "adoptedScript": "",
+                    })
+                    self._recent_feedback = self._recent_feedback[-2:]
             emit(
                 "suggestions",
-                suggestions=[
-                    _public_suggestion(s) for s in result.get("suggestions", [])
-                ],
+                streamId=stream_id,
+                suggestions=public_suggestions,
                 hits=result.get("hits", []),
                 # 生成失败要如实上报，让界面显示"可重试"而不是假装有建议
                 parseError=result.get("error"),
                 context=context_range,
+                triggerExcerpt=trigger_excerpt,
                 elapsed=round(time.time() - started, 3),
                 trigger=trigger,
                 runtime={
                     "provider": getattr(self.engine, "provider", ""),
                     "model": getattr(self.engine, "model", ""),
+                    "tone": getattr(self.engine, "tone", ""),
                     "elapsed": round(time.time() - started, 3),
+                    "firstLatency": (
+                        result.get("firstLatency")
+                        if result.get("firstLatency") is not None
+                        else first_latency_box[0]
+                    ),
+                    "streamedCount": streamed_count_box[0],
+                    "hasBrief": bool(running_brief),
+                    "hasNotes": bool(meeting_notes),
                     "trigger": trigger,
                     "timeoutStage": (result.get("error") or {}).get("timeoutStage"),
                     "errorKind": (result.get("error") or {}).get("kind"),
@@ -946,9 +1235,15 @@ class BridgeSession:
                 self._last_auto_fire_at = time.time()
                 if self._latest_context_pending and self._new_chars > 0 and not self._suggestions_paused:
                     # 只补一轮最新上下文；中间收到多少段都由一个计数合并。
-                    self._arm_timer(self.debounce_sec)
+                    delay = (
+                        min(self.debounce_sec, URGENT_DEBOUNCE_SEC)
+                        if self._urgent_pending
+                        else self.debounce_sec
+                    )
+                    self._arm_timer(delay)
                 else:
                     self._new_chars = 0
+                    self._urgent_pending = False
                     self._latest_context_pending = False
                     self._pending_merge_count = 0
 
@@ -988,6 +1283,8 @@ class BridgeSession:
             with self._lock:
                 context = self._recent_context()
                 context_range = self._context_range(context)
+                running_brief = self._running_brief
+                meeting_notes = self._meeting_notes
             emit("answer_status", status="generating", question=question)
             started = time.time()
             first_at = [None]
@@ -1001,17 +1298,33 @@ class BridgeSession:
                 emit("answer_delta", question=question, delta=piece)
 
             try:
-                result = self.engine.answer(question, context, on_delta=on_delta)
+                import inspect
+
+                ans_params = inspect.signature(self.engine.answer).parameters
+                ans_kwargs = {"on_delta": on_delta}
+                if "running_brief" in ans_params:
+                    ans_kwargs["running_brief"] = running_brief
+                if "meeting_notes" in ans_params:
+                    ans_kwargs["meeting_notes"] = meeting_notes
+                result = self.engine.answer(question, context, **ans_kwargs)
                 hits = result.get("hits", [])
+                # grounded 优先使用引擎的真实引用核验结果，不再粗暴按 bool(hits) 判定
+                grounded = (
+                    bool(result.get("grounded"))
+                    if "grounded" in result
+                    else bool(hits)
+                )
+                references = result.get("references")
+                if references is None:
+                    references = [h.get("source") for h in hits if h.get("source")] if grounded else []
                 emit(
                     "answer",
                     question=question,
                     answer=result.get("answer", ""),
                     hits=hits,
-                    # 检索为空时回答里不可能有知识库依据。此前桌面端把问答卡
-                    # 硬编码成"有依据"，未关联任何文档时也照样显示 —— 必须由
-                    # 实际检索结果说了算。
-                    grounded=bool(hits),
+                    grounded=grounded,
+                    references=references,
+                    sensitive=result.get("sensitive") or None,
                     context=context_range,
                     elapsed=round(time.time() - started, 3),
                     firstToken=first_at[0] and round(first_at[0] - started, 3),
@@ -1082,6 +1395,36 @@ def command_loop(
             session.set_me(command.get("speakerId"))
         if command.get("command") == "correct_live_speaker":
             session.correct_live_speaker(command.get("utteranceIds"), command.get("isMe"))
+        if command.get("command") == "set_tone" and command.get("tone"):
+            session.set_tone(
+                str(command.get("tone")),
+                custom_tone_prompt=command.get("customTonePrompt"),
+            )
+        if command.get("command") == "update_notes":
+            session.update_notes(command.get("markdown") or "")
+        if command.get("command") == "adopt_suggestion":
+            session.record_adopted(
+                batch_id=command.get("batchId") or "",
+                position=command.get("position"),
+                intent=command.get("intent") or "",
+                script=command.get("script") or "",
+            )
+        if command.get("command") == "rewrite_suggestion" and command.get("script"):
+            threading.Thread(
+                target=session.rewrite_suggestion,
+                kwargs={
+                    "batch_id": command.get("batchId") or "",
+                    "position": int(command.get("position") or 0),
+                    "script": str(command.get("script") or ""),
+                    "intent": str(command.get("intent") or ""),
+                    "mode": str(command.get("mode") or "shorter"),
+                    "hits": command.get("hits") if isinstance(command.get("hits"), list) else [],
+                    "original_type": str(command.get("level") or "advisory"),
+                    "original_references": command.get("references") if isinstance(command.get("references"), list) else [],
+                    "original_evidence": command.get("evidence") if isinstance(command.get("evidence"), list) else [],
+                },
+                daemon=True,
+            ).start()
         if command.get("command") == "ask" and command.get("question"):
             threading.Thread(
                 target=session.ask,
@@ -1110,15 +1453,13 @@ def wait_for_recording_start(
 def _resolve_doc_paths(args):
     """解析本场会议选中的知识文档。
 
-    ⚠️ 知识范围隔离：桌面端必须显式传入本场允许使用的文档路径。
+    ⚠️ 知识范围隔离：桌面端必须显式传入本场允许使用的文档路径（--docs-file）。
     只有在完全未指定时（如命令行独立调试）才回退到全局 docs/ 目录 ——
     正式会议链路绝不应走到那个回退分支，否则会串用其它项目的资料。
     """
-    if args.docs_file:
+    if getattr(args, "docs_file", None):
         with open(args.docs_file, "r", encoding="utf-8") as f:
             return json.load(f)
-    if args.docs:
-        return json.loads(args.docs)
     return None
 
 
@@ -1157,7 +1498,7 @@ class LiveCapture:
     """Write WAV independently of model startup. Only the ASR backlog is bounded."""
     def __init__(self, source, begin, stop, paused, open_recorder, online, startup):
         self.source, self.stop, self.paused = source, stop, paused
-        self.pending = queue.Queue(maxsize=max(1, 120000 // config.FRAME_MS))
+        self.pending = queue.Queue(maxsize=max(1, 120000 // FRAME_MS))
         self.frame_paused = False
         self.reported = False
         self.saved = None
@@ -1249,8 +1590,8 @@ def _open_recorder(args, online_mode):
                     track_paths["system"] = args.system_audio_out
             recorder = AudioRecorder(
                 args.audio_out,
-                config.SAMPLE_RATE,
-                config.CHANNELS,
+                SAMPLE_RATE,
+                CHANNELS,
                 track_paths=track_paths,
             )
             emit(
@@ -1297,18 +1638,18 @@ def run(args):
                 )
                 return
             source = OnlineMeetingStream(
-                sample_rate=config.SAMPLE_RATE,
-                channels=config.CHANNELS,
-                frame_ms=config.FRAME_MS,
+                sample_rate=SAMPLE_RATE,
+                channels=CHANNELS,
+                frame_ms=FRAME_MS,
                 device=args.device,
                 enable_hpf=getattr(args, "audio_hpf", False),
                 enable_agc=getattr(args, "audio_agc", False),
             )
         else:
             source = MicStream(
-                sample_rate=config.SAMPLE_RATE,
-                channels=config.CHANNELS,
-                frame_ms=config.FRAME_MS,
+                sample_rate=SAMPLE_RATE,
+                channels=CHANNELS,
+                frame_ms=FRAME_MS,
                 device=args.device,
                 enable_hpf=getattr(args, "audio_hpf", False),
                 enable_agc=getattr(args, "audio_agc", False),
@@ -1358,7 +1699,12 @@ def _run_session(args, session_holder, stop_event, recording_paused, begin_event
         documentCount=len({c["source"] for c in kb.chunks}),
         chunkCount=len(kb.chunks),
     )
-    local_asr = (args.asr_provider or providers._cfg("ASR_PROVIDER", default="xfyun")) == "local"
+    resolved_asr_provider = (
+        providers.sanitize_option(args.asr_provider)
+        or providers.sanitize_option(providers._cfg("ASR_PROVIDER"))
+        or providers.DEFAULT_ASR_PROVIDER
+    )
+    local_asr = resolved_asr_provider == "local"
     try:
         engine = providers.build_llm(
             kb,
@@ -1402,9 +1748,33 @@ def _run_session(args, session_holder, stop_event, recording_paused, begin_event
             from providers import _cfg as _prov_cfg
 
             terms = load_hotwords_file(hotwords_path)
-            resolved_asr = (asr_provider or _prov_cfg("ASR_PROVIDER", default="xfyun") or "xfyun")
+            if terms and hasattr(kb, "set_glossary_terms"):
+                kb.set_glossary_terms(terms)
+            resolved_asr = (
+                providers.sanitize_option(asr_provider)
+                or providers.sanitize_option(_prov_cfg("ASR_PROVIDER"))
+                or providers.DEFAULT_ASR_PROVIDER
+            )
             if terms and str(resolved_asr).lower() in ("aliyun", "ali", "dashscope"):
-                if vocabulary_id:
+                resolved_asr_model = (
+                    providers.sanitize_option(getattr(args, "asr_model", None))
+                    or providers.sanitize_option(_prov_cfg("ALIYUN_ASR_MODEL"))
+                    or providers.DEFAULT_ALIYUN_ASR_MODEL
+                )
+                if not providers.asr_capabilities("aliyun", resolved_asr_model)["supports_hotwords"]:
+                    vocabulary_id = None
+                    emit(
+                        "status",
+                        stage="hotwords",
+                        hotwordStatus="unsupported",
+                        hotwordCount=len(terms),
+                        hotwordReason=f"当前模型「{resolved_asr_model}」不支持云端热词表",
+                        message=(
+                            f"专有名词库有 {len(terms)} 个词，"
+                            f"当前模型「{resolved_asr_model}」不支持云端热词表，词库仍保留"
+                        ),
+                    )
+                elif vocabulary_id:
                     sync_warning = getattr(asr_hotwords, "LAST_SYNC_DIAGNOSTIC", None)
                     emit(
                         "status",
@@ -1427,11 +1797,6 @@ def _run_session(args, session_holder, stop_event, recording_paused, begin_event
                         message=f"正在同步专有名词 {len(terms)} 个（阿里热词）",
                     )
                     api_key = _prov_cfg("ALIYUN_ASR_KEY", "ALIYUN_API_KEY")
-                    resolved_asr_model = (
-                        getattr(args, "asr_model", None)
-                        or _prov_cfg("ALIYUN_ASR_MODEL")
-                        or providers.DEFAULT_ALIYUN_ASR_MODEL
-                    )
                     vocabulary_id = ensure_aliyun_vocabulary_id(
                         terms,
                         api_key=api_key,
@@ -1608,20 +1973,20 @@ def _run_session(args, session_holder, stop_event, recording_paused, begin_event
         if online_mode:
             channel_clocks = {
                 SPEAKER_ID_ME: RecordingSampleClock(
-                    config.SAMPLE_RATE, config.CHANNELS
+                    SAMPLE_RATE, CHANNELS
                 ),
                 SPEAKER_ID_OTHER: RecordingSampleClock(
-                    config.SAMPLE_RATE, config.CHANNELS
+                    SAMPLE_RATE, CHANNELS
                 ),
             }
         else:
             audio_clock = RecordingSampleClock(
-                config.SAMPLE_RATE, config.CHANNELS
+                SAMPLE_RATE, CHANNELS
             )
 
     session = BridgeSession(
         engine,
-        SPEAKER_ID_ME if online_mode else args.me,
+        SPEAKER_ID_ME if online_mode else None,
         me_detector=me_detector,
         voiceprint_mode=voiceprint_mode,
         debounce_sec=getattr(args, "silence_seconds", None) or DEBOUNCE_SEC,
@@ -1634,20 +1999,6 @@ def _run_session(args, session_holder, stop_event, recording_paused, begin_event
     session_holder["session"] = session
     if "suggestionsPaused" in session_holder:
         session.set_suggestions_paused(session_holder["suggestionsPaused"])
-    emit(
-        "suggestion_config",
-        silenceSeconds=session.debounce_sec,
-        suggestionCount=session.suggestion_count,
-        minIntervalSec=MIN_INTERVAL_SEC,
-        minNewChars=MIN_NEW_CHARS,
-        scene=session.scene,
-        tone=getattr(engine, "tone", "direct"),
-        toneLabel=getattr(engine, "tone_label", "直率务实（产研内推）"),
-        provider=getattr(engine, "provider", ""),
-        model=getattr(engine, "model", ""),
-        timeoutSeconds=getattr(engine, "live_suggestion_timeout", 12),
-        retryAttempts=2,
-    )
     emit(
         "meeting_mode",
         mode="online" if online_mode else "in_person",
@@ -1705,6 +2056,8 @@ def _run_session(args, session_holder, stop_event, recording_paused, begin_event
         is_aliyun = asr_client.__class__.__name__ == "AliyunASR"
         if is_aliyun:
             language_hints = list(getattr(asr_client, "language_hints", []) or [])
+            supports_lang = bool(getattr(asr_client, "supports_lang", bool(language_hints)))
+            supports_hotwords = bool(getattr(asr_client, "supports_hotwords", True))
             model = str(getattr(asr_client, "model", "") or "")
             sample_rate = asr_client.output_sample_rate
             emit(
@@ -1713,12 +2066,15 @@ def _run_session(args, session_holder, stop_event, recording_paused, begin_event
                 provider="aliyun",
                 model=model,
                 languageHints=language_hints,
+                supportsLang=supports_lang,
+                supportsHotwords=supports_hotwords,
                 sampleRate=sample_rate,
-                vocabularyConfigured=bool(getattr(asr_client, "vocabulary_id", None)),
+                vocabularyConfigured=bool(getattr(asr_client, "vocabulary_id", None) and supports_hotwords),
                 channel=channel,
                 message=(
                     f"阿里 ASR 实际启动参数：model={model}，"
-                    f"language_hints={language_hints}，sample_rate={sample_rate}"
+                    + (f"language_hints={language_hints}，" if language_hints else "语种=模型自动，")
+                    + f"sample_rate={sample_rate}"
                 ),
             )
         if hasattr(asr_client, "set_state_callback"):
@@ -1853,9 +2209,9 @@ def _run_session(args, session_holder, stop_event, recording_paused, begin_event
             return
         source = WavStream(
             args.wav_in,
-            sample_rate=config.SAMPLE_RATE,
-            channels=config.CHANNELS,
-            frame_ms=config.FRAME_MS,
+            sample_rate=SAMPLE_RATE,
+            channels=CHANNELS,
+            frame_ms=FRAME_MS,
             speed=getattr(args, "wav_speed", 1.0) or 1.0,
             on_progress=lambda done, total: emit(
                 "replay_progress",
@@ -2087,7 +2443,6 @@ def main():
     parser.add_argument("--list-devices", action="store_true")
     parser.add_argument("--test-device", type=int)
     parser.add_argument("--test-duration", type=float, default=6)
-    parser.add_argument("--me")
     parser.add_argument("--device", type=int)
     parser.add_argument(
         "--meeting-mode",
@@ -2121,9 +2476,8 @@ def main():
     # 识别语种：zh / en / zh_en。限制自动语种识别串出日文等（见 HANDOFF / 设置页）
     parser.add_argument("--asr-lang", dest="asr_lang",
                         help="识别语种：zh / en / zh_en（默认读 ASR_LANG 或 zh_en）")
-    # 本场会议的知识范围。docs-file 优先，避免文档很多时超出命令行长度限制。
-    parser.add_argument("--docs", help="选中文档路径的 JSON 数组")
-    parser.add_argument("--docs-file", help="存放上述 JSON 的临时文件路径")
+    # 本场会议的知识范围（使用临时 JSON 文件避免命令行长度限制）。
+    parser.add_argument("--docs-file", help="存放选中文档路径 JSON 数组的临时文件路径")
     parser.add_argument(
         "--hotwords-file",
         dest="hotwords_file",

@@ -134,7 +134,7 @@ def main():
     engine = providers.build_llm(kb, me_name=ME, provider=args.provider,
                                  model=args.model)
     print(f"  建议模型：{engine.label} / {engine.model}"
-          f"　|　检索：{'本地关键词' if kb._local else '云端向量'}")
+          "　|　检索：本地关键词")
 
     # ── 手动提问模式 ──
     if args.ask or args.interactive:

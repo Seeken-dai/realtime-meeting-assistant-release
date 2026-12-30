@@ -1,6 +1,6 @@
 # 双仓库 Windows 发布流程
 
-流程整理：2026-09-07；当前版本见 `app/package.json`，已完成发布证据见文末索引。下方命令以 v0.1.8 示范，执行时统一替换为目标版本。
+流程整理：2026-12-30；当前版本见 `app/package.json`，已完成发布证据见文末索引。下方命令以 v0.1.8 示范，执行时统一替换为目标版本。
 
 ## 1. 先辨认仓库与授权范围
 
@@ -90,7 +90,7 @@ try {
 
 每步都检查退出码，失败时不要继续打包或发布。DSP 测试在 `poc` 下作为模块直接执行，保证 Python 模块导入路径正确；不要改成 `unittest` 加载，它是函数式自检脚本，会导致零项测试的假通过。
 
-`package.ps1` 会构建前端、按白名单复制 Python 文件、将 `config.example.py` 作为包内 `config.py`、检查运行时导入并生成 NSIS。`audio_dsp.py` 是麦克风链路依赖，不能漏掉。不得直接复制开发配置。
+`package.ps1` 会构建前端、按白名单复制运行时 Python 文件（含 `audio_constants.py`、`audio_dsp.py`）与 `local_asr_models.json`、检查运行时导入与无凭据状态输出并生成 NSIS。安装包不再附带 `config.py`（桌面端通过加密存储注入环境变量）；不得将本机开发 `poc/config.py` 打包进入安装包。
 
 必要的笔记验证在 `app/` 下运行 `npm run test:notes`、`npm run test:store`。交互测试需安装 Playwright，并用 `PLAYWRIGHT_MODULE` 指定实际模块路径：
 
@@ -113,7 +113,7 @@ Remove-Item Env:NOTES_APP_ASAR
 
 1. 检查安装程序和主程序的 FileVersion/ProductVersion、ASAR 中 package.json 版本。
 2. 解开 ASAR，扫描应用资源；扫描 Python 运行时。复核告警，不能把整个依赖目录一概豁免。
-3. 校验包内 `config.py` 与源码 `config.example.py` 哈希一致，凭据字段为空。确认没有用户数据库、录音、真实知识库、私钥和应用测试数据。
+3. 确认包内**不存在** `config.py`、`.env*`、用户数据库、录音、真实知识库、私钥和应用测试数据，并核对 `audio_constants.py` 及无凭据启动自检正常。
 4. 用构建工具附带的 7-Zip 解开**最终 exe**到独立临时目录，核对主程序与资源和已审查的 unpacked 内容一致。不要为了检查而静默安装到用户目录。
 5. 为 exe 和 blockmap 生成 `SHA256SUMS.txt`，格式为“小写 SHA-256、两个空格、文件名”。将这三份文件及发布文档同步到两个本地 `release/V<版本>/`，逐一比对哈希。
 
@@ -171,5 +171,6 @@ git status --short
 | V0.1.8 | 2026-09-04 | `2d3a6a3` / `2b51c01` | [正式 Release](https://github.com/Seeken-dai/realtime-meeting-assistant-release/releases/tag/v0.1.8) · [验证记录](release/V0.1.8-验证记录.md) |
 | V0.1.9 | 2026-09-07 | `0ae00ff` / `6d67c76` | [正式 Release](https://github.com/Seeken-dai/realtime-meeting-assistant-release/releases/tag/v0.1.9) · [验证记录](release/V0.1.9-验证记录.md) |
 | V0.1.10 | 2026-12-01 | `5265283` / `52b5f33` | [正式 Release](https://github.com/Seeken-dai/realtime-meeting-assistant-release/releases/tag/v0.1.10) · [验证记录](release/V0.1.10-验证记录.md) |
+| V0.1.11 | 2026-12-25 | `759c3fc` / `a666ae3` | [正式 Release](https://github.com/Seeken-dai/realtime-meeting-assistant-release/releases/tag/v0.1.11) · [验证记录](release/V0.1.11-验证记录.md) |
 
-双仓同名版本标签各指向各自发布提交；V0.1.10 发布时已设为 Latest。发布后的文档整理使用后续提交，不移动正式标签、不替换同版本安装包。本文在两个仓库保持一致，仓库专属入口与隐私边界分别维护。
+双仓同名版本标签各指向各自发布提交；V0.1.11 发布时已设为 Latest（发布时间 2026-12-26）。发布后的文档整理使用后续提交，不移动正式标签、不替换同版本安装包。本文在两个仓库保持一致，仓库专属入口与隐私边界分别维护。

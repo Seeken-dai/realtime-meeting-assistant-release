@@ -1,0 +1,217 @@
+/* ==========================================================================
+   Design Tokens — "Quiet Precision Desktop Instrument"
+   Warm alabaster/slate neutrals + refined amber-brass accent
+   Strict 3-tier elevation, 3-value radius scale, >= 11px typography scale
+   ========================================================================== */
+
+:root {
+  color-scheme: light;
+
+  /* Typography */
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI",
+    system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", ui-monospace, SFMono-Regular,
+    Menlo, monospace;
+
+  /* Strict Type Scale — ZERO < 11px CJK text anywhere */
+  --text-xs: 11px;      /* timestamps, micro badges */
+  --text-sm: 12px;      /* labels, metadata, pills */
+  --text-base: 13.5px;  /* buttons, inputs, selects, default UI text */
+  --text-md: 14.5px;    /* transcript & suggestion scripts */
+  --text-lg: 17px;      /* card / section headings */
+  --text-xl: 22px;      /* page titles */
+
+  --leading-tight: 1.25;
+  --leading-normal: 1.5;
+  --leading-relaxed: 1.65;
+
+  /* Strict 3-Value Radius Scale (+ Pill) */
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-lg: 14px;
+  --r-pill: 999px;
+
+  /* 3-Tier Surface Elevation (Light — Alabaster / Warm Slate) */
+  --bg-canvas: #f6f5f2;    /* matches Electron light titleBarOverlay & backgroundColor */
+  --bg-surface: #ffffff;
+  --bg-elevated: #faf9f6;
+  --bg-inset: #eeede8;
+  --bg-hover: rgba(24, 32, 38, 0.045);
+  --bg-active: rgba(24, 32, 38, 0.085);
+
+  /* Borders */
+  --border-subtle: rgba(24, 32, 38, 0.09);
+  --border-default: rgba(24, 32, 38, 0.14);
+  --border-strong: rgba(24, 32, 38, 0.24);
+
+  /* Text Hierarchy (WCAG AA/AAA) */
+  --text-primary: #182026;
+  --text-secondary: #4c5964;
+  --text-muted: #6c7a85;
+  --text-faint: #95a1aa;
+
+  /* Refined Amber-Brass Accent (Light: #fff on #9b6c16 >= 4.6:1 AA) */
+  --accent: #9b6c16;
+  --accent-hover: #835a10;
+  --accent-ink: #ffffff;
+  --accent-soft: #faf1dc;
+  --accent-border: #dec388;
+  --focus-ring: rgba(155, 108, 22, 0.30);
+
+  /* Semantic Status Tokens (Light) */
+  --status-success: #256c44;
+  --status-success-bg: #e7f4ec;
+  --status-success-border: rgba(37, 108, 68, 0.26);
+
+  --status-warning: #9a5b0c;
+  --status-warning-bg: #fdf1df;
+  --status-warning-border: rgba(154, 91, 12, 0.28);
+
+  --status-danger: #bc342b;
+  --status-danger-bg: #fbe9e7;
+  --status-danger-border: rgba(188, 52, 43, 0.28);
+
+  --status-info: #2a6a82;
+  --status-info-bg: #e6f2f6;
+  --status-info-border: rgba(42, 106, 130, 0.26);
+
+  --status-advisory: #46599c;
+  --status-advisory-bg: #eceffa;
+  --status-advisory-border: rgba(70, 89, 156, 0.26);
+
+  --status-muted: #5c6973;
+  --status-muted-bg: #eeede8;
+  --status-muted-border: rgba(24, 32, 38, 0.12);
+
+  /* Speaker Palette (distinct hues, high contrast on light surfaces) */
+  --speaker-1: #256e85;
+  --speaker-2: #754692;
+  --speaker-3: #2a754f;
+  --speaker-4: #ad492e;
+  --speaker-5: #3d58a3;
+  --speaker-6: #8a6418;
+
+  /* Shadows */
+  --shadow-sm: 0 1px 2px rgba(24, 32, 38, 0.06);
+  --shadow-md: 0 6px 20px rgba(24, 32, 38, 0.09), 0 1px 3px rgba(24, 32, 38, 0.06);
+  --shadow-lg: 0 16px 40px rgba(24, 32, 38, 0.14), 0 2px 8px rgba(24, 32, 38, 0.08);
+  --shadow-float: 0 10px 28px rgba(15, 22, 28, 0.20), 0 2px 6px rgba(15, 22, 28, 0.10);
+
+  /* Scrollbar */
+  --scrollbar-thumb: rgba(24, 32, 38, 0.18);
+  --scrollbar-thumb-hover: rgba(24, 32, 38, 0.34);
+
+  /* Shell Dimensions */
+  --titlebar-h: 38px;
+  --rail-collapsed-w: 60px;
+  --rail-expanded-w: 204px;
+  --transport-h: 56px;
+
+  /* Layer Z-Index Scale */
+  --z-sticky: 10;
+  --z-titlebar: 20;
+  --z-popover: 45;
+  --z-drawer: 65;
+  --z-modal: 85;
+  --z-toast: 110;
+
+  /* Legacy Aliases (smooth compatibility for existing helpers/screens) */
+  --paper: var(--bg-canvas);
+  --sheet: var(--bg-surface);
+  --inset: var(--bg-inset);
+  --raised: var(--bg-elevated);
+  --graphite: var(--text-primary);
+  --graphite-2: var(--text-secondary);
+  --graphite-3: var(--text-muted);
+  --graphite-4: var(--text-faint);
+  --rule: var(--border-default);
+  --rule-soft: var(--border-subtle);
+  --rule-strong: var(--border-strong);
+  --brass: var(--accent);
+  --brass-soft: var(--accent-soft);
+  --brass-rule: var(--accent-border);
+  --record: var(--status-danger);
+  --record-soft: var(--status-danger-bg);
+  --evidence: var(--status-success);
+  --evidence-soft: var(--status-success-bg);
+  --advisory: var(--status-advisory);
+  --advisory-soft: var(--status-advisory-bg);
+  --warning: var(--status-warning);
+  --warning-soft: var(--status-warning-bg);
+  --cyan: var(--status-info);
+  --focus: var(--focus-ring);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* 3-Tier Surface Elevation (Dark — Deep Slate Instrument) */
+  --bg-canvas: #111518;    /* matches Electron dark titleBarOverlay & backgroundColor */
+  --bg-surface: #171d22;
+  --bg-elevated: #1f262d;
+  --bg-inset: #0c1013;
+  --bg-hover: rgba(230, 236, 240, 0.06);
+  --bg-active: rgba(230, 236, 240, 0.11);
+
+  /* Borders */
+  --border-subtle: rgba(230, 236, 240, 0.085);
+  --border-default: rgba(230, 236, 240, 0.14);
+  --border-strong: rgba(230, 236, 240, 0.25);
+
+  /* Text Hierarchy */
+  --text-primary: #e7edf1;
+  --text-secondary: #a4b0b9;
+  --text-muted: #7c8994;
+  --text-faint: #58646e;
+
+  /* Refined Amber-Brass Accent (Dark: #181308 on #d8a63c ~8:1 AAA!) */
+  --accent: #d8a63c;
+  --accent-hover: #e5b752;
+  --accent-ink: #181308;
+  --accent-soft: rgba(216, 166, 60, 0.15);
+  --accent-border: rgba(216, 166, 60, 0.36);
+  --focus-ring: rgba(216, 166, 60, 0.38);
+
+  /* Semantic Status Tokens (Dark) */
+  --status-success: #66be8b;
+  --status-success-bg: rgba(102, 190, 139, 0.14);
+  --status-success-border: rgba(102, 190, 139, 0.32);
+
+  --status-warning: #e4a952;
+  --status-warning-bg: rgba(228, 169, 82, 0.14);
+  --status-warning-border: rgba(228, 169, 82, 0.34);
+
+  --status-danger: #ee6c62;
+  --status-danger-bg: rgba(238, 108, 98, 0.14);
+  --status-danger-border: rgba(238, 108, 98, 0.34);
+
+  --status-info: #69b8d1;
+  --status-info-bg: rgba(105, 184, 209, 0.14);
+  --status-info-border: rgba(105, 184, 209, 0.32);
+
+  --status-advisory: #93a7e4;
+  --status-advisory-bg: rgba(147, 167, 228, 0.14);
+  --status-advisory-border: rgba(147, 167, 228, 0.32);
+
+  --status-muted: #98a4ae;
+  --status-muted-bg: rgba(230, 236, 240, 0.07);
+  --status-muted-border: rgba(230, 236, 240, 0.14);
+
+  /* Speaker Palette (Dark) */
+  --speaker-1: #69b8d1;
+  --speaker-2: #be95d9;
+  --speaker-3: #6fc293;
+  --speaker-4: #e48c6f;
+  --speaker-5: #91a8e8;
+  --speaker-6: #d6b159;
+
+  /* Shadows */
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.28);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.38), 0 1px 4px rgba(0, 0, 0, 0.24);
+  --shadow-lg: 0 18px 46px rgba(0, 0, 0, 0.52), 0 2px 10px rgba(0, 0, 0, 0.32);
+  --shadow-float: 0 12px 32px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.34);
+
+  /* Scrollbar */
+  --scrollbar-thumb: rgba(230, 236, 240, 0.18);
+  --scrollbar-thumb-hover: rgba(230, 236, 240, 0.34);
+}

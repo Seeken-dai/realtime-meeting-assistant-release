@@ -65,7 +65,7 @@ sys.modules["dashscope.audio.asr"] = asr
 vocabulary_id = ensure_aliyun_vocabulary_id(
     [{"text": "知识文档中台", "weight": 4}],
     "test-key",
-    target_model="qwen-audio-3.0-asr-flash-streaming",
+    target_model="paraformer-realtime-v2",
     prefix="mc-hot 2026",
 )
 
@@ -73,7 +73,7 @@ assert vocabulary_id == "vocab-test-id"
 assert FakeVocabularyService.created is not None
 assert FakeVocabularyService.created["prefix"] == "mchot2026"
 assert FakeVocabularyService.created["prefix"].isalnum()
-assert FakeVocabularyService.created["target_model"] == "qwen-audio-3.0-asr-flash-streaming"
+assert FakeVocabularyService.created["target_model"] == "paraformer-realtime-v2"
 assert FakeVocabularyService.created["vocabulary"] == [
     {"text": "知识文档中台", "weight": 4}
 ]

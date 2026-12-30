@@ -246,7 +246,86 @@ if asr_aliyun is not None:
         narrowband.send(bytes(1280))  # 40 ms of 16 kHz PCM
         assert live.frames == [bytes(640)]  # 40 ms of 8 kHz PCM
         narrowband.stop()
+
+        # ── 阿里云多模型语种参数分流：paraformer / fun-asr / qwen-audio-3.1 ──
+        asr_aliyun.Recognition = FakeRecognition
+        para = asr_aliyun.AliyunASR(
+            api_key="k", model="paraformer-realtime-v2",
+            language_hints=["zh", "en"], vocabulary_id="v1",
+        )
+        para.start(lambda **kwargs: None)
+        assert FakeRecognition.instances[-1].kwargs["language_hints"] == ["zh", "en"]
+        assert FakeRecognition.instances[-1].kwargs["vocabulary_id"] == "v1"
+        assert para.supports_lang is True and para.supports_hotwords is True
+        para.stop()
+
+        fun_zh = asr_aliyun.AliyunASR(
+            api_key="k", model="fun-asr-realtime",
+            language_hints=["zh"], vocabulary_id="v2",
+        )
+        fun_zh.start(lambda **kwargs: None)
+        assert FakeRecognition.instances[-1].kwargs["language_hints"] == ["zh"]
+        assert FakeRecognition.instances[-1].kwargs["vocabulary_id"] == "v2"
+        fun_zh.stop()
+
+        fun_mix = asr_aliyun.AliyunASR(
+            api_key="k", model="fun-asr-realtime",
+            language_hints=["zh", "en"],
+        )
+        fun_mix.start(lambda **kwargs: None)
+        assert "language_hints" not in FakeRecognition.instances[-1].kwargs
+        assert fun_mix.supports_lang is True and fun_mix.supports_hotwords is True
+        fun_mix.stop()
+
+        qwen = asr_aliyun.AliyunASR(
+            api_key="k", model="qwen-audio-3.1-asr-flash-streaming",
+            language_hints=["zh", "en"], vocabulary_id="ignored",
+        )
+        qwen.start(lambda **kwargs: None)
+        assert "language_hints" not in FakeRecognition.instances[-1].kwargs
+        assert "vocabulary_id" not in FakeRecognition.instances[-1].kwargs
+        assert qwen.supports_lang is False and qwen.supports_hotwords is False
+        qwen.stop()
     finally:
         asr_aliyun.Recognition = original_recognition
 
-print("ok: bridge transcript timing + suggestion context + startup error classification")
+# ── 讯飞大模型 ASR 独立运行（无 asr_xfyun 依赖）、签名、角色切换与幂等 stop() ──
+import asr_xfyun_llm
+
+xf = asr_xfyun_llm.XfyunLlmASR(
+    access_key_id="kid",
+    access_key_secret="ksecret",
+    app_id="appid123",
+    lang="autodialect",
+)
+url = xf._build_url()
+assert url.startswith("wss://office-api-ast-dx.iflyaisol.com/ast/communicate/v1?")
+assert "appId=appid123" in url and "accessKeyId=kid" in url and "signature=" in url
+parsed_events = []
+xf._on_result = lambda **kw: parsed_events.append(kw)
+xf._dispatch_message({
+    "action": "result",
+    "data": {
+        "cn": {
+            "st": {
+                "type": 0,
+                "ed": "1200",
+                "rt": [{
+                    "ws": [
+                        {"cw": [{"w": "你好", "rl": "1"}]},
+                        {"cw": [{"w": "世界", "rl": "0"}]},
+                        {"cw": [{"w": "收到", "rl": "2"}]},
+                    ]
+                }],
+            }
+        }
+    },
+})
+assert parsed_events == [
+    {"text": "你好世界", "speaker": "1", "is_final": True, "end_ms": 1200},
+    {"text": "收到", "speaker": "2", "is_final": True, "end_ms": 1200},
+], parsed_events
+xf.stop()
+xf.stop()  # 幂等关闭不抛异常
+
+print("ok: bridge transcript timing + Aliyun language hints + standalone XfyunLlmASR")

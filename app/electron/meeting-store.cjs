@@ -358,6 +358,7 @@ function positiveAudioSeconds(value) {
 }
 
 const RESPONSE_TONES = ["direct", "business", "challenger", "collaborative", "custom"];
+const { sanitizeRuntimeConfigValue } = require("./settings-store.cjs");
 
 /** runtimeConfig / lastError 的枚举与字段清洗，saveMeetingRecord 与
  *  saveMeetingDelta 共用，保证两条写入路径落库内容一致。 */
@@ -372,11 +373,11 @@ function sanitizeRuntimeConfig(rawRuntime) {
       ? String(rawRuntime.customTonePrompt).slice(0, 2000)
       : undefined;
   return {
-    provider: String(rawRuntime.provider || ""),
-    model: String(rawRuntime.model || ""),
-    asrProvider: String(rawRuntime.asrProvider || ""),
+    provider: sanitizeRuntimeConfigValue(rawRuntime.provider),
+    model: sanitizeRuntimeConfigValue(rawRuntime.model),
+    asrProvider: sanitizeRuntimeConfigValue(rawRuntime.asrProvider),
     // 模型名与应答语气此前没有落库，切换后回看历史会显示成默认值；必须保留。
-    asrModel: String(rawRuntime.asrModel || ""),
+    asrModel: sanitizeRuntimeConfigValue(rawRuntime.asrModel),
     asrLang: String(rawRuntime.asrLang || "zh_en"),
     timeoutSeconds: Number(rawRuntime.timeoutSeconds || 12),
     suggestionCount: Number(rawRuntime.suggestionCount || 3),
@@ -398,10 +399,12 @@ function sanitizeLastError(rawLastError, status) {
       : Date.now(),
   };
   for (const key of ["provider", "model", "kind", "timeoutStage", "cause"]) {
-    if (rawLastError[key] == null || String(rawLastError[key]).trim() === "") {
-      continue;
-    }
-    lastError[key] = String(rawLastError[key]).slice(0, 160);
+    const cleaned =
+      key === "provider" || key === "model"
+        ? sanitizeRuntimeConfigValue(rawLastError[key])
+        : String(rawLastError[key] ?? "").trim();
+    if (!cleaned) continue;
+    lastError[key] = cleaned.slice(0, 160);
   }
   for (const key of ["attempts", "timeoutSeconds"]) {
     if (
@@ -1676,8 +1679,12 @@ function loadMeetingRecord(databasePath, id) {
         at: Number(parsed.at || 0),
       };
       for (const key of ["provider", "model", "kind", "timeoutStage", "cause"]) {
-        if (parsed[key] == null || String(parsed[key]).trim() === "") continue;
-        lastError[key] = String(parsed[key]);
+        const cleaned =
+          key === "provider" || key === "model"
+            ? sanitizeRuntimeConfigValue(parsed[key])
+            : String(parsed[key] ?? "").trim();
+        if (!cleaned) continue;
+        lastError[key] = cleaned;
       }
       for (const key of ["attempts", "timeoutSeconds"]) {
         if (parsed[key] == null || !Number.isFinite(Number(parsed[key]))) continue;
@@ -1693,7 +1700,7 @@ function loadMeetingRecord(databasePath, id) {
   }
 
   const runtimeConfig = meeting.runtime_config_json
-    ? JSON.parse(meeting.runtime_config_json)
+    ? sanitizeRuntimeConfig(JSON.parse(meeting.runtime_config_json))
     : null;
 
   return {

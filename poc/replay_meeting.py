@@ -25,6 +25,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -37,14 +38,21 @@ def user_data_dir() -> str:
 
 
 def load_secrets_env() -> dict:
-    """与 main.cjs pythonProcessEnv 同口径：secrets.json 逐项注入 env。"""
-    env = dict(os.environ)
+    """与 main.cjs pythonProcessEnv 同口径：剥离外部 Python 污染并注入明文 secrets（如有）。"""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper() not in ("PYTHONPATH", "PYTHONHOME")
+    }
     env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONNOUSERSITE"] = "1"
     path = os.path.join(user_data_dir(), "meeting-copilot-secrets.json")
     if os.path.isfile(path):
         try:
             with open(path, encoding="utf-8") as f:
-                for key, value in json.load(f).items():
+                data = json.load(f)
+            if isinstance(data, dict) and not data.get("__encrypted"):
+                for key, value in data.items():
                     if value is not None and str(value).strip():
                         env[key] = str(value)
         except Exception as exc:
@@ -95,7 +103,10 @@ def main():
            "--wav-in", args.wav, "--wav-speed", str(args.speed)]
     # ⚠️ documents 必须显式传（哪怕空数组），否则 Python 侧回退到全局 docs/，
     #    等于跨项目串用资料（HANDOFF §7）。
-    cmd += ["--docs", json.dumps(args.docs or [])]
+    docs_fd, docs_file = tempfile.mkstemp(prefix="replay-docs-", suffix=".json")
+    with os.fdopen(docs_fd, "w", encoding="utf-8") as handle:
+        json.dump(args.docs or [], handle, ensure_ascii=False)
+    cmd += ["--docs-file", docs_file]
     if args.provider:
         cmd += ["--provider", args.provider]
     if args.model:
@@ -175,11 +186,21 @@ def main():
                 transcript.append(event)
                 print(f"[{fmt(event['_t'])}] 【{event.get('speaker')}】"
                       f"{event.get('text')}")
+            elif kind == "suggestion_item":
+                if event.get("index") == 0:
+                    print(f"[{fmt(event['_t'])}] ⚡ 首条建议上屏"
+                          f"（{event.get('trigger')}，首条耗时 {event.get('firstLatency')}s）")
             elif kind == "suggestions":
                 batches.append(event)
+                rt = event.get("runtime") or {}
+                first_part = (
+                    f"，首条 {rt.get('firstLatency')}s"
+                    if rt.get("firstLatency") is not None
+                    else ""
+                )
                 print(f"[{fmt(event['_t'])}] ★ 建议 ×"
                       f"{len(event.get('suggestions') or [])}"
-                      f"（{event.get('trigger')}，耗时 {event.get('elapsed')}s）")
+                      f"（{event.get('trigger')}{first_part}，总耗时 {event.get('elapsed')}s）")
             elif kind == "error":
                 print(f"[{fmt(event['_t'])}] ✗ {event.get('stage')}: "
                       f"{event.get('message')}")
@@ -194,6 +215,10 @@ def main():
             pass
         proc.wait(timeout=30)
         stderr_thread.join(timeout=5)
+        try:
+            os.remove(docs_file)
+        except OSError:
+            pass
 
     stderr = "".join(stderr_chunks)
     ended = next((e for e in reversed(events) if e.get("type") == "ended"), None)
@@ -214,8 +239,14 @@ def main():
         print("  说话人分布：" + "　".join(f"{k} {v} 条" for k, v in by_speaker.items()))
     print(f"建议批次：{len(batches)}")
     for b in batches:
+        rt = b.get("runtime") or {}
+        first_str = (
+            f"首条 {rt.get('firstLatency')}s / "
+            if rt.get("firstLatency") is not None
+            else ""
+        )
         print(f"  · {fmt(b['_t'])} {b.get('trigger')}　"
-              f"{len(b.get('suggestions') or [])} 条　耗时 {b.get('elapsed')}s"
+              f"{len(b.get('suggestions') or [])} 条　{first_str}总耗时 {b.get('elapsed')}s"
               + ("　⚠️ 解析失败" if b.get("parseError") else ""))
     if ended and ended.get("voiceprint"):
         vp = ended["voiceprint"]

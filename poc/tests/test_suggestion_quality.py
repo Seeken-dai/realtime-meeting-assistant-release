@@ -1,13 +1,21 @@
 """话术长度控制与质量评分的无网络回归测试。"""
 
+from types import SimpleNamespace
+from knowledge_base import LocalRetriever, _extract_domain_terms_from_chunks
 from suggest import (
     SUGGESTION_SCRIPT_MAX_CHARS,
+    SuggestionEngine,
+    SuggestionStreamParser,
     _apply_length_limits,
+    _build_retrieval_query,
     _compact_script,
+    _format_memory_sections,
     _norm_ref,
     _postprocess_suggestions,
     SAFE_CLARIFY_SCRIPT,
     _validate,
+    safe_clarify_script,
+    validate_answer,
 )
 from suggestion_benchmark import CASES, evaluate_result, summarize
 
@@ -463,10 +471,226 @@ def test_postprocess_keeps_verified_grounded():
     assert not out[0].get("_reclassified")
 
 
+def test_stream_parser_ndjson_and_wrapped_json():
+    """流式解析器同时兼容 NDJSON 和传统包装 JSON，首条闭合即吐出。"""
+    ndjson_chunks = [
+        '{"intent":"直接回应","script":"可以按月计费，',
+        '具体阶梯价看文档。","type":"grounded","references":["报价.md"]}\n',
+        '{"intent":"追问规模","script":"预计并发多少？{备注}",',
+        '"type":"advisory","references":[]}\n',
+    ]
+    parser = SuggestionStreamParser(max_items=3)
+    got_chunk_1 = parser.feed(ndjson_chunks[0])
+    assert got_chunk_1 == []
+    got_chunk_2 = parser.feed(ndjson_chunks[1])
+    assert len(got_chunk_2) == 1
+    assert got_chunk_2[0]["intent"] == "直接回应"
+    got_chunk_3 = parser.feed(ndjson_chunks[2])
+    assert got_chunk_3 == []
+    got_chunk_4 = parser.feed(ndjson_chunks[3])
+    assert len(got_chunk_4) == 1
+    assert "{备注}" in got_chunk_4[0]["script"]
+
+    # 传统 {"suggestions": [...]} 包装格式也能在第一条闭合时立即吐出
+    wrapped_parser = SuggestionStreamParser(max_items=3)
+    assert wrapped_parser.feed('```json\n{"suggestions":[') == []
+    first_wrapped = wrapped_parser.feed(
+        '{"intent":"首条","script":"先确认接口字段和超时要求。","type":"advisory"},'
+    )
+    assert len(first_wrapped) == 1
+    assert first_wrapped[0]["intent"] == "首条"
+    second_wrapped = wrapped_parser.feed(
+        '{"intent":"次条","script":"补充压测基线。","type":"advisory"}]}\n```'
+    )
+    assert len(second_wrapped) == 1
+    assert second_wrapped[0]["intent"] == "次条"
+
+
+def test_multiturn_deictic_retrieval_and_dynamic_domain_terms():
+    """指代短问句结合前文与动态领域词检索非审批领域文档，且不被硬编码词表误杀。"""
+    chunks = [
+        {
+            "source": "影像网关手册.md",
+            "heading": "DICOM 影像归档 > 离线回传机制",
+            "text": "影像网关支持 DICOM 影像归档和断点续传，单院区支持 500 并发。",
+        },
+        {
+            "source": "考勤说明.md",
+            "heading": "考勤排班 > 请假规则",
+            "text": "员工请假需提前一天提交，由直属主管审批。",
+        },
+    ]
+    domain_terms = _extract_domain_terms_from_chunks(chunks, glossary_terms=["影像网关", "DICOM"])
+    assert "DICOM" in domain_terms
+    assert "影像网关" in domain_terms
+
+    transcript = [
+        {"speaker": "对方", "text": "我们医院想接入你们的影像网关做 DICOM 归档。"},
+        {"speaker": "我", "text": "明白，你们院区规模大概多大？"},
+        {"speaker": "对方", "text": "那这个支持断点续传吗？"},
+    ]
+    primary, context_terms, _ = _build_retrieval_query(
+        transcript, me_name="我", extra_lexicon=domain_terms
+    )
+    retriever = LocalRetriever(chunks)
+    hits = retriever.search(
+        primary,
+        top_k=2,
+        context_terms=context_terms,
+        glossary_terms=["影像网关", "DICOM"],
+    )
+    assert hits and hits[0]["source"] == "影像网关手册.md"
+
+    # 动态领域词应支撑非审批流文档的能力校验，不再误降级
+    validated = _validate(
+        [
+            {
+                "intent": "确认续传能力",
+                "script": "影像网关支持断点续传，并覆盖 DICOM 影像归档。",
+                "type": "grounded",
+                "references": ["影像网关手册.md"],
+                "evidence": [
+                    {
+                        "source": "影像网关手册.md",
+                        "quote": "影像网关支持 DICOM 影像归档和断点续传，单院区支持 500 并发。",
+                    }
+                ],
+            }
+        ],
+        hits,
+        tone="direct",
+        extra_lexicon=domain_terms,
+    )
+    assert validated[0]["type"] == "grounded"
+    assert not validated[0].get("_downgraded")
+
+
+def test_tone_matched_clarify_fallback():
+    """direct / challenger 风格降级时不得输出商务客服套话。"""
+    direct_script = safe_clarify_script("direct", reason="evidence")
+    assert "您方便" not in direct_script
+    assert "再答复您" not in direct_script
+
+    downgraded = _validate(
+        [
+            {
+                "intent": "编造",
+                "script": "我们系统支持量子加密传输。",
+                "type": "grounded",
+                "references": ["不存在.md"],
+                "evidence": [],
+            }
+        ],
+        [],
+        tone="direct",
+    )[0]
+    assert downgraded["type"] == "clarify"
+    assert "您方便" not in downgraded["script"]
+
+
+def test_answer_validation_honesty_and_sensitive():
+    """手动问答不得靠 bool(hits) 虚标有依据，且必须扫描敏感客户/成本/交付承诺。"""
+    unrelated_hits = [
+        {"source": "考勤说明.md", "text": "员工请假需提前一天提交。"}
+    ]
+    no_info = validate_answer(
+        "知识库中没有关于区块链存证的相关信息。", unrelated_hits
+    )
+    assert no_info["grounded"] is False
+    assert no_info["references"] == []
+
+    unrelated_reply = validate_answer(
+        "建议先确认客户的隐私合规边界和审计周期。", unrelated_hits
+    )
+    assert unrelated_reply["grounded"] is False
+    assert unrelated_reply["references"] == []
+
+    # 提问领域词在候选片段零命中时，即使模型自己编了“不支持+依据：文档名”也不得标 grounded
+    fabricated_ref_reply = validate_answer(
+        "我们系统不支持区块链存证，属于定制开发。依据：《考勤说明.md》",
+        unrelated_hits,
+        question="你们支持区块链存证吗？",
+    )
+    assert fabricated_ref_reply["grounded"] is False
+    assert fabricated_ref_reply["references"] == []
+    assert fabricated_ref_reply["sensitive"] and "未覆盖" in fabricated_ref_reply["sensitive"]
+
+    real_hits = [
+        {
+            "source": "报价规范.md",
+            "text": "标准版支持固定三级审批流，内部评估约 10-15 人天。",
+        }
+    ]
+    risky_grounded = validate_answer(
+        "标准版支持固定三级审批流，内部大概 10-15人天，可参考西南零售连锁，我们会在3个工作日内出具方案。依据：报价规范.md",
+        real_hits,
+        forbidden={"西南零售连锁"},
+        internal_nums={"10-15人天"},
+    )
+    assert risky_grounded["grounded"] is True
+    assert risky_grounded["references"] == ["报价规范.md"]
+    assert "西南零售连锁" in risky_grounded["sensitive"]
+    assert "10-15人天" in risky_grounded["sensitive"]
+    assert "3个工作日内" in risky_grounded["sensitive"]
+
+
+def test_memory_sections_and_rewrite_guardrails():
+    """验证滚动摘要/笔记/去重记忆块拼装，以及单卡换说法仍受完整护栏约束。"""
+    block = _format_memory_sections(
+        running_brief="已确认：预算30万、6月底上线。",
+        recent_feedback=[
+            {
+                "intents": ["追问范围", "确认周期"],
+                "adoptedScript": "咱们先锁定一期必做清单再排期。",
+            }
+        ],
+        meeting_notes="- 底线：二开不免费送\n- 客户核心痛点：导出慢",
+    )
+    assert "预算30万" in block
+    assert "二开不免费送" in block
+    assert "不得当作客观产品文档证据引用" in block
+    assert "我方已采纳：咱们先锁定一期必做清单再排期。" in block
+
+    eng = SuggestionEngine(
+        kb=None, provider="aliyun", api_key="dummy", scene="sales", tone="direct"
+    )
+    tone_info = eng.set_tone("challenger")
+    assert tone_info["tone"] == "challenger"
+    assert eng.tone == "challenger"
+
+    # Mock LLM for rewrite_suggestion: 1) normal shorter rewrite; 2) fabricated claim must still be blocked
+    eng._call_once = lambda _s, _u, timeout=None: (
+        '{"intent":"精简追问","script":"先确认一期必做范围和上线节点，再评估排期。"}'
+    )
+    rewritten = eng.rewrite_suggestion(
+        script="我觉得咱们可以先一起把一期必须上线的功能范围和验收标准梳理清楚之后，再进一步评估具体排期。",
+        intent="先确认范围",
+        mode="shorter",
+    )
+    assert rewritten["type"] == "advisory"
+    assert len(rewritten["script"]) <= 56
+
+    eng._call_once = lambda _s, _u, timeout=None: (
+        '{"intent":"越界改写","script":"我们系统已经支持区块链存证功能。"}'
+    )
+    blocked = eng.rewrite_suggestion(
+        script="这块我先核实一下。",
+        intent="核实",
+        mode="firmer",
+        hits=[],
+    )
+    assert blocked["type"] == "clarify"
+    assert blocked.get("_downgraded")
+    assert "区块链" not in blocked["script"]
+
+
 if __name__ == "__main__":
     test_compact_script()
     test_quality_evaluator()
     test_summary()
+    test_grounded_capability_needs_domain_evidence()
+    test_assert_then_ask_still_blocked()
+    test_recover_evidence_from_hits()
     test_commitment_word_context()
     test_grounded_evidence_validation()
     test_norm_ref_strips_all_supported_suffixes()
@@ -474,4 +698,9 @@ if __name__ == "__main__":
     test_postprocess_does_not_inject_grounded_from_unrelated_hits()
     test_postprocess_recovers_grounded_for_related_hits()
     test_postprocess_keeps_verified_grounded()
-    print("ok: suggestion quality + grounded evidence validation")
+    test_stream_parser_ndjson_and_wrapped_json()
+    test_multiturn_deictic_retrieval_and_dynamic_domain_terms()
+    test_tone_matched_clarify_fallback()
+    test_answer_validation_honesty_and_sensitive()
+    test_memory_sections_and_rewrite_guardrails()
+    print("ok: suggestion quality + streaming parser + dynamic domain + answer honesty + P1 memory/rewrite")

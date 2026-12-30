@@ -1,13 +1,12 @@
 """
 阿里云百炼（DashScope）实时语音识别适配器。
 
-模型支持 paraformer-realtime-v2、paraformer-realtime-8k-v2 与 fun-asr-realtime 等。
+推荐模型：paraformer-realtime-v2（默认）、fun-asr-realtime、
+qwen-audio-3.1-asr-flash-streaming（兼容传入 paraformer-realtime-8k-v2）。
 鉴权：API Key（SDK 内部处理）
 
 ✅ 已确认（官方文档 + 本项目实测）：
-   paraformer-realtime / fun-asr-realtime **不支持** 实时说话人分离。
-   分离仅出现在 Fun-ASR 系列的**非实时**模型上。
-   因此本适配器不再传 diarization_enabled / speaker_count（死参数已移除）。
+   实时模型**不支持**实时说话人分离。
    方案 B 正是「实时不带分离 + 会后/本地区分说话人」的刻意选择。
 
 官方：https://help.aliyun.com/zh/model-studio/real-time-speech-recognition-user-guide
@@ -24,11 +23,29 @@ from dashscope.audio.asr import Recognition, RecognitionCallback, RecognitionRes
 
 from audio_dsp import Pcm16Downsampler
 from base import ASRBase
-from providers import DEFAULT_ALIYUN_ASR_MODEL
+from providers import DEFAULT_ALIYUN_ASR_MODEL, asr_capabilities, sanitize_option
 
 _FREE_QUOTA_ERROR = "AllocationQuota.FreeTierOnly"
 _FREE_QUOTA_MESSAGE = "阿里云拒绝了本次免费额度调用。请在百炼控制台核对该模型的剩余额度和 API Key 所属业务空间。"
 _MODEL_8K = "paraformer-realtime-8k-v2"
+
+
+def resolve_aliyun_language_hints(model: str, language_hints=None) -> list[str]:
+    """按阿里云具体实时模型裁剪 language_hints，避免漏传或传非法多语种参数。
+
+    - paraformer-realtime-v2：支持多语种提示（['zh'] / ['en'] / ['zh', 'en']）
+    - fun-asr-realtime：最多支持 1 个语种提示；单语种传 ['zh'] / ['en']，中英混用省略
+    - qwen-audio-3.1-asr-flash-streaming / paraformer-realtime-8k-v2：不支持 language_hints，省略
+    """
+    lower = (model or DEFAULT_ALIYUN_ASR_MODEL).strip().lower()
+    hints = [str(item).strip() for item in (language_hints or []) if str(item).strip()]
+    if lower == _MODEL_8K:
+        return []
+    if lower.startswith("paraformer"):
+        return hints or ["zh", "en"]
+    if lower.startswith("fun-asr"):
+        return [hints[0]] if len(hints) == 1 else []
+    return []
 
 
 class _Callback(RecognitionCallback):
@@ -150,7 +167,7 @@ class AliyunASR(ASRBase):
         # vocabulary_id：预编译热词列表 ID（专有名词库同步后传入）。
         dashscope.api_key = api_key
         self.sample_rate = sample_rate
-        self.model = model or DEFAULT_ALIYUN_ASR_MODEL
+        self.model = sanitize_option(model) or DEFAULT_ALIYUN_ASR_MODEL
         self.output_sample_rate = 8000 if self.model == _MODEL_8K else sample_rate
         self._downsampler = None
         if self.model == _MODEL_8K and sample_rate != 8000:
@@ -158,10 +175,11 @@ class AliyunASR(ASRBase):
                 raise ValueError("Paraformer 8 kHz 转写需要 8 kHz 或 16 kHz 单声道 PCM 输入")
             self._downsampler = Pcm16Downsampler()
         self.name = f"阿里云 {self.model}"
-        self.language_hints = []
-        if self.model.startswith("paraformer") and self.model != _MODEL_8K:
-            self.language_hints = list(language_hints or ["zh", "en"])
-        self.vocabulary_id = vocabulary_id or None
+        caps = asr_capabilities("aliyun", self.model)
+        self.supports_lang = caps["supports_lang"]
+        self.supports_hotwords = caps["supports_hotwords"]
+        self.language_hints = resolve_aliyun_language_hints(self.model, language_hints)
+        self.vocabulary_id = sanitize_option(vocabulary_id) if self.supports_hotwords else None
         self.debug = debug
         self._recognition = None
         self._on_result = None
@@ -207,7 +225,7 @@ class AliyunASR(ASRBase):
         if self.language_hints:
             kw["language_hints"] = self.language_hints
         # 官方实时接口支持 vocabulary_id；部分 SDK 版本也认 phrase_id
-        if self.vocabulary_id:
+        if self.vocabulary_id and self.supports_hotwords:
             kw["vocabulary_id"] = self.vocabulary_id
             kw["phrase_id"] = self.vocabulary_id
         return Recognition(**kw)

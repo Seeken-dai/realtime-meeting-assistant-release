@@ -3,19 +3,92 @@ function formatStamp(at) {
 }
 
 /**
+ * 清除 AI 纪要里的内部证据定位标记（例如 `[证据 id=t1 t=00:42]`、
+ * `[[证据 id=t1 t=00:42], [证据 id=t2 t=01:05]]`、`[证据 待确认]` 等），
+ * 同时完整保留行首任务列表 `- [ ] ` / `- [x] ` 与普通中文括号标题 `【...】`。
+ */
+function stripEvidenceMarkers(markdown) {
+  const source = String(markdown || "");
+  if (!source.trim()) return "";
+  const lines = source.replace(/\r\n?/g, "\n").split("\n");
+  const processed = lines.map((line) => {
+    let prefix = "";
+    let body = line;
+    const taskMatch = line.match(/^(\s*[-*+]\s+\[[ xX]\]\s+)/);
+    if (taskMatch) {
+      prefix = taskMatch[1];
+      body = line.slice(prefix.length);
+    }
+
+    let cleaned = body;
+    // 1) 先移除外层包裹了多个/嵌套证据标记的复合块，如 [[证据 ...], [证据 ...]]
+    const nestedRe =
+      /[\[［【]\s*(?:[\[［【]\s*证据\s+[^\]］】]+[\]］】]\s*[,，、;；]?\s*)+[\]］】]/g;
+    let prev = "";
+    while (cleaned !== prev) {
+      prev = cleaned;
+      cleaned = cleaned.replace(nestedRe, " ");
+    }
+    // 2) 移除单个证据标记（含 ASCII / 全角 / 粗方括号）
+    cleaned = cleaned.replace(/[\[［【]\s*证据\s+[^\]］】]+[\]］】]/g, " ");
+    // 3) 清理残留标点前多余空格与连续空格，保留行首缩进
+    const leadingSpaces = cleaned.match(/^([ \t]*)/)?.[1] || "";
+    const rest = cleaned
+      .slice(leadingSpaces.length)
+      .replace(/[ \t]+([，。；、：！？,.!?])/g, "$1")
+      .replace(/[ \t]{2,}/g, " ")
+      .trimEnd();
+    return prefix + (rest ? leadingSpaces + rest : "");
+  });
+  return processed.join("\n").replace(/^\n+|\n+$/g, "");
+}
+
+function resolveTranscriptForExport(record, options = {}) {
+  const requested = options?.transcriptVersion;
+  const versions = record?.transcriptVersions || {};
+  if (
+    (requested === "realtime" || requested === "offline") &&
+    Array.isArray(versions[requested]?.transcript)
+  ) {
+    return {
+      version: requested,
+      transcript: versions[requested].transcript,
+    };
+  }
+  const activeVersion =
+    record?.transcriptVersion === "offline" ? "offline" : "realtime";
+  if (Array.isArray(versions[activeVersion]?.transcript)) {
+    return {
+      version: activeVersion,
+      transcript: versions[activeVersion].transcript,
+    };
+  }
+  return {
+    version: activeVersion,
+    transcript: Array.isArray(record?.transcript) ? record.transcript : [],
+  };
+}
+
+/**
  * 渲染导出内容。
  *
  * 导出会包含建议及其分级与引用来源 —— 这些是判断"当时为什么这么说"的
  * 依据，会后复盘和交接时比转写本身更有价值，不能只导转写。
  */
-function renderExport(record, ext) {
+function renderExport(record, ext, options = {}) {
   const lines = [];
   const h = (level, text) => (ext === "md" ? `${"#".repeat(level)} ${text}` : text);
+  const { version, transcript } = resolveTranscriptForExport(record, options);
 
   lines.push(h(1, record.title), "");
   lines.push(`时间：${formatStamp(record.startedAt)}`);
   if (record.endedAt) lines.push(`结束：${formatStamp(record.endedAt)}`);
   if (record.projectName) lines.push(`项目：${record.projectName}`);
+  if (record.transcriptVersions?.offline || options?.transcriptVersion) {
+    lines.push(
+      `转写版本：${version === "offline" ? "会后分离版" : "实时转写版"}`,
+    );
+  }
   if (record.documents?.length) {
     lines.push(
       `知识范围：${record.documents.map((d) => d.name).join("、")}`,
@@ -32,7 +105,7 @@ function renderExport(record, ext) {
   const MERGE_GAP_MS = 3000;
   const merged = [];
   let lastRaw = null;
-  for (const item of record.transcript || []) {
+  for (const item of transcript) {
     const prev = merged[merged.length - 1];
     const gapMs = lastRaw ? Number(item.at) - Number(lastRaw.at) : Infinity;
     const same =
@@ -65,10 +138,10 @@ function renderExport(record, ext) {
 
   if (record.minutes?.content) {
     lines.push(h(2, "会议纪要"), "");
-    lines.push(record.minutes.content.trim(), "");
+    lines.push(stripEvidenceMarkers(record.minutes.content), "");
   }
 
-  if (record.batches.length) {
+  if (Array.isArray(record.batches) && record.batches.length) {
     lines.push(h(2, "会中建议"), "");
     const levelLabel = {
       grounded: "有依据",
@@ -102,4 +175,27 @@ function renderExport(record, ext) {
   return lines.join("\n");
 }
 
-module.exports = { renderExport };
+/** 独立导出纯净 Markdown 会议纪要（已剔除内部 [证据 ...] 定位标记）。 */
+function renderMinutesExport(record) {
+  const cleaned = stripEvidenceMarkers(record?.minutes?.content || "");
+  if (!cleaned) return "";
+  const lines = [];
+  lines.push(`# ${record.title} — 会议纪要`, "");
+  lines.push(`时间：${formatStamp(record.startedAt)}`);
+  if (record.endedAt) lines.push(`结束：${formatStamp(record.endedAt)}`);
+  if (record.projectName) lines.push(`项目：${record.projectName}`);
+  if (record.minutes?.sourceVersion) {
+    lines.push(
+      `来源版本：${record.minutes.sourceVersion === "offline" ? "会后分离版" : "实时转写版"}`,
+    );
+  }
+  lines.push("", cleaned, "", "---", "由「实时会议话术助手」导出。AI 纪要仅供参考。");
+  return lines.join("\n");
+}
+
+module.exports = {
+  renderExport,
+  renderMinutesExport,
+  stripEvidenceMarkers,
+  resolveTranscriptForExport,
+};

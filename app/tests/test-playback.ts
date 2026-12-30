@@ -1,4 +1,6 @@
 import {
+  DEFAULT_LEGACY_PLAYBACK_OFFSET_MS,
+  LEGACY_OFFSET_MS,
   buildPlaybackRanges,
   estimatePlaybackOffsetMs,
   playbackRangeAt,
@@ -7,6 +9,11 @@ import {
 const assert = (condition: unknown, message: string) => {
   if (!condition) throw new Error(message);
 };
+
+assert(
+  LEGACY_OFFSET_MS === 3000 && DEFAULT_LEGACY_PLAYBACK_OFFSET_MS === 3000,
+  "LEGACY_OFFSET_MS must be unified to 3000ms matching HANDOFF §4.3",
+);
 
 const sameSpeakerRanges = [
   {
@@ -99,6 +106,10 @@ const legacy = calibration.map((item) => ({
   audioEndMs: 0,
 }));
 assert(
+  estimatePlaybackOffsetMs(legacy, undefined, startedAt) === 3000,
+  "uncalibrated legacy fallback must default to 3000ms",
+);
+assert(
   estimatePlaybackOffsetMs(legacy, calibration, startedAt) === 1900,
   "legacy offset should use the per-meeting median calibration",
 );
@@ -119,4 +130,4 @@ assert(
   "calibrated fallback should place later legacy lines consistently",
 );
 
-console.log("ok: playback overlap, pre-roll support, and legacy calibration");
+console.log("ok: playback overlap, pre-roll support, 3000ms legacy default, and calibration");

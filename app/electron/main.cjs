@@ -1,11 +1,11 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, protocol, safeStorage, net } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, shell, protocol, safeStorage, net, Menu, nativeTheme, screen } = require("electron");
 const { spawn } = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs/promises");
 const fsSync = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { renderExport } = require("./meeting-export.cjs");
+const { renderExport, renderMinutesExport } = require("./meeting-export.cjs");
 const {
   markMeetingCompleted,
   finalizeOrphanedMeetings,
@@ -46,11 +46,39 @@ const {
   resolveStaleWarmupVocabularyId,
 } = require("./meeting-startup.cjs");
 const { recommendMeetingScene } = require("./meeting-scene.cjs");
-const { SettingsStore } = require("./settings-store.cjs");
+const {
+  SettingsStore,
+  KNOWN_SECRET_KEYS,
+  NON_SENSITIVE_SECRET_KEYS,
+  PLAIN_CONFIG_ENV_MAP,
+  ALL_CONFIG_PY_IMPORT_KEYS,
+  DEFAULT_FLOATING_PREFS,
+  sanitizeRuntimeConfigValue,
+  normalizeFloatingPrefs,
+  sanitizePersistedState,
+  migrateSettingsV1ToV2,
+} = require("./settings-store.cjs");
 const { StartupRun, createJsonlWriter } = require("./startup-metrics.cjs");
 const { allowedAudioPath, createMeetingAudioHandler } = require("./meeting-audio-protocol.cjs");
 const { LocalAsrModels } = require("./local-asr-models.cjs");
 const ALIYUN_FILE_ASR_MODELS = new Set(["paraformer-v2", "paraformer-8k-v2"]);
+const THEME_CHROME = {
+  dark: {
+    backgroundColor: "#111518",
+    overlayColor: "#111518",
+    symbolColor: "#e6eaed",
+  },
+  light: {
+    backgroundColor: "#f6f5f2",
+    overlayColor: "#f6f5f2",
+    symbolColor: "#1f252b",
+  },
+};
+const FLOATING_DEFAULT_WIDTH = 560;
+const FLOATING_EXPANDED_HEIGHT = 460;
+const FLOATING_MIN_WIDTH = 380;
+const FLOATING_MIN_EXPANDED_HEIGHT = 260;
+const FLOATING_COLLAPSED_HEIGHT = 40;
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -60,34 +88,135 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 let notesRendererReady = false;
-let notesClosePending = false;
-let notesCloseAllowed = false;
-let notesCloseTimer = null;
-function releaseNotesClose() {
-  if (notesCloseTimer) {
-    clearTimeout(notesCloseTimer);
-    notesCloseTimer = null;
+let notesFlushResolver = null;
+let notesFlushTimer = null;
+let shutdownState = "idle"; // "idle" | "confirming" | "flushing" | "ready"
+let cachedPersistedState = null;
+
+function flushNotesFromRenderer() {
+  if (!notesRendererReady || !mainWindow || mainWindow.isDestroyed()) {
+    return Promise.resolve(true);
   }
-  notesClosePending = false;
-  notesCloseAllowed = true;
-}
-function flushNotesBeforeClose(event) {
-  if (notesCloseAllowed || !notesRendererReady || !mainWindow || mainWindow.isDestroyed()) return;
-  event.preventDefault();
-  if (!notesClosePending) {
-    notesClosePending = true;
+  return new Promise((resolve) => {
+    notesFlushResolver = (ok) => {
+      if (notesFlushTimer) {
+        clearTimeout(notesFlushTimer);
+        notesFlushTimer = null;
+      }
+      notesFlushResolver = null;
+      resolve(Boolean(ok));
+    };
     mainWindow.webContents.send("notes:flush-before-close");
-    // 渲染进程崩溃/无响应时不能把窗口永久卡死：2 秒后无条件放行关闭。
-    notesCloseTimer = setTimeout(() => {
-      notesCloseTimer = null;
-      if (!notesClosePending) return;
-      releaseNotesClose();
-      app.quit();
+    // 渲染进程崩溃/无响应时不能把窗口永久卡死：2 秒后放行关闭。
+    notesFlushTimer = setTimeout(() => {
+      notesFlushTimer = null;
+      if (notesFlushResolver) notesFlushResolver(true);
     }, 2000);
-  }
+  });
+}
+
+function hasActiveLiveMeeting() {
+  return Boolean(bridgeProcess && (!preparedBridge || preparedBridge.activated));
+}
+
+function requestAppShutdown(event) {
+  if (shutdownState === "ready") return;
+  event.preventDefault();
+  if (shutdownState !== "idle") return;
+  shutdownState = "confirming";
+  void (async () => {
+    try {
+      const liveMeeting = hasActiveLiveMeeting();
+      const activeDownloads = localAsrModels.hasActiveOperations();
+      const bgCount = confirmQuitBackgroundProcesses.size + (activeDownloads ? 1 : 0);
+      if (liveMeeting || bgCount > 0) {
+        const parent =
+          mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+        const message =
+          liveMeeting && bgCount > 0
+            ? "当前有正在进行的会议录音和后台处理任务，确定要退出吗？"
+            : liveMeeting
+              ? "当前会议正在录音，确定要停止并退出吗？"
+              : "当前有正在进行的后台任务，确定要中止并退出吗？";
+        const detail = liveMeeting
+          ? "退出前将尝试保存会议笔记并安全停止录音，以防音频和最后几句转写丢失。"
+          : "退出将中止正在进行的纪要生成、会后处理或模型下载。";
+        const answer = await dialog.showMessageBox(parent, {
+          type: "warning",
+          buttons: ["取消", "确认退出"],
+          defaultId: 0,
+          cancelId: 0,
+          title: "确认退出应用",
+          message,
+          detail,
+        });
+        if (answer.response !== 1) {
+          shutdownState = "idle";
+          return;
+        }
+      }
+
+      shutdownState = "flushing";
+      const notesSaved = await flushNotesFromRenderer();
+      if (!notesSaved) {
+        // 笔记保存失败时取消本次退出，保留编辑器供用户重试。
+        shutdownState = "idle";
+        return;
+      }
+
+      // 正在录音或待命中的 Bridge：先发送协议化 stop 并等待落盘，超时再强杀。
+      if (bridgeProcess) {
+        try {
+          bridgeProcess.stdin.write(`${JSON.stringify({ command: "stop" })}\n`);
+        } catch {
+          try { bridgeProcess.kill(); } catch { /* already gone */ }
+        }
+        const closed = await waitForBridgeClose(5000);
+        if (!closed && bridgeProcess) {
+          try { bridgeProcess.kill(); } catch { /* already gone */ }
+        }
+      }
+
+      localAsrModels.cancelAll();
+      if (deviceTestProcess) {
+        try { deviceTestProcess.kill(); } catch { /* already gone */ }
+        deviceTestProcess = undefined;
+      }
+      for (const child of backgroundChildProcesses) {
+        try { child.kill(); } catch { /* already gone */ }
+      }
+      backgroundChildProcesses.clear();
+      confirmQuitBackgroundProcesses.clear();
+      enrollProcess = undefined;
+
+      if (floatingWindow && !floatingWindow.isDestroyed()) {
+        floatingWindow.destroy();
+        floatingWindow = undefined;
+      }
+
+      await Promise.allSettled([
+        settingsStore.flush(),
+        startupMetricsWriter.flush(),
+        recordWriteQueue.catch(() => undefined),
+      ]);
+      try {
+        closeDatabase();
+      } catch {
+        /* ignore */
+      }
+      shutdownState = "ready";
+      app.quit();
+    } catch (error) {
+      console.error("应用安全退出流程异常：", error);
+      shutdownState = "ready";
+      app.quit();
+    }
+  })();
 }
 let mainWindow;
 let floatingWindow;
+let floatingResizeSaveTimer = null;
+let mainWindowMinimizedByFloating = false;
 let bridgeProcess;
 let preparedBridge = null;
 let bridgeCloseWaiters = [];
@@ -105,7 +234,11 @@ let meetingWarmupCache = null;
 // 避免窗口晚开错过当前应答状态。高频 audio_level 不进入该窗口。
 const STRATEGY_EVENT_TYPES = new Set([
   "suggestions",
+  "suggestion_item",
   "suggestion_status",
+  "tone_changed",
+  "suggestion_adopted",
+  "suggestion_rewritten",
   "answer_status",
   "answer",
   "controls",
@@ -116,20 +249,29 @@ let latestStrategyEvents = [];
 let activeMeetingRecordId = null;
 let activeMeetingHotwordContext = null;
 let activeStartupRun = null;
-let settingsQuitPending = false;
 let startupMeetingOrdinal = 0;
 const PREPARED_BRIDGE_IDLE_MS = 10 * 60 * 1000;
 const pendingMeetingHotwords = new Map();
 // 声纹录制互斥：录制期间禁止再次录制、启动会议或测麦，避免同时抢占麦克风。
 let enrollProcess;
+let enrollCancelRequested = false;
+let enrollActiveOutPath = null;
 // 会后处理类子进程（纪要/分离/整理/声纹/诊断/预热）集中跟踪，
 // 退出阶段统一回收，避免遗留孤儿 Python 进程占用录音设备。
+// 仅用户主动触发的长任务（纪要/分离/校对/声纹录制）需要退出确认；
+// 被动只读探测（服务状态检测/热词预热/文档预览）静默回收，不弹出阻断确认框。
 const backgroundChildProcesses = new Set();
+const confirmQuitBackgroundProcesses = new Set();
 
-function trackBackgroundChild(child) {
+function trackBackgroundChild(child, { confirmOnQuit = false } = {}) {
   backgroundChildProcesses.add(child);
-  child.on("close", () => backgroundChildProcesses.delete(child));
-  child.on("error", () => backgroundChildProcesses.delete(child));
+  if (confirmOnQuit) confirmQuitBackgroundProcesses.add(child);
+  const cleanup = () => {
+    backgroundChildProcesses.delete(child);
+    confirmQuitBackgroundProcesses.delete(child);
+  };
+  child.on("close", cleanup);
+  child.on("error", cleanup);
   return child;
 }
 
@@ -326,40 +468,9 @@ function wavSeconds(p) {
   }
 }
 
-/** 桌面端可配置的密钥/连接字段（与 config.py 字段名一致，经环境变量注入 Python） */
-const KNOWN_SECRET_KEYS = [
-  "XFYUN_APP_ID",
-  "XFYUN_API_KEY",
-  "XFYUN_LLM_ASR_APP_ID",
-  "XFYUN_LLM_ASR_KEY_ID",
-  "XFYUN_LLM_ASR_KEY_SECRET",
-  "ALIYUN_ASR_KEY",
-  "ALIYUN_ASR_FILE_HOST",
-  "VOLC_APP_KEY",
-  "VOLC_ACCESS_KEY",
-  "TENCENT_APP_ID",
-  "TENCENT_SECRET_ID",
-  "TENCENT_SECRET_KEY",
-  "MIMO_API_KEY",
-  "XFYUN_SPARK_PASSWORD",
-  "XFYUN_X2_PASSWORD",
-  "XFYUN_X15_PASSWORD",
-  "ALIYUN_LLM_KEY",
-  "MIMO_LLM_KEY",
-  "GEMINI_LLM_KEY",
-  "ZHIPU_LLM_KEY",
-  "DEEPSEEK_LLM_KEY",
-  "MOONSHOT_LLM_KEY",
-  "GROK_LLM_KEY",
-  "CUSTOM_LLM_BASE_URL",
-  "CUSTOM_LLM_MODEL",
-  "CUSTOM_LLM_KEY",
-];
-
 /**
  * 供应商密钥申请页的**精确**域名白名单（`shell:open-external` 用）。
- * 与渲染进程 App.tsx 的 ASR_CONSOLE / LLM_CONSOLE 配对 ——
- * 那边加了新供应商地址，这里也要加对应域名，否则会被拒。
+ * 仅保留精简后的 4 家云服务控制台域名（阿里云、讯飞、Google AI Studio、DeepSeek）。
  *
  * 只列精确 host，不做父域名后缀匹配：登录跳转发生在系统浏览器里，
  * 不经过这个 handler，所以放行 `aliyun.com` 这类父域名只会白扩大攻击面。
@@ -368,14 +479,8 @@ const ALLOWED_EXTERNAL_HOSTS = new Set([
   "www.xfyun.cn",
   "console.xfyun.cn",
   "bailian.console.aliyun.com",
-  "console.volcengine.com",
-  "console.cloud.tencent.com",
-  "mimo.mi.com",
   "aistudio.google.com",
-  "open.bigmodel.cn",
   "platform.deepseek.com",
-  "platform.moonshot.cn",
-  "console.x.ai",
 ]);
 
 function meetingDatabasePath() {
@@ -430,13 +535,31 @@ function maskSecret(value) {
   return k.length > 10 ? `${k.slice(0, 4)}…${k.slice(-4)}（${k.length}位）` : "****";
 }
 
+function getPersistedStateSync() {
+  if (cachedPersistedState) return cachedPersistedState;
+  const loaded = settingsStore.loadSync();
+  if (loaded && typeof loaded === "object") {
+    cachedPersistedState = sanitizePersistedState(loaded);
+  }
+  return cachedPersistedState;
+}
+
 /**
- * 启动子进程时注入设置页保存的密钥；覆盖同名环境变量，优先于 config.py。
+ * 启动子进程时注入设置页保存的密钥与明文连接参数；覆盖同名环境变量，优先于 config.py。
  * 按角色收敛：纯本地离线子进程（文档解析、会后分离、声纹注册）传
  * `includeSecrets: false`，不注入任何云端 API 密钥，缩小密钥暴露面。
  */
 function pythonProcessEnv(options = {}) {
-  const env = { ...process.env, PYTHONIOENCODING: "utf-8" };
+  const env = { ...process.env };
+  // 剥离外部注入的 PYTHONPATH / PYTHONHOME，防止宿主或系统其它 Python 版本污染内置运行时。
+  for (const key of Object.keys(env)) {
+    const upper = key.toUpperCase();
+    if (upper === "PYTHONPATH" || upper === "PYTHONHOME") {
+      delete env[key];
+    }
+  }
+  env.PYTHONIOENCODING = "utf-8";
+  env.PYTHONNOUSERSITE = "1";
   // 供 Python 侧把模型/缓存写到应用数据目录，而不是 CWD 或用户主目录。
   try {
     env.MEETING_COPILOT_USER_DATA = app.getPath("userData");
@@ -449,6 +572,14 @@ function pythonProcessEnv(options = {}) {
     if (options.secretKeys && !options.secretKeys.includes(key)) continue;
     if (value != null && String(value).trim() !== "") {
       env[key] = String(value);
+    }
+  }
+  const state = getPersistedStateSync();
+  if (state) {
+    for (const [envKey, stateField] of PLAIN_CONFIG_ENV_MAP) {
+      if (options.secretKeys && !options.secretKeys.includes(envKey)) continue;
+      const val = state[stateField] != null ? String(state[stateField]).trim() : "";
+      if (val) env[envKey] = val;
     }
   }
   return env;
@@ -496,7 +627,7 @@ function readConfigPyValues() {
   }
   if (configPyReadInFlight) return configPyReadInFlight;
   configPyReadInFlight = new Promise((resolve) => {
-    const keysJson = JSON.stringify(KNOWN_SECRET_KEYS);
+    const keysJson = JSON.stringify(ALL_CONFIG_PY_IMPORT_KEYS);
     const code = [
       "import json,sys",
       "keys=json.loads(sys.argv[1])",
@@ -513,7 +644,7 @@ function readConfigPyValues() {
     const child = spawn(pythonPath, ["-c", code, keysJson], {
       cwd: pocRoot,
       windowsHide: true,
-      env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+      env: pythonProcessEnv({ includeSecrets: false }),
     });
     let stdout = "";
     child.stdout.on("data", (chunk) => (stdout += chunk.toString("utf8")));
@@ -543,14 +674,24 @@ function sendMeetingEvent(payload) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send("meeting:event", payload);
   }
-  // 悬浮窗只关心策略/回答；高频 audio_level 对它没有意义，跳过省 IPC。
-  if (floatingWindow && !floatingWindow.isDestroyed() && payload?.type !== "audio_level") {
+  // 悬浮窗只关心策略/回答；高频 audio_level / voiceprint_enroll 对它没有意义，跳过省 IPC。
+  if (
+    floatingWindow &&
+    !floatingWindow.isDestroyed() &&
+    payload?.type !== "audio_level" &&
+    payload?.type !== "voiceprint_enroll"
+  ) {
     floatingWindow.webContents.send("meeting:event", payload);
   }
 }
 
 function rememberStrategyEvent(payload) {
   if (!STRATEGY_EVENT_TYPES.has(payload?.type)) return;
+  if (payload.type === "suggestions" && payload.streamId) {
+    latestStrategyEvents = latestStrategyEvents.filter(
+      (ev) => !(ev?.type === "suggestion_item" && ev?.streamId === payload.streamId),
+    );
+  }
   latestStrategyEvents.push(payload);
   if (latestStrategyEvents.length > LATEST_STRATEGY_EVENTS_MAX) {
     latestStrategyEvents.splice(0, latestStrategyEvents.length - LATEST_STRATEGY_EVENTS_MAX);
@@ -875,14 +1016,52 @@ function hardenWindowContents(webContents) {
   });
 }
 
+function applyMainWindowTheme(rawTheme) {
+  const theme = rawTheme === "dark" ? "dark" : "light";
+  nativeTheme.themeSource = theme;
+  const chrome = THEME_CHROME[theme];
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.setBackgroundColor(chrome.backgroundColor);
+    if (typeof mainWindow.setTitleBarOverlay === "function") {
+      try {
+        mainWindow.setTitleBarOverlay({
+          color: chrome.overlayColor,
+          symbolColor: chrome.symbolColor,
+          height: 38,
+        });
+      } catch {
+        /* 平台不支持 titleBarOverlay 时忽略 */
+      }
+    }
+  }
+  return theme;
+}
+
+function restoreMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return { ok: false };
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+  return { ok: true };
+}
+
 function createWindow() {
+  const initialTheme = cachedPersistedState?.theme === "dark" ? "dark" : "light";
+  const chrome = THEME_CHROME[initialTheme];
+  nativeTheme.themeSource = initialTheme;
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
     minWidth: 1080,
     minHeight: 680,
-    backgroundColor: "#f4f5f3",
+    backgroundColor: chrome.backgroundColor,
     title: "实时会议话术助手",
+    titleBarStyle: "hidden",
+    titleBarOverlay: {
+      color: chrome.overlayColor,
+      symbolColor: chrome.symbolColor,
+      height: 38,
+    },
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
@@ -892,63 +1071,265 @@ function createWindow() {
     },
   });
 
-  mainWindow.on("close", flushNotesBeforeClose);
+  mainWindow.on("close", requestAppShutdown);
   mainWindow.webContents.on("render-process-gone", () => {
     notesRendererReady = false;
-    if (notesCloseTimer) {
-      clearTimeout(notesCloseTimer);
-      notesCloseTimer = null;
-    }
-    notesClosePending = false;
+    if (notesFlushResolver) notesFlushResolver(true);
   });
   hardenWindowContents(mainWindow.webContents);
   loadRenderer(mainWindow);
 }
 
-function createFloatingWindow() {
-  if (floatingWindow && !floatingWindow.isDestroyed()) {
-    floatingWindow.show();
-    floatingWindow.focus();
-    return floatingWindow;
+function clampFloatingDimensions(width, height) {
+
+  let maxW = 1080;
+
+  let maxH = 960;
+
+  try {
+
+    const workArea = screen?.getPrimaryDisplay?.()?.workAreaSize;
+
+    if (workArea?.width) maxW = Math.min(maxW, Math.max(FLOATING_MIN_WIDTH, workArea.width - 40));
+
+    if (workArea?.height) maxH = Math.min(maxH, Math.max(FLOATING_MIN_EXPANDED_HEIGHT, workArea.height - 40));
+
+  } catch { /* ignore */ }
+
+  const safeW = Math.min(maxW, Math.max(FLOATING_MIN_WIDTH, Math.round(Number(width) || FLOATING_DEFAULT_WIDTH)));
+
+  const safeH = Math.min(maxH, Math.max(FLOATING_MIN_EXPANDED_HEIGHT, Math.round(Number(height) || FLOATING_EXPANDED_HEIGHT)));
+
+  return { width: safeW, height: safeH };
+
+}
+
+
+function saveFloatingWindowSizeNow(width, height) {
+
+  const clamped = clampFloatingDimensions(width, height);
+
+  const currentState = cachedPersistedState || {};
+
+  const currentPrefs = normalizeFloatingPrefs(currentState.floatingPrefs);
+
+  if (currentPrefs.width === clamped.width && currentPrefs.height === clamped.height) {
+
+    return;
+
   }
+
+  const mergedPrefs = normalizeFloatingPrefs(
+
+    { width: clamped.width, height: clamped.height },
+
+    currentPrefs,
+
+  );
+
+  const nextState = sanitizePersistedState(
+
+    { ...currentState, floatingPrefs: mergedPrefs },
+
+  );
+
+  cachedPersistedState = nextState;
+
+  void settingsStore.save(nextState).catch(() => undefined);
+
+}
+
+
+function scheduleFloatingWindowSizeSave(width, height) {
+
+  if (floatingResizeSaveTimer) {
+
+    clearTimeout(floatingResizeSaveTimer);
+
+    floatingResizeSaveTimer = null;
+
+  }
+
+  floatingResizeSaveTimer = setTimeout(() => {
+
+    floatingResizeSaveTimer = null;
+
+    saveFloatingWindowSizeNow(width, height);
+
+  }, 260);
+
+}
+
+
+function createFloatingWindow() {
+
+  if (floatingWindow && !floatingWindow.isDestroyed()) {
+
+    floatingWindow.show();
+
+    floatingWindow.focus();
+
+    return floatingWindow;
+
+  }
+
+  const prefs = normalizeFloatingPrefs(cachedPersistedState?.floatingPrefs);
+
+  const initialSize = clampFloatingDimensions(prefs.width, prefs.height);
+
+  // Windows frameless transparent 窗口关闭原生 DWM hasShadow，避免方框边缘裁切；
+
+  // 渲染层在透明根容器内留出 8-10px 内边距渲染圆角卡片与柔滑 CSS 阴影。
+
   floatingWindow = new BrowserWindow({
-    width: 440,
-    height: 280,
-    minWidth: 300,
-    minHeight: 38,
+
+    width: initialSize.width,
+
+    height: prefs.collapsed ? FLOATING_COLLAPSED_HEIGHT : initialSize.height,
+
+    minWidth: FLOATING_MIN_WIDTH,
+
+    minHeight: FLOATING_COLLAPSED_HEIGHT,
+
     frame: false,
-    alwaysOnTop: true,
+
+    alwaysOnTop: prefs.alwaysOnTop,
+
     skipTaskbar: true,
+
     resizable: true,
+
     transparent: true,
+
     backgroundColor: "#00000000",
-    hasShadow: true,
-    roundedCorners: true,
-    title: "当前应答策略",
+
+    hasShadow: false,
+
+
+    title: "现场提词",
+
     webPreferences: {
+
       preload: path.join(__dirname, "preload.cjs"),
+
       contextIsolation: true,
+
       nodeIntegration: false,
+
       sandbox: true,
+
     },
+
   });
-  floatingWindow.setAlwaysOnTop(true, "floating");
-  floatingWindow.setContentProtection(true);
-  floatingWindow._expandedHeight = 280;
-  floatingWindow.on("closed", () => {
-    floatingWindow = undefined;
-  });
-  floatingWindow.webContents.on("did-finish-load", () => {
-    if (floatingWindow && !floatingWindow.isDestroyed()) {
-      // 按序重放最近 N 条策略/回答事件，悬浮窗不会因晚开错过当前应答状态。
-      for (const payload of latestStrategyEvents) {
-        floatingWindow.webContents.send("meeting:event", payload);
-      }
+
+  floatingWindow.setAlwaysOnTop(prefs.alwaysOnTop, "floating");
+
+  floatingWindow.setContentProtection(prefs.contentProtection);
+
+  floatingWindow._expandedWidth = initialSize.width;
+
+  floatingWindow._expandedHeight = initialSize.height;
+
+  floatingWindow._programmaticResize = false;
+
+  floatingWindow.on("resize", () => {
+
+    if (!floatingWindow || floatingWindow.isDestroyed() || floatingWindow._programmaticResize) {
+
+      return;
+
     }
+
+    const bounds = floatingWindow.getBounds();
+
+    const latestPrefs = normalizeFloatingPrefs(cachedPersistedState?.floatingPrefs);
+
+    if (latestPrefs.collapsed) {
+
+      // 折叠态只记住宽度调整，不把 52px 胶囊高度覆盖进展开高度。
+
+      floatingWindow._expandedWidth = Math.max(FLOATING_MIN_WIDTH, bounds.width);
+
+      scheduleFloatingWindowSizeSave(floatingWindow._expandedWidth, floatingWindow._expandedHeight || initialSize.height);
+
+      return;
+
+    }
+
+    if (bounds.height >= FLOATING_MIN_EXPANDED_HEIGHT) {
+
+      floatingWindow._expandedWidth = bounds.width;
+
+      floatingWindow._expandedHeight = bounds.height;
+
+      scheduleFloatingWindowSizeSave(bounds.width, bounds.height);
+
+    }
+
   });
+
+  floatingWindow.on("close", () => {
+
+    if (floatingResizeSaveTimer) {
+
+      clearTimeout(floatingResizeSaveTimer);
+
+      floatingResizeSaveTimer = null;
+
+    }
+
+    if (floatingWindow && !floatingWindow.isDestroyed()) {
+
+      saveFloatingWindowSizeNow(
+
+        floatingWindow._expandedWidth || initialSize.width,
+
+        floatingWindow._expandedHeight || initialSize.height,
+
+      );
+
+    }
+
+  });
+
+  floatingWindow.on("closed", () => {
+
+    floatingWindow = undefined;
+
+    const shouldRestoreMain = mainWindowMinimizedByFloating || (mainWindow && !mainWindow.isDestroyed() && mainWindow.isMinimized());
+
+    mainWindowMinimizedByFloating = false;
+
+    if (shutdownState === "idle" && mainWindow && !mainWindow.isDestroyed() && shouldRestoreMain) {
+
+      restoreMainWindow();
+
+    }
+
+  });
+
+  floatingWindow.webContents.on("did-finish-load", () => {
+
+    if (floatingWindow && !floatingWindow.isDestroyed()) {
+
+      // 按序重放最近 N 条策略/回答事件，悬浮窗不会因晚开错过当前应答状态。
+
+      for (const payload of latestStrategyEvents) {
+
+        floatingWindow.webContents.send("meeting:event", payload);
+
+      }
+
+    }
+
+  });
+
   hardenWindowContents(floatingWindow.webContents);
+
   loadRenderer(floatingWindow, "floating");
+
   return floatingWindow;
+
 }
 
 async function pathExists(target) {
@@ -1034,7 +1415,52 @@ function extractDocument(filePath, maxChars = 0) {
   });
 }
 
-app.whenReady().then(() => {
+async function runStartupSettingsMigration() {
+  try {
+    const rawState = await settingsStore.load();
+    const secretsFile = secretsPath();
+    const secretsFileExists = fsSync.existsSync(secretsFile);
+    const rawSecrets = secretsFileExists ? loadSecretsSync() : {};
+    const configPyValues = secretsFileExists ? {} : await readConfigPyValues();
+    const installedLocalModels = localAsrModels.isLegacyInstalled("zipformer-zh-14m")
+      ? ["zipformer-zh-14m"]
+      : [];
+    const result = migrateSettingsV1ToV2({
+      state: rawState,
+      secrets: rawSecrets,
+      configPyValues,
+      secretsFileExists,
+      installedLocalModels,
+    });
+    if (result.secretsChanged) {
+      if (secretsFileExists && result.prunedLegacySecretKeys) {
+        const backupPath = path.join(
+          app.getPath("userData"),
+          "meeting-copilot-secrets.v1.bak.json",
+        );
+        if (!fsSync.existsSync(backupPath)) {
+          try {
+            await fs.copyFile(secretsFile, backupPath);
+          } catch (backupError) {
+            console.warn("[迁移] 备份旧版密钥文件失败：", backupError.message || backupError);
+          }
+        }
+      }
+      await writeSecrets(result.secrets);
+    }
+    if (result.stateChanged && result.state) {
+      await settingsStore.save(result.state);
+      await settingsStore.flush();
+    }
+    cachedPersistedState = result.state;
+  } catch (error) {
+    console.error("[迁移] 启动配置迁移失败：", error);
+  }
+}
+
+app.whenReady().then(async () => {
+  Menu.setApplicationMenu(null);
+  await runStartupSettingsMigration();
   protocol.handle(
     "meeting-audio",
     createMeetingAudioHandler({
@@ -1074,7 +1500,9 @@ app.whenReady().then(() => {
 
   ipcMain.handle("floating:open", async () => {
     createFloatingWindow();
-    if (mainWindow && !mainWindow.isDestroyed()) {
+    const prefs = normalizeFloatingPrefs(cachedPersistedState?.floatingPrefs);
+    if (prefs.minimizeMain !== false && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindowMinimizedByFloating = true;
       mainWindow.minimize();
     }
     return { ok: true };
@@ -1085,29 +1513,61 @@ app.whenReady().then(() => {
     return { ok: true };
   });
 
+  ipcMain.handle("floating:restore-main", async () => restoreMainWindow());
+  ipcMain.handle("window:restore-main", async () => restoreMainWindow());
+
   ipcMain.handle("floating:set-preferences", async (_event, preferences = {}) => {
-    if (!floatingWindow || floatingWindow.isDestroyed()) {
-      return { ok: false };
-    }
-    if (typeof preferences.alwaysOnTop === "boolean") {
-      floatingWindow.setAlwaysOnTop(preferences.alwaysOnTop, "floating");
-    }
-    if (typeof preferences.contentProtection === "boolean") {
-      floatingWindow.setContentProtection(preferences.contentProtection);
-    }
-    if (typeof preferences.collapsed === "boolean") {
-      const bounds = floatingWindow.getBounds();
-      if (preferences.collapsed) {
-        if (!floatingWindow._expandedHeight || floatingWindow._expandedHeight < 100) {
-          floatingWindow._expandedHeight = Math.max(bounds.height, 240);
+    const currentState = cachedPersistedState || (await settingsStore.load()) || {};
+    const mergedPrefs = normalizeFloatingPrefs(
+      preferences,
+      currentState.floatingPrefs || DEFAULT_FLOATING_PREFS,
+    );
+    const nextState = sanitizePersistedState({
+      ...currentState,
+      floatingPrefs: mergedPrefs,
+    });
+    cachedPersistedState = nextState;
+    await settingsStore.save(nextState);
+    if (floatingWindow && !floatingWindow.isDestroyed()) {
+      if (typeof preferences.alwaysOnTop === "boolean") {
+        floatingWindow.setAlwaysOnTop(mergedPrefs.alwaysOnTop, "floating");
+      }
+      if (typeof preferences.contentProtection === "boolean") {
+        floatingWindow.setContentProtection(mergedPrefs.contentProtection);
+      }
+      if (typeof preferences.collapsed === "boolean") {
+        const bounds = floatingWindow.getBounds();
+        floatingWindow._programmaticResize = true;
+        try {
+          if (mergedPrefs.collapsed) {
+            if (bounds.height >= FLOATING_MIN_EXPANDED_HEIGHT) {
+              floatingWindow._expandedWidth = bounds.width;
+              floatingWindow._expandedHeight = bounds.height;
+            } else if (!floatingWindow._expandedHeight || floatingWindow._expandedHeight < FLOATING_MIN_EXPANDED_HEIGHT) {
+              floatingWindow._expandedHeight = mergedPrefs.height || FLOATING_EXPANDED_HEIGHT;
+            }
+            floatingWindow.setSize(bounds.width, FLOATING_COLLAPSED_HEIGHT);
+          } else {
+            const targetHeight = floatingWindow._expandedHeight || mergedPrefs.height || FLOATING_EXPANDED_HEIGHT;
+            floatingWindow.setSize(bounds.width, targetHeight);
+          }
+        } finally {
+          setTimeout(() => {
+            if (floatingWindow && !floatingWindow.isDestroyed()) floatingWindow._programmaticResize = false;
+          }, 60);
         }
-        floatingWindow.setSize(bounds.width, 38);
-      } else {
-        const targetHeight = floatingWindow._expandedHeight || 280;
-        floatingWindow.setSize(bounds.width, targetHeight);
       }
     }
-    return { ok: true, alwaysOnTop: preferences.alwaysOnTop };
+    return {
+      ok: true,
+      alwaysOnTop: mergedPrefs.alwaysOnTop,
+      preferences: mergedPrefs,
+    };
+  });
+
+  ipcMain.handle("theme:set", async (_event, theme) => {
+    const applied = applyMainWindowTheme(theme);
+    return { ok: true, theme: applied };
   });
 
   ipcMain.handle("meeting:list-input-devices", async () => {
@@ -1397,7 +1857,6 @@ app.whenReady().then(() => {
     sendMeetingEvent({ type: "strategy_reset" });
     const args = [bridgePath];
     if (prepared) args.push("--require-begin");
-    if (options.me) args.push("--me", String(options.me));
     if (Number.isInteger(options.device)) args.push("--device", String(options.device));
     if (options.meetingMode === "online") {
       args.push("--meeting-mode", "online");
@@ -1447,11 +1906,16 @@ app.whenReady().then(() => {
     // 方案 D1：本地声纹认「我」。默认读 userData/voiceprint/ 下的全部样本。
     // ⚠️ 这里加的每个参数，desktop_bridge.py 的 argparse 都必须声明，
     //    否则 exit(2)，界面表现为「会议一开就结束」（踩过，见 HANDOFF §7）。
+    const persistedForVoiceprint = getPersistedStateSync();
+    const voiceprintAllowed =
+      options.voiceprint !== undefined
+        ? Boolean(options.voiceprint)
+        : persistedForVoiceprint?.voiceprintEnabled !== false;
     const enrollWavs = options.enrollWav
       ? [options.enrollWav]
-      : options.voiceprint === false
-        ? []
-        : enrollSamplePaths();
+      : voiceprintAllowed
+        ? enrollSamplePaths()
+        : [];
     const usable = enrollWavs.filter((p) => p && fsSync.existsSync(p));
     if (usable.length && options.meetingMode !== "online") {
       for (const p of usable) args.push("--enroll-wav", p);
@@ -1809,7 +2273,56 @@ app.whenReady().then(() => {
   // 要的时候不该被那些闸门挡住，因此走独立命令绕过。
   ipcMain.handle("meeting:suggest-now", async () => {
     if (!bridgeProcess) throw new Error("会议尚未开始");
-    bridgeProcess.stdin.write(`${JSON.stringify({ command: "suggest_now" })}\n`);
+    bridgeProcess.stdin.write(`${JSON.stringify({ command: "suggest_now" })}
+`);
+    return { ok: true };
+  });
+
+  ipcMain.handle("meeting:set-tone", async (_event, tone, customTonePrompt) => {
+    if (!bridgeProcess?.stdin?.writable) return { ok: false };
+    const normalized = String(tone || "").trim();
+    if (!["direct", "business", "challenger", "collaborative", "custom"].includes(normalized)) {
+      return { ok: false };
+    }
+    bridgeProcess.stdin.write(
+      `${JSON.stringify({ command: "set_tone", tone: normalized, customTonePrompt: customTonePrompt ?? undefined })}
+`,
+    );
+    return { ok: true };
+  });
+
+  ipcMain.handle("meeting:adopt-suggestion", async (_event, payload = {}) => {
+    if (!bridgeProcess?.stdin?.writable) return { ok: false };
+    bridgeProcess.stdin.write(
+      `${JSON.stringify({
+        command: "adopt_suggestion",
+        batchId: String(payload.batchId || ""),
+        position: Number.isInteger(payload.position) ? payload.position : undefined,
+        intent: String(payload.intent || ""),
+        script: String(payload.script || ""),
+      })}
+`,
+    );
+    return { ok: true };
+  });
+
+  ipcMain.handle("meeting:rewrite-suggestion", async (_event, payload = {}) => {
+    if (!bridgeProcess?.stdin?.writable) throw new Error("会议尚未开始");
+    bridgeProcess.stdin.write(
+      `${JSON.stringify({
+        command: "rewrite_suggestion",
+        batchId: String(payload.batchId || ""),
+        position: Number(payload.position || 0),
+        script: String(payload.script || ""),
+        intent: String(payload.intent || ""),
+        mode: String(payload.mode || "shorter"),
+        level: String(payload.level || "advisory"),
+        hits: Array.isArray(payload.hits) ? payload.hits : [],
+        references: Array.isArray(payload.references) ? payload.references : [],
+        evidence: Array.isArray(payload.evidence) ? payload.evidence : [],
+      })}
+`,
+    );
     return { ok: true };
   });
 
@@ -1903,6 +2416,8 @@ app.whenReady().then(() => {
     if (Number.isInteger(options.device)) {
       args.push("--device", String(options.device));
     }
+    enrollCancelRequested = false;
+    enrollActiveOutPath = outPath;
     return await new Promise((resolve, reject) => {
       // 声纹录制是纯本地离线任务，不注入云端密钥。
       enrollProcess = trackBackgroundChild(
@@ -1912,32 +2427,60 @@ app.whenReady().then(() => {
           stdio: ["ignore", "pipe", "pipe"],
           env: pythonProcessEnv({ includeSecrets: false }),
         }),
+        { confirmOnQuit: true },
       );
       const child = enrollProcess;
       let stdout = "";
+      let lineBuf = "";
       let stderr = "";
+      const emitEnrollLine = (line) => {
+        if (!line.trim()) return;
+        try {
+          const evt = JSON.parse(line);
+          const { type: enrollEvent, ...rest } = evt;
+          sendMeetingEvent({
+            ...rest,
+            event: enrollEvent || "status",
+            type: "voiceprint_enroll",
+          });
+        } catch (_) {
+          /* ignore non-json */
+        }
+      };
       child.stdout.on("data", (chunk) => {
         const text = chunk.toString("utf8");
         stdout += text;
-        for (const line of text.split(/\r?\n/)) {
-          if (!line.trim()) continue;
-          try {
-            const evt = JSON.parse(line);
-            sendMeetingEvent({ type: "voiceprint_enroll", ...evt });
-          } catch (_) {
-            /* ignore non-json */
-          }
-        }
+        lineBuf += text;
+        const lines = lineBuf.split(/\r?\n/);
+        lineBuf = lines.pop() || "";
+        for (const line of lines) emitEnrollLine(line);
       });
       child.stderr.on("data", (chunk) => {
         stderr += chunk.toString("utf8");
       });
       child.on("error", (error) => {
         enrollProcess = undefined;
+        enrollActiveOutPath = null;
+        enrollCancelRequested = false;
         reject(error);
       });
       child.on("close", (code) => {
+        if (lineBuf.trim()) emitEnrollLine(lineBuf);
+        const wasCancelled = enrollCancelRequested;
         enrollProcess = undefined;
+        enrollActiveOutPath = null;
+        enrollCancelRequested = false;
+        if (wasCancelled) {
+          fsSync.rmSync(outPath, { force: true });
+          sendMeetingEvent({
+            type: "voiceprint_enroll",
+            event: "enroll_status",
+            status: "error",
+            message: "已取消声纹录制",
+          });
+          reject(new Error("已取消声纹录制"));
+          return;
+        }
         if (code === 0) {
           if (liveChild && bridgeProcess === liveChild && activeMeetingRecordId === clip.meetingId &&
               liveChild.stdin.writable && !liveChild.killed) {
@@ -1960,6 +2503,20 @@ app.whenReady().then(() => {
       });
     });
   }));
+
+  ipcMain.handle("voiceprint:cancel", async () => {
+    if (!enrollProcess) return { ok: false, reason: "not-enrolling" };
+    enrollCancelRequested = true;
+    try {
+      enrollProcess.kill();
+    } catch {
+      /* already closed */
+    }
+    if (enrollActiveOutPath) {
+      fsSync.rmSync(enrollActiveOutPath, { force: true });
+    }
+    return { ok: true };
+  });
 
   ipcMain.handle("voiceprint:clear", async () => {
     try {
@@ -2066,6 +2623,7 @@ app.whenReady().then(() => {
 
   ipcMain.handle("services:local-asr-models", () => localAsrModels.list());
   ipcMain.handle("services:install-local-asr-model", (_event, id) => localAsrModels.install(id));
+  ipcMain.handle("services:cancel-local-asr-model", (_event, id) => localAsrModels.cancelDownload(id));
   ipcMain.handle("services:uninstall-local-asr-model", (_event, id) => localAsrModels.uninstall(id));
 
   // 测速：默认当前供应商；opts.all=true 时对比全部已配置家
@@ -2352,8 +2910,10 @@ app.whenReady().then(() => {
         "--out",
         outFile,
       ];
-      if (opts.provider) args.push("--provider", String(opts.provider));
-      if (opts.model) args.push("--model", String(opts.model));
+      const requestedProvider = sanitizeRuntimeConfigValue(opts.provider);
+      const requestedModel = sanitizeRuntimeConfigValue(opts.model);
+      if (requestedProvider) args.push("--provider", requestedProvider);
+      if (requestedModel) args.push("--model", requestedModel);
       const result = await new Promise((resolve) => {
         const child = trackBackgroundChild(
           spawn(pythonPath, args, {
@@ -2362,6 +2922,7 @@ app.whenReady().then(() => {
             stdio: ["ignore", "pipe", "pipe"],
             env: pythonProcessEnv(),
           }),
+          { confirmOnQuit: true },
         );
         let stdout = "";
         let stderr = "";
@@ -2416,19 +2977,21 @@ app.whenReady().then(() => {
           `纪要生成失败（退出码 ${result.code}）`;
         let failedRecord;
         try {
+          const errProvider =
+            sanitizeRuntimeConfigValue(diagnostic.provider) ||
+            requestedProvider ||
+            sanitizeRuntimeConfigValue(record.runtimeConfig?.provider) ||
+            undefined;
+          const errModel =
+            sanitizeRuntimeConfigValue(diagnostic.model) ||
+            requestedModel ||
+            sanitizeRuntimeConfigValue(record.runtimeConfig?.model) ||
+            undefined;
           attachMeetingError(meetingDatabasePath(), meetingId, {
             ...diagnostic,
             stage: diagnostic.stage || "minutes",
-            provider:
-              diagnostic.provider ||
-              opts.provider ||
-              record.runtimeConfig?.provider ||
-              null,
-            model:
-              diagnostic.model ||
-              opts.model ||
-              record.runtimeConfig?.model ||
-              null,
+            ...(errProvider ? { provider: errProvider } : {}),
+            ...(errModel ? { model: errModel } : {}),
             message: safePersistedErrorMessage(message),
             at: Date.now(),
           });
@@ -2499,8 +3062,11 @@ app.whenReady().then(() => {
       return { ok: false, message: "本场没有可用录音，无法离线分离" };
     }
     const isOnline = record.meetingMode === "online";
-    const cloudAsr = ALIYUN_FILE_ASR_MODELS.has(opts.asrModel);
-    let asrModel = opts.asrModel || null;
+    const requestedAsrModel = sanitizeRuntimeConfigValue(opts.asrModel);
+    const normalizedAsrModel =
+      requestedAsrModel === "paraformer-8k-v2" ? "paraformer-v2" : requestedAsrModel;
+    const cloudAsr = ALIYUN_FILE_ASR_MODELS.has(normalizedAsrModel);
+    let asrModel = normalizedAsrModel || null;
     if (asrModel && !cloudAsr) asrModel = localAsrModels.requireReady(asrModel);
     if (asrModel && isOnline && (!record.micAudioPath || !fsSync.existsSync(record.micAudioPath))) {
       return { ok: false, message: "本场缺少麦克风独立音轨，无法重新转写完整录音" };
@@ -2581,17 +3147,23 @@ app.whenReady().then(() => {
         "--out-json",
         outFile,
       );
-      // 会后分离同样吃全部注册样本（diarize_offline 的 --enroll 也可重复传）
+      // 会后分离遵循设置的 voiceprintEnabled 开关，并始终传入注册特征缓存目录。
+      const persistedForDiarize = cachedPersistedState || (await settingsStore.load()) || {};
+      const voiceprintAllowed =
+        opts.voiceprint !== undefined
+          ? Boolean(opts.voiceprint)
+          : persistedForDiarize.voiceprintEnabled !== false;
       const enrollList = isOnline
         ? []
         : opts.enrollWav
         ? [opts.enrollWav]
-        : opts.voiceprint === false
-          ? []
-          : enrollSamplePaths();
+        : voiceprintAllowed
+          ? enrollSamplePaths()
+          : [];
       for (const p of enrollList.filter((x) => x && fsSync.existsSync(x))) {
         args.push("--enroll", p);
       }
+      args.push("--voiceprint-cache-dir", voiceprintFeatureCacheDir());
       const th = Number(opts.meThreshold);
       if (Number.isFinite(th) && th > 0 && th < 1) {
         args.push("--me-threshold", String(th));
@@ -2603,7 +3175,7 @@ app.whenReady().then(() => {
 
       const { code, stdout, stderr } = await new Promise((resolve) => {
         const env = cloudAsr
-          ? pythonProcessEnv({ secretKeys: ["ALIYUN_ASR_KEY", "ALIYUN_API_KEY", "ALIYUN_ASR_FILE_HOST"] })
+          ? pythonProcessEnv({ secretKeys: ["ALIYUN_ASR_KEY", "ALIYUN_ASR_FILE_HOST"] })
           : pythonProcessEnv({ includeSecrets: false });
         const child = trackBackgroundChild(
           spawn(pythonPath, args, {
@@ -2612,6 +3184,7 @@ app.whenReady().then(() => {
             stdio: ["ignore", "pipe", "pipe"],
             env,
           }),
+          { confirmOnQuit: true },
         );
         if (!cloudAsr) child.localAsrModel = asrModel;
         let stdout = "";
@@ -2686,7 +3259,7 @@ app.whenReady().then(() => {
         model: null,
         reason: null,
       };
-      if (!asrModel && opts.cleanTranscript !== false) try {
+      if (opts.cleanTranscript !== false) try {
         const glossaryTerms = listGlossaryTermsForMeeting(
           meetingDatabasePath(),
           record.projectId || null,
@@ -2721,12 +3294,12 @@ app.whenReady().then(() => {
           "--out",
           cleanupOutFile,
         ];
-        const cleanupProvider = String(
-          opts.provider || record.runtimeConfig?.provider || "",
-        ).trim();
-        const cleanupModel = String(
-          opts.model || record.runtimeConfig?.model || "",
-        ).trim();
+        const cleanupProvider =
+          sanitizeRuntimeConfigValue(opts.provider) ||
+          sanitizeRuntimeConfigValue(record.runtimeConfig?.provider);
+        const cleanupModel =
+          sanitizeRuntimeConfigValue(opts.model) ||
+          sanitizeRuntimeConfigValue(record.runtimeConfig?.model);
         if (cleanupProvider) cleanupArgs.push("--provider", cleanupProvider);
         if (cleanupModel) cleanupArgs.push("--model", cleanupModel);
         const cleanupResult = await new Promise((resolve) => {
@@ -2737,6 +3310,7 @@ app.whenReady().then(() => {
               stdio: ["ignore", "pipe", "pipe"],
               env: pythonProcessEnv(),
             }),
+            { confirmOnQuit: true },
           );
           let stdout = "";
           let stderr = "";
@@ -2817,8 +3391,14 @@ app.whenReady().then(() => {
         cleanupSummary = {
           ...cleanupSummary,
           status: "failed",
-          provider: String(opts.provider || record.runtimeConfig?.provider || "") || null,
-          model: String(opts.model || record.runtimeConfig?.model || "") || null,
+          provider:
+            sanitizeRuntimeConfigValue(opts.provider) ||
+            sanitizeRuntimeConfigValue(record.runtimeConfig?.provider) ||
+            null,
+          model:
+            sanitizeRuntimeConfigValue(opts.model) ||
+            sanitizeRuntimeConfigValue(record.runtimeConfig?.model) ||
+            null,
           reason: safePersistedErrorMessage(cleanupError.message || cleanupError),
         };
         console.warn("会后转写整理失败，保留原始离线转写：", cleanupError);
@@ -2831,6 +3411,14 @@ app.whenReady().then(() => {
         .then(() => {
           const latest = loadMeetingRecord(databasePath, meetingId);
           if (!latest) throw new Error("该会议已删除");
+          const offlineAsrLabel = asrModel
+            ? cloudAsr
+              ? asrModel
+              : localAsrModels.isLegacyInstalled(asrModel) &&
+                  !localAsrModels.list().some((m) => m.id === asrModel)
+                ? asrModel
+                : localAsrModels.model(asrModel).label
+            : null;
           return saveMeetingRecord(databasePath, {
             ...latest,
             transcript: readableTranscript,
@@ -2846,7 +3434,8 @@ app.whenReady().then(() => {
                 transcript: readableTranscript,
                 speakers,
                 generatedAt: Date.now(),
-                ...(asrModel ? { asrModel: cloudAsr ? asrModel : localAsrModels.model(asrModel).label } : { cleanup: cleanupSummary }),
+                ...(offlineAsrLabel ? { asrModel: offlineAsrLabel } : {}),
+                ...(opts.cleanTranscript !== false ? { cleanup: cleanupSummary } : {}),
               },
             },
           });
@@ -3075,10 +3664,26 @@ app.whenReady().then(() => {
     ]) {
       fsSync.rmSync(target, { recursive: true, force: true });
     }
+    // 同时重置悬浮窗与界面偏好，避免残留旧窗口偏好或设备选择。
+    const existingState = cachedPersistedState || (await settingsStore.load()) || {};
+    const resetState = sanitizePersistedState({
+      ...existingState,
+      floatingPrefs: { ...DEFAULT_FLOATING_PREFS },
+      railExpanded: true,
+      playbackBoost: 1,
+      selectedDevice: undefined,
+      selectedDeviceName: undefined,
+      migrationNotices: [],
+    });
+    cachedPersistedState = resetState;
+    await settingsStore.save(resetState);
+    if (floatingWindow && !floatingWindow.isDestroyed()) {
+      floatingWindow.close();
+    }
     return { ok: true };
   });
 
-  ipcMain.handle("records:export", async (_event, id, format) => {
+  ipcMain.handle("records:export", async (_event, id, format, options = {}) => {
     await recordWriteQueue;
     const record = loadMeetingRecord(meetingDatabasePath(), id);
     if (!record) throw new Error("找不到该会议记录");
@@ -3094,11 +3699,41 @@ app.whenReady().then(() => {
       ],
     });
     if (result.canceled || !result.filePath) return { ok: false, canceled: true };
-    await fs.writeFile(result.filePath, renderExport(record, ext), "utf8");
+    await fs.writeFile(result.filePath, renderExport(record, ext, options || {}), "utf8");
+    return { ok: true, path: result.filePath };
+  });
+
+  ipcMain.handle("records:minutes:export", async (_event, meetingId) => {
+    await recordWriteQueue;
+    const record = loadMeetingRecord(meetingDatabasePath(), meetingId);
+    if (!record) throw new Error("找不到会议");
+    if (!record.minutes?.content) {
+      return { ok: false, message: "本场会议还没有可导出的纪要" };
+    }
+    const safeTitle = String(record.title).replace(/[\\/:*?"<>|]/g, "_");
+    const result = await dialog.showSaveDialog(mainWindow, {
+      title: "导出会议纪要",
+      defaultPath: `${safeTitle}-纪要.md`,
+      filters: [{ name: "Markdown", extensions: ["md"] }],
+    });
+    if (result.canceled || !result.filePath) return { ok: false, canceled: true };
+    await fs.writeFile(result.filePath, renderMinutesExport(record), "utf8");
     return { ok: true, path: result.filePath };
   });
 
   ipcMain.handle("records:notes:save", (_event, meetingId, content) => {
+    if (
+      meetingId &&
+      meetingId === activeMeetingRecordId &&
+      bridgeProcess?.stdin?.writable
+    ) {
+      try {
+        bridgeProcess.stdin.write(
+          `${JSON.stringify({ command: "update_notes", markdown: String(content || "") })}
+`,
+        );
+      } catch { /* ignore broken pipe */ }
+    }
     recordWriteQueue = recordWriteQueue.catch(() => undefined)
       .then(() => saveMeetingNotes(meetingDatabasePath(), meetingId, content));
     return recordWriteQueue;
@@ -3119,19 +3754,9 @@ app.whenReady().then(() => {
   ipcMain.on("notes:ready", (event) => {
     if (event.sender === mainWindow?.webContents) notesRendererReady = true;
   });
-  ipcMain.on("notes:close-result", async (event, ok) => {
-    if (event.sender !== mainWindow?.webContents || !notesClosePending) return;
-    if (!ok) {
-      // 保存失败时取消这次关闭，保留编辑器供用户重试。
-      clearTimeout(notesCloseTimer);
-      notesCloseTimer = null;
-      notesClosePending = false;
-      return;
-    }
-    try { await recordWriteQueue; }
-    catch { /* 保存失败也要放行，避免窗口卡死 */ }
-    releaseNotesClose();
-    app.quit();
+  ipcMain.on("notes:close-result", (event, ok) => {
+    if (event.sender !== mainWindow?.webContents) return;
+    if (notesFlushResolver) notesFlushResolver(Boolean(ok));
   });
 
   ipcMain.handle("records:load", async (_event, id) => {
@@ -3181,7 +3806,11 @@ app.whenReady().then(() => {
   });
 
   ipcMain.handle("storage:load", async () => {
-    return settingsStore.load();
+    if (cachedPersistedState) return cachedPersistedState;
+    const loaded = await settingsStore.load();
+    if (!loaded) return null;
+    cachedPersistedState = sanitizePersistedState(loaded);
+    return cachedPersistedState;
   });
 
   ipcMain.handle("records:save-delta", async (_event, delta) => {
@@ -3192,35 +3821,60 @@ app.whenReady().then(() => {
   });
 
   ipcMain.handle("storage:save", async (_event, state) => {
-    return settingsStore.save(state);
+    const sanitized = sanitizePersistedState(state);
+    cachedPersistedState = sanitized;
+    return settingsStore.save(sanitized);
   });
 
-  // ── API 凭证（仅主进程存明文；渲染进程只见打码预览）────────
+  ipcMain.handle("storage:dismiss-migration-notices", async () => {
+    const current = cachedPersistedState || (await settingsStore.load()) || {};
+    const next = sanitizePersistedState({ ...current, migrationNotices: [] });
+    cachedPersistedState = next;
+    await settingsStore.save(next);
+    return { ok: true };
+  });
+
+  // ── API 凭证（仅主进程存加密明文；敏感密钥只回传打码预览，非敏感 App ID 明文可见）────────
   ipcMain.handle("secrets:status", async () => {
     const appSecrets = loadSecretsSync();
     const configSecrets = await readConfigPyValues();
     const fields = {};
     for (const key of KNOWN_SECRET_KEYS) {
-      if (appSecrets[key] != null && String(appSecrets[key]).trim() !== "") {
+      const nonSensitive = NON_SENSITIVE_SECRET_KEYS.has(key);
+      const appVal = appSecrets[key] != null ? String(appSecrets[key]).trim() : "";
+      const cfgVal = configSecrets[key] != null ? String(configSecrets[key]).trim() : "";
+      if (appVal) {
         fields[key] = {
           configured: true,
-          preview: maskSecret(appSecrets[key]),
+          preview: nonSensitive ? appVal : maskSecret(appVal),
           source: "app",
+          sensitive: !nonSensitive,
+          ...(nonSensitive ? { plainValue: appVal } : {}),
         };
-      } else if (
-        configSecrets[key] != null &&
-        String(configSecrets[key]).trim() !== ""
-      ) {
+      } else if (cfgVal) {
         fields[key] = {
           configured: true,
-          preview: maskSecret(configSecrets[key]),
+          preview: nonSensitive ? cfgVal : maskSecret(cfgVal),
           source: "config",
+          sensitive: !nonSensitive,
+          ...(nonSensitive ? { plainValue: cfgVal } : {}),
         };
       } else {
-        fields[key] = { configured: false, preview: "", source: null };
+        fields[key] = {
+          configured: false,
+          preview: "",
+          source: null,
+          sensitive: !nonSensitive,
+          ...(nonSensitive ? { plainValue: "" } : {}),
+        };
       }
     }
-    return { fields };
+    const encryptionAvailable = isSecretsEncryptionAvailable();
+    return {
+      encryptionAvailable,
+      storageMode: encryptionAvailable ? "safeStorage" : "plaintext",
+      fields,
+    };
   });
 
   /**
@@ -3231,7 +3885,12 @@ app.whenReady().then(() => {
    */
   ipcMain.handle("secrets:save", async (_event, patch = {}) => {
     const current = loadSecretsSync();
-    const next = { ...current };
+    const next = {};
+    for (const key of KNOWN_SECRET_KEYS) {
+      if (current[key] != null && String(current[key]).trim() !== "") {
+        next[key] = String(current[key]).trim();
+      }
+    }
     for (const [key, value] of Object.entries(patch || {})) {
       if (!KNOWN_SECRET_KEYS.includes(key)) continue;
       if (value == null || String(value).trim() === "") {
@@ -3244,19 +3903,28 @@ app.whenReady().then(() => {
     return { ok: true };
   });
 
-  /** 把 config.py 里已有非空字段拷进设置页存储，便于迁移后不再改文件 */
+  /** 把 config.py 里已有非空字段拷进设置页存储（纯密钥进 secrets，明文连接项进 PersistedState） */
   ipcMain.handle("secrets:import-config", async () => {
     const fromConfig = await readConfigPyValues();
-    const current = loadSecretsSync();
-    const next = { ...current };
+    const currentSecrets = loadSecretsSync();
+    const currentState = cachedPersistedState || (await settingsStore.load()) || {};
+    const result = migrateSettingsV1ToV2({
+      state: currentState,
+      secrets: currentSecrets,
+      configPyValues: fromConfig,
+      secretsFileExists: false,
+    });
     let imported = 0;
-    for (const [key, value] of Object.entries(fromConfig)) {
-      if (!KNOWN_SECRET_KEYS.includes(key)) continue;
-      if (next[key] != null && String(next[key]).trim() !== "") continue;
-      next[key] = String(value);
-      imported += 1;
+    for (const key of KNOWN_SECRET_KEYS) {
+      if (result.secrets[key] && !currentSecrets[key]) imported += 1;
     }
-    await writeSecrets(next);
+    if (result.secretsChanged) {
+      await writeSecrets(result.secrets);
+    }
+    if (result.stateChanged && result.state) {
+      cachedPersistedState = result.state;
+      await settingsStore.save(result.state);
+    }
     return { ok: true, imported, total: Object.keys(fromConfig).length };
   });
 
@@ -3298,37 +3966,7 @@ app.whenReady().then(() => {
 });
 
 app.on("before-quit", (event) => {
-  flushNotesBeforeClose(event);
-  if (event.defaultPrevented) return;
-  if (!settingsQuitPending) {
-    settingsQuitPending = true;
-    event.preventDefault();
-    Promise.allSettled([
-      settingsStore.flush(),
-      startupMetricsWriter.flush(),
-      recordWriteQueue.catch(() => undefined),
-    ]).then(() => {
-      notesCloseAllowed = true;
-      app.quit();
-    });
-    return;
-  }
-  // 声纹特征缓存必须跨重启保留：它只在 voiceprint:clear、
-  // voiceprint:remove-last 和 data:clear 中被删除。
-  if (bridgeProcess) {
-    // 先走协议化的 stop 命令让 Python 侧正常收尾落盘；写失败再强杀。
-    try {
-      bridgeProcess.stdin.write(`${JSON.stringify({ command: "stop" })}\n`);
-    } catch {
-      try { bridgeProcess.kill(); } catch { /* already gone */ }
-    }
-  }
-  if (deviceTestProcess) deviceTestProcess.kill();
-  for (const child of backgroundChildProcesses) {
-    try { child.kill(); } catch { /* already gone */ }
-  }
-  backgroundChildProcesses.clear();
-  enrollProcess = undefined;
+  requestAppShutdown(event);
 });
 
 app.on("window-all-closed", () => {

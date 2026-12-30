@@ -9,8 +9,12 @@ export interface PlaybackRange {
   speakerKey: string;
 }
 
-/** 没有显式录音区间的旧记录的安全默认值。 */
-export const DEFAULT_LEGACY_PLAYBACK_OFFSET_MS = 2000;
+/**
+ * 没有显式录音区间的旧记录的安全默认值（约 3 秒）。
+ * 与 HANDOFF §4.3「按旧 ASR 送达偏移约 3 秒前移」及界面提示保持统一。
+ */
+export const LEGACY_OFFSET_MS = 3000;
+export const DEFAULT_LEGACY_PLAYBACK_OFFSET_MS = LEGACY_OFFSET_MS;
 
 const MIN_PLAYBACK_OFFSET_MS = 500;
 const MAX_PLAYBACK_OFFSET_MS = 8000;
@@ -46,13 +50,13 @@ function speakerKeyOf(item: Pick<TranscriptItem, "speakerId" | "speaker">) {
  *
  * 旧记录的 `at` 是 ASR 结果送达墙上时间，另一版本的 `audioEndMs` 是录音轴
  * 结束时间；两者之差就是本场可观测的识别延迟。没有可配对的显式区间时，
- * 退回 2 秒，而不是用一个会把普通会议整体推早的固定 3 秒。
+ * 统一退回 `LEGACY_OFFSET_MS`（3000ms，与 HANDOFF §4.3 一致）。
  */
 export function estimatePlaybackOffsetMs(
   items: readonly TranscriptItem[],
   calibrationItems: readonly TranscriptItem[] | undefined,
   recordingStartedAt: number,
-  defaultOffsetMs = DEFAULT_LEGACY_PLAYBACK_OFFSET_MS,
+  defaultOffsetMs = LEGACY_OFFSET_MS,
 ) {
   const references = new Map<string, number>();
   for (const item of [

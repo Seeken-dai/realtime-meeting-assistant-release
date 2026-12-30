@@ -269,6 +269,8 @@ def clean_transcript(
     if not chunks:
         raise ValueError("会议没有可用于会后整理的有效转写")
 
+    provider = providers.sanitize_option(provider)
+    model = providers.sanitize_option(model)
     started = time.time()
     kb = providers.build_kb(verbose=False, doc_paths=[])
     engine = providers.build_llm(
@@ -387,13 +389,15 @@ def main() -> None:
     parser.add_argument("--timeout-seconds", type=float, default=CLEANUP_LLM_TIMEOUT_SECONDS)
     parser.add_argument("--retry-attempts", type=int, default=CLEANUP_LLM_RETRY_ATTEMPTS)
     args = parser.parse_args()
+    clean_provider = providers.sanitize_option(args.provider)
+    clean_model = providers.sanitize_option(args.model)
     try:
         with open(args.input, "r", encoding="utf-8") as handle:
             payload = json.load(handle)
         result = clean_transcript(
             payload,
-            provider=args.provider,
-            model=args.model,
+            provider=clean_provider,
+            model=clean_model,
             timeout_seconds=args.timeout_seconds,
             retry_attempts=args.retry_attempts,
         )
@@ -403,8 +407,8 @@ def main() -> None:
     except Exception as exc:  # noqa: BLE001 - CLI boundary
         diagnostic = llm_error_details(
             exc,
-            provider=args.provider,
-            model=args.model,
+            provider=clean_provider,
+            model=clean_model,
             timeout_seconds=args.timeout_seconds,
             stage="transcript_cleanup",
         )

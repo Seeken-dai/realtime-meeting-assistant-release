@@ -279,13 +279,15 @@ def main():
     if not lines:
         raise ValueError("会议没有可用于生成纪要的最终转写")
 
+    clean_provider = providers.sanitize_option(args.provider)
+    clean_model = providers.sanitize_option(args.model)
     started = time.time()
     kb = providers.build_kb(verbose=False, doc_paths=[])
     engine = providers.build_llm(
         kb,
         me_name="我",
-        provider=args.provider,
-        model=args.model,
+        provider=clean_provider,
+        model=clean_model,
         scene=scene,
         timeout_seconds=MINUTES_LLM_TIMEOUT_SECONDS,
         retry_attempts=MINUTES_LLM_RETRY_ATTEMPTS,
@@ -331,8 +333,8 @@ def main():
     except Exception as exc:
         diagnostic = llm_error_details(
             exc,
-            provider=getattr(engine, "provider", args.provider),
-            model=getattr(engine, "model", args.model),
+            provider=getattr(engine, "provider", clean_provider),
+            model=getattr(engine, "model", clean_model),
             timeout_seconds=MINUTES_LLM_TIMEOUT_SECONDS,
             stage=generation_stage,
         )
@@ -351,8 +353,8 @@ def main():
         "content": content,
         "elapsedSec": round(time.time() - started, 1),
         "chunks": len(chunks),
-        "provider": getattr(engine, "provider", args.provider),
-        "model": getattr(engine, "model", args.model),
+        "provider": getattr(engine, "provider", clean_provider),
+        "model": getattr(engine, "model", clean_model),
         "timeoutSeconds": MINUTES_LLM_TIMEOUT_SECONDS,
         "retryAttempts": MINUTES_LLM_RETRY_ATTEMPTS,
         **evidence_stats,

@@ -2,20 +2,14 @@
 
 本目录存放会议运行时需要的 ONNX 模型。模型文件体积较大，不入 Git；换机器或重新克隆后按本文重新下载。
 
-下载源为 [sherpa-onnx 官方 Release](https://github.com/k2-fsa/sherpa-onnx/releases)。当前桌面端打包至少需要 CAM++ 和 Silero VAD 两个文件。
+下载源为 [sherpa-onnx 官方 Release](https://github.com/k2-fsa/sherpa-onnx/releases)。当前桌面端打包需要 CAM++ 和 Silero VAD 两个基础模型文件。
 
 ## 必需模型
 
 | 文件 | 用途 | 体积约 | 说明 |
 |---|---|---:|---|
-| `3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx` | 会中声纹识别「我」 | 27 MB | 默认模型，体积较小，CPU 运行较快 |
+| `3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx` | 会中声纹识别「我」与会后聚类 | 27 MB | 默认声纹模型，体积较小，CPU 运行较快 |
 | `silero_vad_v5.onnx` | 语音端点检测 | 2.2 MB | 辅助切出有人说话的片段 |
-
-可选的更大声纹模型：
-
-| 文件 | 体积约 | 说明 |
-|---|---:|---|
-| `3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx` | 68 MB | ERes2NetV2 中文模型，精度倾向更高，运行开销也更大 |
 
 ## Windows PowerShell 下载
 
@@ -32,14 +26,14 @@ Invoke-WebRequest "$asrBase/silero_vad_v5.onnx" `
   -OutFile "silero_vad_v5.onnx"
 ```
 
-以上只下载必需的 CAM++ 和 Silero VAD；需要对照实验时，再从同一 speakerBase 下载表中的 ERes2NetV2。模型文件名必须保持不变，否则桌面端和打包脚本找不到它们。
+模型文件名必须保持不变，否则桌面端和打包脚本找不到它们。
 
-## 运行条件
+## 本地语音转写模型（按需下载）
 
-可选的 Qwen3-ASR 和 Zipformer 模型由「设置 → 实时转写 → 本地转写」安装和卸载。应用按固定版本校验下载文件，存放在用户数据目录的 `local-asr-models/` 下。转写使用本机 CPU。选择 Qwen3-ASR 时按语音段输出，选择 Zipformer 时可边说边显示草稿。
+可选的 `Qwen3-ASR 0.6B INT8`（多语种离线，按语音停顿输出）和 `Paraformer 中英流式 INT8`（中英双语流式，边说边出草稿）由「设置 → 实时转写 → 本地转写」安装和卸载，清单定义见 `poc/local_asr_models.json`。应用按固定 revision 与 SHA-256 校验下载文件，存放在用户数据目录的 `local-asr-models/` 下，支持主源与国内镜像自动回退。
 
-- 输入音频为 16 kHz、单声道，与 `poc/config.py` 中的 `SAMPLE_RATE` 和 `CHANNELS` 一致。
-- Python 依赖由 `poc/requirements.txt` 安装，核心包是 `sherpa-onnx`。
+- 输入音频为 16 kHz、单声道，与 `poc/audio_constants.py` 中的 `SAMPLE_RATE` 和 `CHANNELS` 一致。
+- Python 运行时依赖见 `poc/requirements.runtime.txt`，核心推理包是 `sherpa-onnx`。
 - 不需要安装 PyTorch。
 
 ## 相关用法

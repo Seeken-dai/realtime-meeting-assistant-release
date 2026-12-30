@@ -43,7 +43,6 @@ Set-Location -LiteralPath $projectRoot
 Require-Path (Join-Path $appRoot "package.json") "app\package.json is missing."
 Require-Path (Join-Path $appRoot "node_modules\electron-builder\package.json") "electron-builder is missing. Run: cd app; npm install"
 Require-Path (Join-Path $pocRoot ".venv\Scripts\python.exe") "poc\.venv is missing. Install the Python runtime first."
-Require-Path (Join-Path $pocRoot "config.example.py") "poc\config.example.py is missing."
 
 $package = Get-Content -Raw -LiteralPath (Join-Path $appRoot "package.json") | ConvertFrom-Json
 $version = $package.version
@@ -79,7 +78,8 @@ New-Item -ItemType Directory -Path $runtimePocRoot -Force | Out-Null
 
 # Copy only Python files needed at runtime; never include local config.py or API keys.
 $runtimePythonFiles = @(
-    "asr_aliyun.py", "asr_aliyun_file.py", "asr_local.py", "asr_xfyun.py", "asr_xfyun_llm.py", "asr_hotwords.py", "audio_clock.py", "audio_dsp.py",
+    "asr_aliyun.py", "asr_aliyun_file.py", "asr_hotwords.py", "asr_local.py", "asr_xfyun_llm.py",
+    "audio_clock.py", "audio_constants.py", "audio_dsp.py",
     "audio_recorder.py", "base.py", "clean_transcript.py", "desktop_bridge.py",
     "diarize_offline.py", "document_extract.py", "enroll_voice.py", "generate_minutes.py",
     "knowledge_base.py", "mic_stream.py", "model_catalog.py",
@@ -88,8 +88,6 @@ $runtimePythonFiles = @(
 )
 foreach ($file in $runtimePythonFiles) { Copy-RuntimeFile $file }
 Copy-RuntimeFile "local_asr_models.json"
-Copy-Item -LiteralPath (Join-Path $pocRoot "config.example.py") -Destination (Join-Path $runtimePocRoot "config.py") -Force
-Copy-Item -LiteralPath (Join-Path $pocRoot "requirements.txt") -Destination (Join-Path $runtimePocRoot "requirements.txt") -Force
 
 New-Item -ItemType Directory -Path (Join-Path $runtimePocRoot "models") -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $pocRoot "models\README.md") -Destination (Join-Path $runtimePocRoot "models\README.md") -Force
@@ -115,6 +113,12 @@ Write-Host "[2/3] Assembling a self-contained portable Python runtime..." -Foreg
 #   根级 python.exe / python3*.dll / vcruntime*.dll + 完整 DLLs + 标准库 Lib
 #   + 开发 .venv 的第三方 site-packages（清理冗余包）。
 # 主进程 main.cjs 优先探测 poc\.python\python.exe，找不到才回落 .venv。
+# 隔离外部 Python 环境变量，防止宿主环境的 PYTHONPATH/PYTHONHOME 污染开发 .venv 解析或打包自检。
+Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
+$env:PYTHONDONTWRITEBYTECODE = "1"
+$env:PYTHONNOUSERSITE = "1"
+
 $devPython = Join-Path $pocRoot ".venv\Scripts\python.exe"
 $basePrefix = (& $devPython -c "import sys; print(sys.base_prefix)").Trim()
 if (-not (Test-Path -LiteralPath $basePrefix)) {
@@ -157,7 +161,7 @@ Get-ChildItem -LiteralPath $devSitePackages -Force -ErrorAction SilentlyContinue
 
 # 清理开发/无关冗余包：包管理器、构建 CLI 及未用到的重依赖。
 $redundantPackagePatterns = @(
-    "pip*", "setuptools*", "winsdk*", "reportlab*", "pygments*", "Pygments*",
+    "pip*", "setuptools*", "reportlab*", "pygments*", "Pygments*",
     "rich*", "typer*", "shellingham*", "markdown_it*", "mdurl*"
 )
 foreach ($pattern in $redundantPackagePatterns) {
@@ -216,9 +220,9 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Staged Python portable prefix/stdlib check failed." }
     & $stagedPython -B -X utf8 -c "import numpy, sounddevice, sherpa_onnx, pdfplumber; print('staged Python runtime imports: ok')"
     if ($LASTEXITCODE -ne 0) { throw "Staged Python runtime import check failed." }
-    & $stagedPython -B -X utf8 -c "import config, speaker_me; assert config.SAMPLE_RATE == 16000; print('staged Python config/models: ok')"
-    if ($LASTEXITCODE -ne 0) { throw "Staged Python config/model path check failed." }
-    & $stagedPython -B -X utf8 -c "import desktop_bridge, generate_minutes, mic_stream, online_audio_stream, audio_dsp; print('staged meeting runtime imports: ok')"
+    & $stagedPython -B -X utf8 -c "import audio_constants, speaker_me, certifi; assert audio_constants.SAMPLE_RATE == 16000; print('staged Python audio_constants/models: ok')"
+    if ($LASTEXITCODE -ne 0) { throw "Staged Python audio_constants/model path check failed." }
+    & $stagedPython -B -X utf8 -c "import desktop_bridge, asr_aliyun, asr_xfyun_llm, asr_local, generate_minutes, mic_stream, online_audio_stream, audio_dsp; print('staged meeting runtime imports: ok')"
     if ($LASTEXITCODE -ne 0) { throw "Staged meeting runtime import check failed." }
     $serviceStatusJson = & $stagedPython -B -X utf8 "service_check.py" "--status"
     if ($LASTEXITCODE -ne 0) { throw "Staged service_check.py failed." }
