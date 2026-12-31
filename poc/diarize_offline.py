@@ -1019,6 +1019,7 @@ def main():
 
                 scratch_dir = os.path.dirname(os.path.abspath(args.out_json)) if args.out_json else None
                 for filename, speaker_id in tracks:
+                    print("MC_STAGE:mic" if speaker_id == "me" else "MC_STAGE:audio", file=sys.stderr, flush=True)
                     transcript.extend(transcribe_recording(
                         args.asr_model, filename, args.started_at,
                         speaker_id=speaker_id, scratch_dir=scratch_dir,
@@ -1027,6 +1028,7 @@ def main():
                 from asr_local import transcribe_recording
 
                 for filename, speaker_id in tracks:
+                    print("MC_STAGE:mic" if speaker_id == "me" else "MC_STAGE:audio", file=sys.stderr, flush=True)
                     transcript.extend(transcribe_recording(
                         args.asr_model, filename, args.started_at,
                         speaker_id=speaker_id, microphone=speaker_id != "other",
@@ -1034,6 +1036,7 @@ def main():
             if not transcript:
                 raise ValueError("未识别到有效发言，已保留原转写")
 
+        print("MC_STAGE:speakers", file=sys.stderr, flush=True)
         if args.meeting_mode == "online":
             result = diarize_online(
                 wav_path,

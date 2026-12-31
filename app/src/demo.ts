@@ -489,10 +489,9 @@ export function createDemoWorkspace(now = Date.now()): DemoWorkspace {
     },
     providers: [
       { id: "aliyun", label: "阿里云百炼（通义千问）", model: "qwen-flash" },
-      { id: "gemini", label: "Google Gemini", model: "gemini-3.5-flash-lite" },
-      { id: "xfyun-x2-flash", label: "讯飞星火 X2-Flash", model: "spark-x" },
       { id: "deepseek", label: "DeepSeek", model: "deepseek-flash" },
-      { id: "custom", label: "自定义 OpenAI 兼容", model: null },
+      { id: "gemini", label: "Google Gemini", model: "gemini-3.1-flash-lite" },
+      { id: "custom", label: "自定义 / 更多厂商（OpenAI 兼容）", model: null },
     ],
   };
 

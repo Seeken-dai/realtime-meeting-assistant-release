@@ -420,6 +420,7 @@ def _public_suggestion(item):
         # 命中内部资料/承诺性表述的提醒（标注而非拦截，见 suggest.py）
         "sensitive": item.get("_sensitive") or "",
         "category": item.get("category") or "",
+        "assistMode": item.get("assistMode") or "",
     }
 
 
@@ -1097,10 +1098,13 @@ class BridgeSession:
         except Exception as exc:
             emit("error", stage="rewrite", message=f"换个说法失败：{exc}", fatal=False)
 
-    def fire_suggestion(self, trigger="auto"):
+    def fire_suggestion(self, trigger="auto", assist_mode=None):
         self._maybe_schedule_brief_update()
+        normalized_mode = str(assist_mode or "").strip().lower()
+        if normalized_mode not in ("spec", "gap", "reply"):
+            normalized_mode = None
         with self._lock:
-            if self._suggestions_paused:
+            if self._suggestions_paused and trigger in ("auto", "auto_urgent"):
                 return
             if self._busy:
                 # 生成期间不排队重跑：那正是刷屏的放大器。新内容留给下一次
@@ -1127,6 +1131,7 @@ class BridgeSession:
             status="generating",
             streamId=stream_id,
             trigger=trigger,
+            assistMode=normalized_mode or "",
             triggerExcerpt=trigger_excerpt,
             scene=self.scene,
             expectedCount=self.suggestion_count,
@@ -1137,7 +1142,7 @@ class BridgeSession:
 
         def _on_suggestion_item(index, item, hits, first_lat):
             with self._lock:
-                if self._suggestions_paused:
+                if self._suggestions_paused and trigger in ("auto", "auto_urgent"):
                     return
             if first_latency_box[0] is None and first_lat is not None:
                 first_latency_box[0] = first_lat
@@ -1162,6 +1167,10 @@ class BridgeSession:
 
             suggest_params = inspect.signature(self.engine.suggest).parameters
             suggest_kwargs = {"count": self.suggestion_count}
+            if "automatic" in suggest_params:
+                suggest_kwargs["automatic"] = trigger in ("auto", "auto_urgent")
+            if "assist_mode" in suggest_params and normalized_mode:
+                suggest_kwargs["assist_mode"] = normalized_mode
             if "on_suggestion" in suggest_params:
                 suggest_kwargs["on_suggestion"] = _on_suggestion_item
             if "running_brief" in suggest_params:
@@ -1171,15 +1180,23 @@ class BridgeSession:
             if "meeting_notes" in suggest_params:
                 suggest_kwargs["meeting_notes"] = meeting_notes
             result = self.engine.suggest(context, **suggest_kwargs)
+            if result.get("skipped"):
+                emit("suggestion_status", status="quiet", streamId=stream_id)
+                return
             public_suggestions = [
                 _public_suggestion(s) for s in result.get("suggestions", [])
             ]
             with self._lock:
-                if self._suggestions_paused:
+                if self._suggestions_paused and trigger in ("auto", "auto_urgent"):
                     return
                 if public_suggestions and not result.get("error"):
+                    decision_meta = result.get("decision") or {}
                     self._recent_feedback.append({
                         "streamId": stream_id,
+                        "lastAt": context[-1].get("at"),
+                        "topic": str(decision_meta.get("topic") or "").strip(),
+                        "mode": str(decision_meta.get("mode") or "").strip(),
+                        "scripts": [s["script"] for s in public_suggestions if s.get("script")],
                         "intents": [
                             str(s.get("intent") or "").strip()
                             for s in public_suggestions
@@ -1247,11 +1264,14 @@ class BridgeSession:
                     self._latest_context_pending = False
                     self._pending_merge_count = 0
 
-    def suggest_now(self):
+    def suggest_now(self, assist_mode=None):
         if self.engine is None:
             emit("suggestion_status", status="skipped", message="本场未配置可用的 AI 建议模型")
             return
-        """用户手动要建议：绕过冷却与增量门槛，立刻生成。"""
+        """用户手动要建议：绕过冷却与增量门槛，立刻生成；可选指定 spec/gap/reply 意图模式。"""
+        normalized_mode = str(assist_mode or "").strip().lower()
+        if normalized_mode not in ("spec", "gap", "reply"):
+            normalized_mode = None
         with self._lock:
             if self._pending_timer is not None:
                 self._pending_timer.cancel()
@@ -1262,7 +1282,7 @@ class BridgeSession:
                 return
         threading.Thread(
             target=self.fire_suggestion,
-            kwargs={"trigger": "manual"},
+            kwargs={"trigger": "manual", "assist_mode": normalized_mode},
             daemon=True,
         ).start()
 
@@ -1390,7 +1410,7 @@ def command_loop(
                 session_holder["reload_samples"] = samples
             continue
         if command.get("command") == "suggest_now":
-            session.suggest_now()
+            session.suggest_now(assist_mode=command.get("mode"))
         if command.get("command") == "set_me":
             session.set_me(command.get("speakerId"))
         if command.get("command") == "correct_live_speaker":
@@ -1712,6 +1732,7 @@ def _run_session(args, session_holder, stop_event, recording_paused, begin_event
             provider=args.provider,
             model=args.llm_model,
             scene=getattr(args, "scene", "general"),
+            user_role=getattr(args, "user_role", None),
             tone=getattr(args, "response_tone", None),
             custom_tone_prompt=getattr(args, "custom_tone_prompt", None),
             timeout_seconds=12.0,
@@ -2456,6 +2477,7 @@ def main():
         default="general",
         help="会议场景：general / sales / requirements",
     )
+    parser.add_argument("--user-role", choices=("product", "engineering", "qa", "design", "sales", "project", "operations"))
     parser.add_argument(
         "--response-tone",
         dest="response_tone",

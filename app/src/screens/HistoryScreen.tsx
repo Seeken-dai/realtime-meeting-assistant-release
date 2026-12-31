@@ -494,7 +494,7 @@ export function HistoryScreen({
                           variant="accent"
                           icon={<Loader2 size={11} className="spin" />}
                         >
-                          会后整理中
+                          {diarizeTask.message || '会后整理中'}
                         </Badge>
                       )}
                       {isGeneratingMinutes && (

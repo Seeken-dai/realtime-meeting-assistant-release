@@ -383,6 +383,16 @@ export function HistoryDetailScreen({
   const diarizeTask = backgroundTasks?.[`diarize:${record.id}`];
   const isGeneratingMinutes = minutesTask?.status === "running";
   const isDiarizing = diarizeTask?.status === "running";
+  const startedAt = isDiarizing ? diarizeTask.startedAt : undefined;
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  useEffect(() => {
+    if (!startedAt) return;
+    setDiarizePopoverOpen(false);
+    const tick = () => setElapsedSeconds(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [startedAt]);
 
   const hasAudioSource = Boolean(record.audioPath || !window.meetingCopilot);
 
@@ -1971,6 +1981,9 @@ export function HistoryDetailScreen({
                     (task.status === "success"
                       ? "结果已保存至当前会议档案。"
                       : "请稍后重试。")}
+                  {task.type === "diarize" && task.status === "running" && (
+                    <small> · 已用 {Math.floor(elapsedSeconds / 60)} 分 {elapsedSeconds % 60} 秒 · 可离开此页</small>
+                  )}
                 </span>
                 {task.status !== "running" && (
                   <button
@@ -2723,7 +2736,7 @@ export function HistoryDetailScreen({
         }
         detail={
           pendingLearnClip
-            ? `「${pendingLearnClip.item.text.slice(0, 90)}${pendingLearnClip.item.text.length > 90 ? "…" : ""}」—— 可随时在「设置 → 语音与转写」撤回最近一段样本。`
+            ? `「${pendingLearnClip.item.text.slice(0, 90)}${pendingLearnClip.item.text.length > 90 ? "…" : ""}」—— 可随时在「设置 → 我的偏好 → 我的声纹」撤回最近一段样本。`
             : undefined
         }
         confirmLabel="确认学习声纹"

@@ -1,6 +1,6 @@
 /**
- * Rank the actual provider response for the 5 retained LLM providers
- * (aliyun, gemini, xfyun-x2-flash, deepseek, custom).
+ * Rank the actual provider response for the 4 retained LLM providers
+ * (aliyun, deepseek, gemini, custom).
  * Keep legacy/current selections reachable at index 0 without recommending them.
  */
 const EXCLUDED_MODEL_RE =
@@ -11,7 +11,7 @@ const ALIYUN_EXCLUDED_RE =
 
 const DEEPSEEK_EXCLUDED_RE = /(?:^|[-_])(reasoner|r1|coder|vl)(?:$|[-_])/i;
 
-const ALIYUN_PRIORITY = ["qwen-flash", "qwen-turbo", "qwen-plus", "qwen-max"];
+const ALIYUN_PRIORITY = ["qwen3.5-flash", "qwen-flash", "qwen-plus", "qwen-max"];
 const DEEPSEEK_PRIORITY = ["deepseek-flash", "deepseek-chat", "deepseek-v4-pro"];
 const GEMINI_FAMILY_ORDER = ["flash-lite", "flash", "pro"];
 
@@ -35,8 +35,6 @@ export function meetingModels<T extends { model: string; ok: boolean }>(
       } else if (normalizedProvider === "deepseek") {
         if (!id.startsWith("deepseek")) return false;
         if (DEEPSEEK_EXCLUDED_RE.test(id)) return false;
-      } else if (normalizedProvider === "xfyun-x2-flash") {
-        if (!/^spark/i.test(id)) return false;
       }
       return true;
     })

@@ -94,6 +94,7 @@ DEFAULT_ALIYUN_ASR_MODEL = "paraformer-realtime-v2"
 ALIYUN_REALTIME_ASR_MODELS = (
     "paraformer-realtime-v2",
     "fun-asr-realtime",
+    "qwen3-asr-flash-realtime",
     "qwen-audio-3.1-asr-flash-streaming",
 )
 
@@ -225,6 +226,7 @@ def build_llm(
     custom_tone_prompt=None,
     timeout_seconds=None,
     retry_attempts=None,
+    user_role=None,
 ):
     from suggest import PROVIDERS as _P, SuggestionEngine
 
@@ -251,17 +253,6 @@ def build_llm(
         LAST_KEY_SOURCE["llm"] = (src, key)
         if not key:
             sys.exit("请在设置页或 config.py 填入 ALIYUN_LLM_KEY")
-    elif provider == "xfyun-x2-flash":
-        key, src = _cfg_traced("XFYUN_X2_PASSWORD")
-        LAST_KEY_SOURCE["llm"] = (src, key)
-        if not key:
-            sys.exit(
-                "缺少讯飞星火 X2-Flash 的密钥。请在设置页填写 XFYUN_X2_PASSWORD，"
-                "或在 config.py 添加：\n"
-                '    XFYUN_X2_PASSWORD = "该模型的APIPassword"\n\n'
-                "获取方式：https://console.xfyun.cn/ → 星火 X2-Flash → APIPassword\n"
-                "⚠️ 讯飞每个模型的 APIPassword 独立，与语音转写大模型密钥不同。"
-            )
     elif provider in ("gemini", "deepseek"):
         var = f"{provider.upper()}_LLM_KEY"
         key, src = _cfg_traced(var)
@@ -281,7 +272,7 @@ def build_llm(
             sys.exit(
                 "自定义服务请在设置页填写 Base URL / 模型 / Key，或在 config.py 配置：\n"
                 '    CUSTOM_LLM_BASE_URL = "http://localhost:11434/v1"\n'
-                '    CUSTOM_LLM_MODEL    = "qwen2.5:14b"\n'
+                '    CUSTOM_LLM_MODEL    = "qwen3:8b"\n'
                 '    CUSTOM_LLM_KEY      = "ollama"   # 本地服务可填任意值\n\n'
                 "支持任何 OpenAI 兼容服务：Ollama / vLLM / one-api / LM Studio 等。"
             )
@@ -299,6 +290,7 @@ def build_llm(
         model=model,
         base_url=base_url,
         scene=scene,
+        user_role=user_role,
         tone=tone,
         custom_tone_prompt=custom_tone_prompt,
         timeout_seconds=timeout_seconds if timeout_seconds is not None else 12.0,

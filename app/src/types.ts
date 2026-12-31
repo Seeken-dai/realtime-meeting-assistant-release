@@ -19,6 +19,8 @@ export interface BackgroundTaskInfo {
   startedAt: number;
 }
 
+export type UserRole = "general" | "product" | "engineering" | "qa" | "design" | "sales" | "project" | "operations";
+
 export type MeetingScene = "general" | "sales" | "requirements";
 
 export type ResponseTone =
@@ -29,6 +31,8 @@ export type ResponseTone =
   | "custom";
 
 export type RewriteSuggestionMode = "shorter" | "softer" | "firmer";
+
+export type AssistMode = "spec" | "gap" | "reply";
 
 export interface ResponseToneMeta {
   label: string;
@@ -141,6 +145,8 @@ export interface Suggestion {
   sensitive?: string;
   /** 场景化分类；缺省时按通用场景兼容渲染。 */
   category?: string;
+  /** 建议卡片模式：spec 规格核对 / gap 缺口风险提醒 / reply 直接回应。 */
+  assistMode?: AssistMode | "";
 }
 
 /**
@@ -373,12 +379,17 @@ export interface VoiceprintEnrollEvent {
   message?: string;
 }
 
+export type FloatingDefaultMode = "mini" | "standard" | "last";
+
 export interface FloatingPreferences {
   opacity: number;
   tint: string;
   fontSize: "small" | "medium" | "large";
   alwaysOnTop: boolean;
   contentProtection: boolean;
+  /** 打开悬浮窗时的默认形态：mini 迷你模式 / standard 标准模式 / last 记住上次形态。 */
+  defaultMode?: FloatingDefaultMode;
+  mini: boolean;
   collapsed: boolean;
   /** 打开悬浮窗时是否自动收起主窗口，关闭悬浮窗后自动还原（默认 true）。 */
   minimizeMain?: boolean;
@@ -392,7 +403,6 @@ export type AsrProviderId = "aliyun" | "xfyun-llm" | "local";
 export type LlmProviderId =
   | "aliyun"
   | "gemini"
-  | "xfyun-x2-flash"
   | "deepseek"
   | "custom";
 
@@ -416,6 +426,7 @@ export interface PersistedState {
   /** 实时转写模型（如 paraformer-realtime-v2 / fun-asr-realtime / qwen-audio-3.1-asr-flash-streaming） */
   asrModel?: string;
   localAsrModel?: string;
+  postMeetingAsrEnabled?: boolean;
   postMeetingAsrModel?: string;
   /**
    * 识别语种：zh（中文）/ en（英文）/ zh_en（中英混用，默认）。
@@ -424,7 +435,7 @@ export interface PersistedState {
   asrLang?: "zh" | "en" | "zh_en";
   /** 阿里云会后文件转写可选公网/内网文件服务地址（明文非密钥） */
   aliyunAsrFileHost?: string;
-  /** 对话模型供应商：aliyun | gemini | xfyun-x2-flash | deepseek | custom */
+  /** 对话模型供应商：aliyun | deepseek | gemini | custom */
   llmProvider?: LlmProviderId | string;
   llmModel?: string;
   /** 自定义 OpenAI 兼容服务 Base URL（明文非密钥） */
@@ -433,6 +444,7 @@ export interface PersistedState {
   customLlmModel?: string;
   /** 会中/会后启用本地声纹认「我」（PRD SPK-6，默认 true） */
   voiceprintEnabled?: boolean;
+  userRole?: UserRole;
   /** 话术应答风格 */
   responseTone?: ResponseTone;
   /** 自定义话术风格补充指令 */
@@ -621,6 +633,7 @@ export interface DesktopBridge {
     device?: number;
     meetingMode?: "in_person" | "online";
     scene?: MeetingScene;
+    userRole?: UserRole;
     responseTone?: ResponseTone;
     customTonePrompt?: string;
     /** 本场归属项目：用于合并项目专有名词 */
@@ -688,8 +701,8 @@ export interface DesktopBridge {
   /** ok=false 表示没有在跑的桥接进程，调用方需自行做本地收尾 */
   stopMeeting(): Promise<{ ok: boolean; reason?: string }>;
   ask(question: string): Promise<{ ok: boolean }>;
-  /** 手动索取一批建议，绕过自动建议的冷却/增量闸门 */
-  suggestNow(): Promise<{ ok: boolean }>;
+  /** 手动索取一批建议，绕过自动建议的冷却/增量闸门；可选指定 spec/gap/reply 意图模式 */
+  suggestNow(mode?: AssistMode): Promise<{ ok: boolean }>;
   /** 会中实时热切换应答风格 */
   setMeetingTone(
     tone: ResponseTone,
@@ -811,6 +824,7 @@ export interface DesktopBridge {
     projectId?: string | null,
   ): Promise<{
     added: number;
+    touchedIds?: string[];
     discoveredCount?: number;
     documents: KnowledgeDocument[];
     errors?: Array<{ name: string; message: string }>;
@@ -819,6 +833,7 @@ export interface DesktopBridge {
     projectId?: string | null,
   ): Promise<{
     added: number;
+    touchedIds?: string[];
     discoveredCount?: number;
     documents: KnowledgeDocument[];
     errors?: Array<{ name: string; message: string }>;
@@ -829,6 +844,7 @@ export interface DesktopBridge {
     projectId?: string | null,
   ): Promise<{
     added: number;
+    touchedIds?: string[];
     discoveredCount?: number;
     documents: KnowledgeDocument[];
     errors?: Array<{ name: string; message: string }>;
@@ -839,9 +855,11 @@ export interface DesktopBridge {
   loadMeetingAudio(
     id: string,
   ): Promise<{ ok: boolean; audioUrl?: string; seconds?: number; message?: string }>;
+  onPostProgress(listener: (task: BackgroundTaskInfo) => void): () => void;
   diarizeMeeting(
     id: string,
     opts?: {
+      automatic?: boolean;
       asrModel?: string;
       enrollWav?: string;
       voiceprint?: boolean;
@@ -857,6 +875,7 @@ export interface DesktopBridge {
     ok: boolean;
     message?: string;
     record?: MeetingRecord;
+    busy?: boolean;
     summary?: {
       speakerCount?: number;
       segmentCount?: number;

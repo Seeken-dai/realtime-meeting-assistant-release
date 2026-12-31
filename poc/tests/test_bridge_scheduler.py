@@ -297,3 +297,73 @@ assert any(e["type"] == "suggestion_adopted" and e["position"] == 0 for e in p1_
 assert any(e["type"] == "suggestion_rewritten" and e["mode"] == "shorter" for e in p1_events)
 
 print("ok: scheduler coalesces latest context, intent-aware trigger, NDJSON streaming, and P1 memory/tone/rewrite")
+
+# An automatic pause is a status change, not a card or a failure. Manual still works.
+class GateEngine(FakeEngine):
+    def suggest(self, context, count=3, automatic=False):
+        if automatic:
+            return {"skipped": True, "suggestions": []}
+        return super().suggest(context, count=count)
+
+
+gate_engine = GateEngine()
+gate_engine.release.set()
+gate_session = desktop_bridge.BridgeSession(gate_engine, me_label="me", debounce_sec=0.01)
+gate_session.transcript.append({"speaker": "我", "text": "已经说清楚了", "at": time.time()})
+offset = len(events)
+gate_session.fire_suggestion(trigger="auto_urgent")
+assert events[-1]["status"] == "quiet"
+assert not any(e["type"] in ("suggestions", "suggestion_item") for e in events[offset:])
+assert not gate_session._recent_feedback
+gate_session.fire_suggestion(trigger="manual")
+assert events[-1]["type"] == "suggestions" and events[-1]["suggestions"]
+print("ok: automatic silence and manual override")
+
+# 5. On-demand intent pill (spec/gap/reply) works even when auto-suggestions are paused
+class ModeAwareEngine:
+    provider = "test"
+    model = "mode-test"
+
+    def __init__(self):
+        self.calls = []
+        self.done = threading.Event()
+
+    def suggest(self, _context, count=3, automatic=False, assist_mode=None):
+        self.calls.append((automatic, assist_mode))
+        self.done.set()
+        return {
+            "suggestions": [
+                {
+                    "intent": "核对·导出权限名",
+                    "script": "权限名就叫多语言服务_业务多语言导出。",
+                    "type": "grounded",
+                    "assistMode": assist_mode or "",
+                    "references": [],
+                    "evidence": [],
+                }
+            ][:count],
+            "hits": [],
+        }
+
+
+mode_engine = ModeAwareEngine()
+mode_session = desktop_bridge.BridgeSession(mode_engine, me_label="me", debounce_sec=0.01)
+mode_session.transcript.append({"speaker": "我", "text": "权限名好像叫业务数据多语言导出", "at": time.time()})
+mode_session.set_suggestions_paused(True)
+mode_offset = len(events)
+mode_session.suggest_now(assist_mode="spec")
+assert mode_engine.done.wait(1.5), "manual on-demand mode must run even when auto-suggestions paused"
+deadline = time.time() + 2
+while time.time() < deadline and not any(
+    e["type"] == "suggestions" for e in events[mode_offset:]
+):
+    time.sleep(0.01)
+mode_events = events[mode_offset:]
+assert mode_engine.calls == [(False, "spec")]
+assert any(
+    e["type"] == "suggestion_status" and e["status"] == "generating" and e.get("assistMode") == "spec"
+    for e in mode_events
+)
+final_mode_ev = next(e for e in mode_events if e["type"] == "suggestions")
+assert final_mode_ev["suggestions"][0]["assistMode"] == "spec"
+print("ok: on-demand assist_mode bypasses auto-pause and propagates assistMode")

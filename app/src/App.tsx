@@ -110,6 +110,7 @@ function mergePersistedState(saved?: Partial<PersistedState> | null): PersistedS
     ...DEFAULT_PERSISTED_STATE,
     ...(saved || {}),
   };
+  if (saved?.postMeetingAsrModel === "") next.postMeetingAsrEnabled = false;
   if (!next.responseTone) next.responseTone = "direct";
   if (!next.theme) next.theme = "light";
   if (!next.asrProvider) next.asrProvider = "aliyun";
@@ -207,7 +208,7 @@ function formatMeetingStartupError(event: MeetingEvent): string {
     },
     asr_credentials: {
       title: "语音转写服务启动失败",
-      action: "请到设置 → 语音与转写检查供应商、凭证与开通状态。",
+      action: "请到设置 → 实时转写检查供应商、凭证与开通状态。",
     },
     asr_service: {
       title: "语音转写服务连接失败",
@@ -367,6 +368,7 @@ function MainApp() {
   const [projectDocIds, setProjectDocIds] = useState<string[]>([]);
   const [selectedDocIds, setSelectedDocIds] = useState<string[]>([]);
   const [projectDocumentsLoading, setProjectDocumentsLoading] = useState(false);
+  const [prepareImportingLabel, setPrepareImportingLabel] = useState<string | null>(null);
   const projectDocumentGate = useRef(new ProjectDocumentRequestGate());
   const previousScopeRef = useRef<{ project: string | null; ids: string[] }>({
     project: null,
@@ -467,6 +469,21 @@ function MainApp() {
   const [backgroundTasks, setBackgroundTasks] = useState<
     Record<string, BackgroundTaskInfo>
   >({});
+  useEffect(() => {
+    const bridge = window.meetingCopilot;
+    return bridge?.onPostProgress?.((task) => {
+      setBackgroundTasks((prev) => ({ ...prev, [task.key]: task }));
+      // A reloaded renderer no longer owns the original invoke promise.
+      const id = task.targetId;
+      if (task.status === "success" && id && !processingTranscriptsRef.current.has(id)) {
+        bumpHistoryRevision();
+        void bridge.loadMeetingRecord(id).then((saved) => {
+          if (saved) setRecords((prev) => prev.map((r) => r.id === id ? saved : r));
+        }).catch(() => notify("会后版已保存，请重新打开会议查看", "info"));
+      }
+    });
+  }, [bumpHistoryRevision, notify]);
+
   const dismissBackgroundTask = useCallback((key: string) => {
     setBackgroundTasks((prev) => {
       if (!prev[key]) return prev;
@@ -1337,6 +1354,7 @@ function MainApp() {
         device: persisted.selectedDevice,
         meetingMode: meetingDraft.meetingMode,
         scene: meetingDraft.scene,
+        userRole: meetingDraft.roleOverride ?? persisted.userRole,
         responseTone: meetingDraft.responseTone,
         customTonePrompt:
           meetingDraft.responseTone === "custom"
@@ -1667,6 +1685,7 @@ function MainApp() {
       recordId: string,
       recordTitle: string,
       opts: DiarizeMeetingOptions,
+      automatic = false,
     ) => {
       if (!window.meetingCopilot?.diarizeMeeting) {
         notify("Web 演示模式下暂不支持后台会后整理", "info");
@@ -1702,8 +1721,9 @@ function MainApp() {
       try {
         const result = await window.meetingCopilot.diarizeMeeting(
           recordId,
-          effectiveOpts,
+          { ...effectiveOpts, automatic },
         );
+        if (result.busy) return;
         if (!result.ok || !result.record) {
           const errorMsg = result.message || "会后整理失败";
           setBackgroundTasks((prev) => ({
@@ -2026,12 +2046,13 @@ function MainApp() {
             pending?.meetingId === record.id
           ) {
             pendingPostAsrRef.current = null;
+            if (!persisted.postMeetingAsrEnabled) return;
             postAsrStartedRef.current = record.id;
             void runDiarizeMeeting(record.id, record.title, {
               asrModel: pending.model,
               voiceprint: persisted.voiceprintEnabled !== false,
               cleanTranscript: true,
-            });
+            }, true);
           }
         })
         .catch(() =>
@@ -2240,7 +2261,7 @@ function MainApp() {
         >;
       };
       const mid = activeMeetingIdRef.current;
-      if (mid && audio.path && persisted.postMeetingAsrModel) {
+      if (mid && audio.path && persisted.postMeetingAsrEnabled && persisted.postMeetingAsrModel) {
         pendingPostAsrRef.current = {
           meetingId: mid,
           model: persisted.postMeetingAsrModel,
@@ -2898,6 +2919,75 @@ function MainApp() {
     [meetingInProgress, persisted, setScreen],
   );
 
+  const handlePrepareImportDocs = useCallback(
+    async (
+      kind: "files" | "folder" | "paths",
+      filePaths?: string[],
+    ) => {
+      const bridge = window.meetingCopilot;
+      if (!bridge) {
+        notify("桌面服务未连接，无法导入本地文档", "warning");
+        return;
+      }
+      if (prepareImportingLabel) return;
+      const label =
+        kind === "folder"
+          ? "正在扫描文件夹并关联本场文档…"
+          : kind === "paths"
+            ? `正在导入 ${filePaths?.length || 0} 个拖拽项…`
+            : "正在导入所选文档…";
+      setPrepareImportingLabel(label);
+      const targetProjectId = meetingProjectId ?? undefined;
+      try {
+        const res =
+          kind === "folder"
+            ? await bridge.pickDocumentFolder(targetProjectId)
+            : kind === "paths"
+              ? await bridge.addDocumentPaths(filePaths || [], targetProjectId)
+              : await bridge.pickDocuments(targetProjectId);
+        const refreshed = await refreshKnowledge();
+        const latestDocs = refreshed?.nextDocuments || res.documents || [];
+        const validSet = new Set(
+          latestDocs.filter((d) => d.exists).map((d) => d.id),
+        );
+        const touched = (res.touchedIds || []).filter((id) => validSet.has(id));
+        if (targetProjectId) {
+          const updatedIds = await bridge.getProjectDocuments(targetProjectId);
+          setProjectDocIds(updatedIds);
+        }
+        if (touched.length > 0) {
+          setSelectedDocIds((cur) => Array.from(new Set([...cur, ...touched])));
+        }
+        if (res.errors?.length) {
+          const first = res.errors[0];
+          notify(
+            `已关联 ${touched.length || res.added} 份，${res.errors.length} 份未导入：${first.name}（${first.message}）`,
+            "warning",
+          );
+        } else if (res.added > 0) {
+          notify(
+            targetProjectId
+              ? `已导入 ${res.added} 份文档，已归入当前项目并自动勾选`
+              : `已导入 ${res.added} 份文档并自动勾选本场使用`,
+            "success",
+          );
+        } else if (touched.length > 0) {
+          notify(`已自动勾选 ${touched.length} 份知识库已有文档`, "info");
+        } else if (kind !== "files" && kind !== "folder") {
+          notify("未导入新文档（可能不支持该格式）", "info");
+        }
+      } catch (error) {
+        notify(
+          error instanceof Error ? error.message : "导入文档失败",
+          "error",
+        );
+      } finally {
+        setPrepareImportingLabel(null);
+      }
+    },
+    [meetingProjectId, notify, prepareImportingLabel, refreshKnowledge],
+  );
+
   const reuseLastConfig = useCallback(() => {
     if (!lastMeetingConfig) return;
     pendingReuseDocsRef.current = [...lastMeetingConfig.docIds];
@@ -2907,6 +2997,7 @@ function MainApp() {
       ...cur,
       meetingMode: lastMeetingConfig.meetingMode,
       scene: lastMeetingConfig.scene,
+      roleOverride: undefined,
       asrLang: lastMeetingConfig.asrLang,
       responseTone: lastMeetingConfig.responseTone || "direct",
       customTonePrompt: lastMeetingConfig.customTonePrompt,
@@ -3597,6 +3688,8 @@ function MainApp() {
           onNavigate={(target) => {
             if (target === "prepare") {
               enterPrepare();
+            } else if (target === "settings") {
+              openSettingsTab("tips");
             } else if (target === "knowledge") {
               openKnowledgeTab(knowledgeTab);
             } else {
@@ -3650,6 +3743,7 @@ function MainApp() {
                 setMeetingDraft((cur) => ({ ...cur, scene }));
               }}
               globalDefaults={{
+                userRole: persisted.userRole ?? "general",
                 asrLang: persisted.asrLang || "zh_en",
                 responseTone: persisted.responseTone || "direct",
                 customTonePrompt: persisted.customTonePrompt || "",
@@ -3691,6 +3785,11 @@ function MainApp() {
                 )
               }
               onClearDocs={() => setSelectedDocIds([])}
+              importingDocsLabel={prepareImportingLabel}
+              onImportFiles={() => void handlePrepareImportDocs("files")}
+              onImportFolder={() => void handlePrepareImportDocs("folder")}
+              onDropFiles={(paths) => void handlePrepareImportDocs("paths", paths)}
+              getPathForFile={window.meetingCopilot?.getPathForFile}
               standbyState={standbyState}
               standbyError={standbyError}
               standbyFatal={standbyFatal}

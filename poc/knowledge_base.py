@@ -158,13 +158,29 @@ def _split_long_block(part, source, heading):
     return out
 
 
+def _is_effectively_empty_chunk(text):
+    """判断切片剥离 Markdown 标题行与分割线后是否毫无正文内容。"""
+    body_lines = []
+    for raw_line in str(text or "").splitlines():
+        s = raw_line.strip()
+        if not s:
+            continue
+        if re.match(r"^#{1,6}\s+", s):
+            continue
+        if re.match(r"^[-*_]{3,}$", s):
+            continue
+        body_lines.append(s)
+    return not body_lines
+
+
 def _split_markdown(text, source):
     """按标题切块；过长的块按段落二次切分。返回 [{text, source, heading}]。
 
     heading 是完整的标题面包屑（如 "一级标题 > 二级标题"）。子块正文不含标题文本时，
     LocalRetriever 会把 heading 并入索引词，避免子块丢失上下文主语。
+    自动过滤仅有标题或分割线的空壳切片（整篇文档全为空壳时保留原样）。
     """
-    chunks = []
+    raw_chunks = []
     stack = []
     parts = re.split(r"\n(?=#{1,6}\s)", text)
     for part in parts:
@@ -180,10 +196,11 @@ def _split_markdown(text, source):
             stack.append((level, title))
         heading = " > ".join(title for _, title in stack)
         if len(part) <= _MAX_CHUNK_CHARS:
-            chunks.append({"text": part, "source": source, "heading": heading})
+            raw_chunks.append({"text": part, "source": source, "heading": heading})
             continue
-        chunks.extend(_split_long_block(part, source, heading))
-    return chunks
+        raw_chunks.extend(_split_long_block(part, source, heading))
+    non_empty = [c for c in raw_chunks if not _is_effectively_empty_chunk(c.get("text"))]
+    return non_empty if non_empty else raw_chunks
 
 
 def _extract_cache_key(path):
@@ -278,24 +295,100 @@ def _bigrams(text):
     return filtered if filtered else grams
 
 
-def _normalize_glossary_terms(terms):
-    """规范化专有名词列表（支持字符串或 {text/term} 字典）。"""
-    out = []
+# 常见 B2B 需求评审 / 售前沟通高频口语同义词组：
+# 用于缩小口语表达与正式 PRD 术语之间的词面鸿沟（较低权重扩展，不压倒原词）。
+_BUILTIN_SYNONYM_GROUPS = [
+    ("私有化部署", "本地部署", "内网部署", "独立部署", "机房部署", "本地化部署", "装到自己机房"),
+    ("数据迁移", "洗数据", "老数据", "存量数据", "历史数据", "历史待办", "存量待办", "回溯加工"),
+    ("回滚", "撤回", "撤销", "原子导入", "整表撤回", "全量回滚"),
+    ("重复键", "主键撞车", "重复写入", "主键冲突", "数据重复", "验重"),
+    ("报错", "异常", "阻断", "拦截", "卡住", "失败"),
+    ("警告", "提醒", "提示", "可继续", "确认后继续"),
+    ("在线修正", "手改", "在线编辑", "直接修改", "改错行"),
+    ("权限", "鉴权", "可使用者", "可维护者", "可见范围", "放宽", "加严"),
+    ("未分类", "没挂目录", "默认分类", "显示空白", "空白"),
+    ("留存", "保留", "清理", "过期", "临时快照", "存多久", "留底", "自动清理"),
+    ("审计", "审计日志", "操作日志", "留痕", "操作记录"),
+    ("报价", "费用", "价格", "收费", "多少钱", "预算", "人天", "成本"),
+    ("排期", "工期", "上线时间", "交付周期", "多久能上线", "里程碑"),
+    ("灰度", "试点", "分批上线", "小范围启用"),
+    ("限流", "并发", "压测", "队列", "限速", "配额"),
+    ("密级", "涉密", "三员", "三员管理", "安全保密", "安全审计"),
+    ("脱敏", "加密", "泄密", "防泄密", "数据安全", "隐私"),
+    ("接口", "API", "Webhook", "回调", "对接", "集成", "单点登录", "SSO"),
+    ("同步", "拉取", "推送", "实时同步", "增量同步"),
+    ("导出", "导入", "Excel", "表格", "批量导入"),
+    ("离职", "工作交接", "移交", "接手", "接收人", "被交接人"),
+]
+
+
+def parse_glossary_aliases(terms):
+    """解析专有名词及别名映射，返回 (全量词条列表, 别名分组列表)。
+
+    兼容写法：
+      - 普通词条："角色线"
+      - 别名映射："私有化部署=本地部署,机房部署" 或 "私有化部署：本地部署、机房部署"
+    """
+    flat_terms = []
     seen = set()
+    groups = []
     for item in terms or []:
         if isinstance(item, dict):
             raw = str(item.get("text") or item.get("term") or "").strip()
         else:
             raw = str(item or "").strip()
-        raw = re.sub(r"\s+", " ", raw).strip()
-        if len(raw) < 2:
+        if not raw:
             continue
-        key = raw.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(raw)
-    return out
+        if "=" in raw or "：" in raw:
+            sep = "=" if "=" in raw else "："
+            left, right = raw.split(sep, 1)
+            parts = [left.strip()] + [
+                p.strip() for p in re.split(r"[,，、;/|]+", right) if p.strip()
+            ]
+            clean_group = []
+            for part in parts:
+                part = re.sub(r"\s+", " ", part).strip()
+                if len(part) >= 2 and part.lower() not in {x.lower() for x in clean_group}:
+                    clean_group.append(part)
+            if len(clean_group) >= 2:
+                groups.append(tuple(clean_group))
+            for part in clean_group:
+                key = part.lower()
+                if key not in seen:
+                    seen.add(key)
+                    flat_terms.append(part)
+        else:
+            cleaned = re.sub(r"\s+", " ", raw).strip()
+            if len(cleaned) >= 2:
+                key = cleaned.lower()
+                if key not in seen:
+                    seen.add(key)
+                    flat_terms.append(cleaned)
+    return flat_terms, groups
+
+
+def expand_synonym_terms(text, glossary_terms=None):
+    """根据内置 B2B 同义词表与用户词库别名，返回命中的同义扩展词列表。"""
+    low = str(text or "").lower()
+    if not low.strip():
+        return []
+    _flat, custom_groups = parse_glossary_aliases(glossary_terms)
+    expanded = []
+    seen = set()
+    for group in list(custom_groups) + list(_BUILTIN_SYNONYM_GROUPS):
+        if any(term.lower() in low for term in group):
+            for term in group:
+                t_low = term.lower()
+                if t_low not in low and t_low not in seen:
+                    seen.add(t_low)
+                    expanded.append(term)
+    return expanded
+
+
+def _normalize_glossary_terms(terms):
+    """规范化专有名词列表（支持字符串、{text/term} 字典或 主词=别名1,别名2 语法）。"""
+    flat_terms, _groups = parse_glossary_aliases(terms)
+    return flat_terms
 
 
 def _extract_domain_terms_from_chunks(chunks, glossary_terms=None):
@@ -387,20 +480,34 @@ class LocalRetriever:
             aux_terms.update(_bigrams(str(ctx or "")))
         aux_terms -= primary_terms
 
-        if not primary_terms and not aux_terms:
+        # 同义词与词库别名扩展（权重 0.55，弥合口语提问与 PRD 正式术语的词面差异）
+        combined_text = " ".join(
+            [str(query or "")] + [str(c or "") for c in (context_terms or [])]
+        )
+        synonym_phrases = expand_synonym_terms(
+            combined_text, glossary_terms=glossary_terms
+        )
+        syn_terms = set()
+        for phrase in synonym_phrases:
+            syn_terms.update(_bigrams(phrase))
+        syn_terms -= primary_terms
+
+        if not primary_terms and not aux_terms and not syn_terms:
             return []
 
-        # 主 query 权重 1.0；前几轮辅助上下文词权重 0.45（补全指代主语但不压倒当轮话题）
+        # 主 query 权重 1.0；同义扩展词权重 0.55；前几轮辅助上下文词权重 0.45
         weighted_terms = {g: 1.0 for g in primary_terms}
         for g in aux_terms:
             weighted_terms[g] = 0.45
+        for g in syn_terms:
+            weighted_terms[g] = max(weighted_terms.get(g, 0.0), 0.55)
 
         q_idf = {g: self._idf(g) * w for g, w in weighted_terms.items()}
         total_idf = sum(q_idf.values()) or 1e-9
 
-        # 命中本次查询/上下文的专有名词：作为整词加权项提升精准召回
-        combined_query_lower = " ".join(
-            [str(query or "")] + [str(c or "") for c in (context_terms or [])]
+        # 命中本次查询/上下文/同义扩展的专有名词：作为整词加权项提升精准召回
+        combined_query_lower = (
+            combined_text + " " + " ".join(synonym_phrases)
         ).lower()
         active_glossary = [
             t.lower()
@@ -466,6 +573,7 @@ class KnowledgeBase:
         self.doc_paths = list(doc_paths) if doc_paths is not None else None
         self.verbose = verbose
         self.chunks = []
+        self.total_content_chars = 0
         self._local = None
         self._cache_dir = _resolve_cache_dir(cache_dir)
         self.glossary_terms = _normalize_glossary_terms(glossary_terms)
@@ -547,6 +655,7 @@ class KnowledgeBase:
             )
 
         self.chunks = []
+        self.total_content_chars = 0
         self.forbidden_terms = set()
         self.internal_numbers = set()
         self.parse_errors = []
@@ -577,15 +686,88 @@ class KnowledgeBase:
             )
 
         self._local = LocalRetriever(self.chunks)
+        for idx, chunk in enumerate(self.chunks, 1):
+            chunk["chunkId"] = f"S{idx}"
+        self.total_content_chars = sum(len(str(c.get("text") or "")) for c in self.chunks)
         self.domain_terms = _extract_domain_terms_from_chunks(
             self.chunks, self.glossary_terms
         )
         if self.verbose:
-            _diagnose(f"[知识库] 本地关键词检索，{len(self.chunks)} 个片段（无需 API）")
+            _diagnose(
+                f"[知识库] 本地索引就绪：{len(self.chunks)} 个有效片段、"
+                f"{self.total_content_chars} 字（无需 API）"
+            )
         return self
 
+    def format_full_context(self):
+        """生成去冗余面包屑的紧凑全文上下文，供静态前缀直通模式吃满 Prompt Cache。
+
+        相比每块重复拼完整标题面包屑，可压缩约 25%~30% 无用 Token，
+        同时保留每个切片的稳定 [S编号] 与所属文档名，兼容原文溯源与证据校验。
+        """
+        if not self.chunks:
+            return ""
+        parts = []
+        last_source = None
+        last_heading = None
+        for idx, chunk in enumerate(self.chunks, 1):
+            text = str(chunk.get("text") or "").strip()
+            if not text:
+                continue
+            cid = chunk.get("chunkId") or f"S{idx}"
+            source = str(chunk.get("source") or "未命名文档")
+            heading = str(chunk.get("heading") or "").strip()
+            if source != last_source:
+                parts.append(f"=== 文档：《{source}》 ===")
+                last_source = source
+                last_heading = None
+            header_prefix = ""
+            if heading and heading != last_heading:
+                # 仅在标题切换且正文首行未重复该标题时附加精简末级标题提示
+                leaf = heading.split(">")[-1].strip()
+                first_line = text.splitlines()[0].strip()
+                if leaf and leaf not in first_line:
+                    header_prefix = f"（{leaf}）\n"
+                last_heading = heading
+            parts.append(f"[{cid}] {header_prefix}{text}")
+        return "\n\n".join(parts)
+
+    def format_outline(self, max_chars=1800):
+        """生成紧凑的文档标题目录树，用于超大文档（>全文直通阈值）时的静态前缀地图。"""
+        if not self.chunks:
+            return ""
+        lines = []
+        last_source = None
+        seen_headings = set()
+        used = 0
+        for idx, chunk in enumerate(self.chunks, 1):
+            source = str(chunk.get("source") or "未命名文档")
+            heading = str(chunk.get("heading") or "").strip()
+            cid = chunk.get("chunkId") or f"S{idx}"
+            if source != last_source:
+                line = f"《{source}》"
+                if used + len(line) + 1 > max_chars:
+                    break
+                lines.append(line)
+                used += len(line) + 1
+                last_source = source
+            key = (source, heading)
+            if not heading or key in seen_headings:
+                continue
+            seen_headings.add(key)
+            # 去掉重复的顶级文档名，只留层级子标题
+            segs = [s.strip() for s in heading.split(">") if s.strip()]
+            short_h = " > ".join(segs[1:]) if len(segs) > 1 else segs[0]
+            line = f"  - [{cid}] {short_h}"
+            if used + len(line) + 1 > max_chars:
+                lines.append("  - …（其余章节请以检索片段为准）")
+                break
+            lines.append(line)
+            used += len(line) + 1
+        return "\n".join(lines)
+
     def search(self, query, top_k=4, context_terms=None):
-        """检索，返回 [{text, source, heading, score, coverage}]。"""
+        """检索，返回 [{text, source, heading, chunkId, score, coverage}]。"""
         if self._local is None:
             raise RuntimeError("请先调用 build()")
         return self._local.search(

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, protocol, safeStorage, net, Menu, nativeTheme, screen } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, shell, protocol, safeStorage, net, Menu, nativeTheme, screen, globalShortcut } = require("electron");
 const { spawn } = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs/promises");
@@ -55,6 +55,7 @@ const {
   DEFAULT_FLOATING_PREFS,
   sanitizeRuntimeConfigValue,
   normalizeFloatingPrefs,
+  USER_ROLES,
   sanitizePersistedState,
   migrateSettingsV1ToV2,
 } = require("./settings-store.cjs");
@@ -77,6 +78,15 @@ const THEME_CHROME = {
 const FLOATING_DEFAULT_WIDTH = 560;
 const FLOATING_EXPANDED_HEIGHT = 460;
 const FLOATING_MIN_WIDTH = 380;
+const FLOATING_MINI_WIDTH = 368;
+const FLOATING_MINI_HEIGHT = 152;
+const FLOATING_ASSIST_MODES = new Set(["spec", "gap", "reply"]);
+const FLOATING_GLOBAL_SHORTCUTS = [
+  { accelerator: "CommandOrControl+Alt+1", mode: "spec" },
+  { accelerator: "CommandOrControl+Alt+2", mode: "reply" },
+  { accelerator: "CommandOrControl+Alt+3", mode: "gap" },
+];
+let registeredFloatingShortcuts = [];
 const FLOATING_MIN_EXPANDED_HEIGHT = 260;
 const FLOATING_COLLAPSED_HEIGHT = 40;
 
@@ -193,6 +203,7 @@ function requestAppShutdown(event) {
         floatingWindow.destroy();
         floatingWindow = undefined;
       }
+      unregisterFloatingShortcuts();
 
       await Promise.allSettled([
         settingsStore.flush(),
@@ -226,7 +237,7 @@ let bridgeStderr = "";
 let bridgeReportedFatalError = false;
 let bridgeReportedEnded = false;
 let recordWriteQueue = Promise.resolve();
-const postProcessingMeetings = new Set();
+const postProcessingMeetings = new Map();
 let currentScopeFile;
 let currentHotwordsFile;
 let meetingWarmupCache = null;
@@ -1161,6 +1172,48 @@ function scheduleFloatingWindowSizeSave(width, height) {
 }
 
 
+function triggerSuggestNow(mode) {
+  if (!bridgeProcess) return { ok: false, reason: "会议尚未开始" };
+  const validMode = FLOATING_ASSIST_MODES.has(String(mode || "").trim().toLowerCase())
+    ? String(mode).trim().toLowerCase()
+    : undefined;
+  const payload = validMode
+    ? { command: "suggest_now", mode: validMode }
+    : { command: "suggest_now" };
+  bridgeProcess.stdin.write(`${JSON.stringify(payload)}\n`);
+  return { ok: true };
+}
+
+function unregisterFloatingShortcuts() {
+  if (!registeredFloatingShortcuts.length) return;
+  for (const accelerator of registeredFloatingShortcuts) {
+    try {
+      globalShortcut.unregister(accelerator);
+    } catch {
+      // ignore if app is already shutting down
+    }
+  }
+  registeredFloatingShortcuts = [];
+}
+
+function registerFloatingShortcuts() {
+  unregisterFloatingShortcuts();
+  if (!globalShortcut || typeof globalShortcut.register !== "function") return;
+  for (const item of FLOATING_GLOBAL_SHORTCUTS) {
+    try {
+      const ok = globalShortcut.register(item.accelerator, () => {
+        if (!floatingWindow || floatingWindow.isDestroyed() || !bridgeProcess) return;
+        triggerSuggestNow(item.mode);
+      });
+      if (ok) {
+        registeredFloatingShortcuts.push(item.accelerator);
+      }
+    } catch {
+      // ignore shortcut conflicts with other desktop apps
+    }
+  }
+}
+
 function createFloatingWindow() {
 
   if (floatingWindow && !floatingWindow.isDestroyed()) {
@@ -1173,8 +1226,27 @@ function createFloatingWindow() {
 
   }
 
-  const prefs = normalizeFloatingPrefs(cachedPersistedState?.floatingPrefs);
-
+  const storedPrefs = normalizeFloatingPrefs(cachedPersistedState?.floatingPrefs);
+  const startMini =
+    storedPrefs.defaultMode === "mini"
+      ? true
+      : storedPrefs.defaultMode === "standard"
+        ? false
+        : Boolean(storedPrefs.mini);
+  const prefs = normalizeFloatingPrefs(
+    { mini: startMini, collapsed: false },
+    storedPrefs,
+  );
+  if (
+    !cachedPersistedState ||
+    storedPrefs.mini !== prefs.mini ||
+    storedPrefs.collapsed !== prefs.collapsed
+  ) {
+    cachedPersistedState = sanitizePersistedState({
+      ...(cachedPersistedState || {}),
+      floatingPrefs: prefs,
+    });
+  }
   const initialSize = clampFloatingDimensions(prefs.width, prefs.height);
 
   // Windows frameless transparent 窗口关闭原生 DWM hasShadow，避免方框边缘裁切；
@@ -1183,13 +1255,13 @@ function createFloatingWindow() {
 
   floatingWindow = new BrowserWindow({
 
-    width: initialSize.width,
+    width: prefs.mini ? FLOATING_MINI_WIDTH : initialSize.width,
 
-    height: prefs.collapsed ? FLOATING_COLLAPSED_HEIGHT : initialSize.height,
+    height: prefs.mini ? FLOATING_MINI_HEIGHT : initialSize.height,
 
-    minWidth: FLOATING_MIN_WIDTH,
+    minWidth: prefs.mini ? FLOATING_MINI_WIDTH : FLOATING_MIN_WIDTH,
 
-    minHeight: FLOATING_COLLAPSED_HEIGHT,
+    minHeight: prefs.mini ? FLOATING_MINI_HEIGHT : FLOATING_MIN_EXPANDED_HEIGHT,
 
     frame: false,
 
@@ -1197,7 +1269,7 @@ function createFloatingWindow() {
 
     skipTaskbar: true,
 
-    resizable: true,
+    resizable: !prefs.mini,
 
     transparent: true,
 
@@ -1244,6 +1316,7 @@ function createFloatingWindow() {
 
     const latestPrefs = normalizeFloatingPrefs(cachedPersistedState?.floatingPrefs);
 
+    if (latestPrefs.mini) return;
     if (latestPrefs.collapsed) {
 
       // 折叠态只记住宽度调整，不把 52px 胶囊高度覆盖进展开高度。
@@ -1296,6 +1369,8 @@ function createFloatingWindow() {
 
     floatingWindow = undefined;
 
+    unregisterFloatingShortcuts();
+
     const shouldRestoreMain = mainWindowMinimizedByFloating || (mainWindow && !mainWindow.isDestroyed() && mainWindow.isMinimized());
 
     mainWindowMinimizedByFloating = false;
@@ -1327,6 +1402,8 @@ function createFloatingWindow() {
   hardenWindowContents(floatingWindow.webContents);
 
   loadRenderer(floatingWindow, "floating");
+
+  registerFloatingShortcuts();
 
   return floatingWindow;
 
@@ -1535,21 +1612,25 @@ app.whenReady().then(async () => {
       if (typeof preferences.contentProtection === "boolean") {
         floatingWindow.setContentProtection(mergedPrefs.contentProtection);
       }
-      if (typeof preferences.collapsed === "boolean") {
+      if (typeof preferences.collapsed === "boolean" || typeof preferences.mini === "boolean") {
         const bounds = floatingWindow.getBounds();
         floatingWindow._programmaticResize = true;
         try {
-          if (mergedPrefs.collapsed) {
-            if (bounds.height >= FLOATING_MIN_EXPANDED_HEIGHT) {
-              floatingWindow._expandedWidth = bounds.width;
-              floatingWindow._expandedHeight = bounds.height;
-            } else if (!floatingWindow._expandedHeight || floatingWindow._expandedHeight < FLOATING_MIN_EXPANDED_HEIGHT) {
-              floatingWindow._expandedHeight = mergedPrefs.height || FLOATING_EXPANDED_HEIGHT;
-            }
-            floatingWindow.setSize(bounds.width, FLOATING_COLLAPSED_HEIGHT);
+          if (mergedPrefs.mini && bounds.height >= FLOATING_MIN_EXPANDED_HEIGHT) {
+            floatingWindow._expandedWidth = Math.max(FLOATING_MIN_WIDTH, bounds.width);
+            floatingWindow._expandedHeight = bounds.height;
+          }
+          floatingWindow.setResizable(true);
+          floatingWindow.setMinimumSize(
+            mergedPrefs.mini ? FLOATING_MINI_WIDTH : FLOATING_MIN_WIDTH,
+            mergedPrefs.mini ? FLOATING_MINI_HEIGHT : FLOATING_MIN_EXPANDED_HEIGHT,
+          );
+          if (mergedPrefs.mini) {
+            floatingWindow.setSize(FLOATING_MINI_WIDTH, FLOATING_MINI_HEIGHT);
+            floatingWindow.setResizable(false);
           } else {
             const targetHeight = floatingWindow._expandedHeight || mergedPrefs.height || FLOATING_EXPANDED_HEIGHT;
-            floatingWindow.setSize(bounds.width, targetHeight);
+            floatingWindow.setSize(floatingWindow._expandedWidth || mergedPrefs.width, targetHeight);
           }
         } finally {
           setTimeout(() => {
@@ -1863,6 +1944,9 @@ app.whenReady().then(async () => {
     }
     if (["general", "sales", "requirements"].includes(options.scene)) {
       args.push("--scene", String(options.scene));
+    }
+    if (USER_ROLES.has(options.userRole)) {
+      args.push("--user-role", options.userRole);
     }
     if (
       ["direct", "business", "challenger", "collaborative", "custom"].includes(
@@ -2271,10 +2355,9 @@ app.whenReady().then(async () => {
 
   // 手动索取一批建议。自动建议受冷却/增量闸门限制（防刷屏），用户明确
   // 要的时候不该被那些闸门挡住，因此走独立命令绕过。
-  ipcMain.handle("meeting:suggest-now", async () => {
-    if (!bridgeProcess) throw new Error("会议尚未开始");
-    bridgeProcess.stdin.write(`${JSON.stringify({ command: "suggest_now" })}
-`);
+  ipcMain.handle("meeting:suggest-now", async (_event, mode) => {
+    const res = triggerSuggestNow(mode);
+    if (!res.ok) throw new Error(res.reason || "会议尚未开始");
     return { ok: true };
   });
 
@@ -2708,6 +2791,16 @@ app.whenReady().then(async () => {
           }
         } else if (stat.isFile()) {
           const ext = path.extname(targetPath).toLowerCase();
+          const lowerName = path.basename(targetPath).toLowerCase();
+          // 递归扫描文件夹时跳过常见第三方依赖许可证说明，避免无用大文本挤占全文直通预算
+          if (
+            depth > 0 &&
+            (lowerName === "license.md" ||
+              lowerName === "license.txt" ||
+              lowerName === "notice.txt")
+          ) {
+            return;
+          }
           if (supportedExts.has(ext)) {
             discovered.push(targetPath);
           }
@@ -3053,11 +3146,42 @@ app.whenReady().then(async () => {
   });
 
   // 会后重新转写（可选）并在本机分离说话人。
+  function publishPostTask(task) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("records:post-progress", task);
+    }
+  }
+
+  ipcMain.on("records:post-snapshot", (event) => {
+    for (const task of postProcessingMeetings.values()) {
+      event.sender.send("records:post-progress", task);
+    }
+  });
+
   ipcMain.handle("records:diarize", async (_event, meetingId, opts = {}) => {
+    const active = postProcessingMeetings.get(meetingId);
+    if (active) {
+      publishPostTask(active);
+      return { ok: false, busy: true, message: active.message };
+    }
+    try {
+      const result = await processMeeting(meetingId, opts);
+      const task = postProcessingMeetings.get(meetingId);
+      if (task) publishPostTask({
+        ...task,
+        status: result.ok ? "success" : "error",
+        message: result.ok ? "会后版已保存" : result.message,
+      });
+      return result;
+    } finally {
+      postProcessingMeetings.delete(meetingId);
+    }
+  });
+
+  async function processMeeting(meetingId, opts) {
     const record = loadMeetingRecord(meetingDatabasePath(), meetingId);
     if (!record) return { ok: false, message: "找不到会议" };
     if (record.status === "active") return { ok: false, message: "请先结束录音" };
-    if (postProcessingMeetings.has(meetingId)) return { ok: false, message: "这场会议正在处理" };
     if (!record.audioPath || !fsSync.existsSync(record.audioPath)) {
       return { ok: false, message: "本场没有可用录音，无法离线分离" };
     }
@@ -3090,8 +3214,21 @@ app.whenReady().then(async () => {
     const outFile = path.join(tmpDir, "result.json");
     const cleanupInputFile = path.join(tmpDir, "cleanup-input.json");
     const cleanupOutFile = path.join(tmpDir, "cleanup-result.json");
-    postProcessingMeetings.add(meetingId);
+    const startedAt = Date.now();
+    const audioSteps = asrModel ? (isOnline ? 2 : 1) : 0;
+    const total = audioSteps + 2 + Number(opts.cleanTranscript !== false);
+    function report(step, stage) {
+      const task = {
+        key: "diarize:" + meetingId, type: "diarize", targetId: meetingId,
+        title: record.title, status: "running", startedAt,
+        message: (opts.automatic ? "自动" : "手动") + " · " +
+          (step ? step + "/" + total + " " : "") + stage,
+      };
+      postProcessingMeetings.set(meetingId, task);
+      publishPostTask(task);
+    }
     try {
+      report(0, "准备录音");
       // 会后分离永远从“实时转写”版本重新生成，不能拿上一次离线结果继续分，
       // 否则用户来回切换几次后两个版本会互相污染。
       const realtimeVersion = record.transcriptVersions?.realtime || {
@@ -3192,8 +3329,12 @@ app.whenReady().then(async () => {
         child.stdout.on("data", (c) => {
           stdout += c.toString("utf8");
         });
-        child.stderr.on("data", (c) => {
-          stderr += c.toString("utf8");
+        const lines = require("node:readline").createInterface({ input: child.stderr });
+        lines.on("line", (line) => {
+          if (line === "MC_STAGE:audio") report(1, isOnline ? "转写系统音轨" : "重新转写录音");
+          else if (line === "MC_STAGE:mic") report(2, "转写麦克风音轨");
+          else if (line === "MC_STAGE:speakers") report(audioSteps + 1, "区分说话人");
+          else stderr += line + "\n";
         });
         child.on("close", (code) => resolve({ code, stdout, stderr }));
         child.on("error", (err) =>
@@ -3260,6 +3401,7 @@ app.whenReady().then(async () => {
         reason: null,
       };
       if (opts.cleanTranscript !== false) try {
+        report(total - 1, "整理转写文本");
         const glossaryTerms = listGlossaryTermsForMeeting(
           meetingDatabasePath(),
           record.projectId || null,
@@ -3404,6 +3546,7 @@ app.whenReady().then(async () => {
         console.warn("会后转写整理失败，保留原始离线转写：", cleanupError);
       }
 
+      report(total, "保存会后版");
       const databasePath = meetingDatabasePath();
       // 与 records:save / 纪要生成共用同一写队列，避免并发整存覆盖。
       recordWriteQueue = recordWriteQueue
@@ -3473,14 +3616,13 @@ app.whenReady().then(async () => {
     } catch (error) {
       return { ok: false, message: String(error.message || error) };
     } finally {
-      postProcessingMeetings.delete(meetingId);
       try {
         fsSync.rmSync(tmpDir, { recursive: true, force: true });
       } catch (_) {
         /* ignore */
       }
     }
-  });
+  }
 
   // documents 表 + 历史会议快照都算已登记；预览只放行这两类路径。
   function isRegisteredDocumentPath(candidate) {
@@ -3821,7 +3963,11 @@ app.whenReady().then(async () => {
   });
 
   ipcMain.handle("storage:save", async (_event, state) => {
-    const sanitized = sanitizePersistedState(state);
+    // The floating window owns its preferences. Main-window saves may carry an old snapshot.
+    const sanitized = sanitizePersistedState({
+      ...state,
+      floatingPrefs: cachedPersistedState?.floatingPrefs ?? state.floatingPrefs,
+    });
     cachedPersistedState = sanitized;
     return settingsStore.save(sanitized);
   });

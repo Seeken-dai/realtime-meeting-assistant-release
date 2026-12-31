@@ -158,11 +158,12 @@ const {
     assert.equal(secondRun.secretsChanged, false);
     assert.deepEqual(secondRun.notices, moonshotMigrated.notices);
 
-    // All other removed LLM providers -> custom / xfyun-x2-flash
+    // All other removed LLM providers -> custom
     for (const [oldProvider, expectedUrl, expectedModel, keyEnv] of [
       ["grok", "https://api.x.ai/v1", "grok-4.5", "GROK_LLM_KEY"],
       ["mimo", "https://api.xiaomimimo.com/v1", "mimo-v2.6-flash", "MIMO_LLM_KEY"],
-      ["zhipu", "https://open.bigmodel.cn/api/paas/v4", "glm-4.7-flash", "ZHIPU_LLM_KEY"],
+      ["zhipu", "https://open.bigmodel.cn/api/paas/v4", "glm-5.3-flash", "ZHIPU_LLM_KEY"],
+      ["xfyun-x2-flash", "https://spark-api-open.xf-yun.com/agent/v1", "spark-x", "XFYUN_X2_PASSWORD"],
     ]) {
       const m = migrateSettingsV1ToV2({
         state: { llmProvider: oldProvider },
@@ -183,16 +184,18 @@ const {
     });
     assert.equal(keepCustomKey.secrets.CUSTOM_LLM_KEY, "sk-keep");
 
-    // Legacy xfyun / xfyun-x1.5 / xfyun-x2 -> xfyun-x2-flash (never silently copies spark password)
+    // Legacy xfyun / xfyun-x1.5 / xfyun-x2 -> custom spark-x (never silently copies classic spark password)
     for (const oldSpark of ["xfyun", "xfyun-x1.5", "xfyun-x2"]) {
       const m = migrateSettingsV1ToV2({
         state: { llmProvider: oldSpark, llmModel: "4.0Ultra" },
         secrets: { XFYUN_SPARK_PASSWORD: "classic-password" },
         secretsFileExists: true,
       });
-      assert.equal(m.state.llmProvider, "xfyun-x2-flash");
+      assert.equal(m.state.llmProvider, "custom");
+      assert.equal(m.state.customLlmBaseUrl, "https://spark-api-open.xf-yun.com/agent/v1");
+      assert.equal(m.state.customLlmModel, "spark-x");
       assert.equal(m.state.llmModel, undefined);
-      assert.equal(m.secrets.XFYUN_X2_PASSWORD, undefined);
+      assert.equal(m.secrets.CUSTOM_LLM_KEY, undefined);
     }
 
     // Removed ASR providers -> aliyun / paraformer-realtime-v2
@@ -250,6 +253,34 @@ const {
     assert.equal(cleaned.playbackBoost, 2.5);
     assert.equal(cleaned.selectedDeviceName, "USB Mic");
     assert.equal(cleaned.railExpanded, false);
+    assert.equal(sanitizePersistedState({}).userRole, "general");
+    assert.equal(sanitizePersistedState({ userRole: "invalid" }).userRole, "general");
+    for (const userRole of ["product", "engineering", "qa", "design", "sales", "project", "operations"]) {
+      const saved = sanitizePersistedState({ userRole, voiceprintEnabled: false });
+      assert.equal(sanitizePersistedState(JSON.parse(JSON.stringify(saved))).userRole, userRole);
+      assert.equal(saved.voiceprintEnabled, false);
+    }
+    assert.equal(cleaned.floatingPrefs.mini, false);
+    const mini = sanitizePersistedState({
+      postMeetingAsrModel: "",
+      floatingPrefs: { mini: true, width: 720, height: 600 },
+    });
+    assert.equal(mini.postMeetingAsrModel, "");
+    assert.equal(mini.postMeetingAsrEnabled, false);
+    assert.equal(sanitizePersistedState({}).postMeetingAsrEnabled, true);
+    const disabled = sanitizePersistedState({
+      postMeetingAsrEnabled: false,
+      postMeetingAsrModel: "qwen3-asr-0.6b-int8",
+    });
+    const restored = sanitizePersistedState(JSON.parse(JSON.stringify(disabled)));
+    assert.equal(restored.postMeetingAsrEnabled, false);
+    assert.equal(restored.postMeetingAsrModel, "qwen3-asr-0.6b-int8");
+    const enabled = sanitizePersistedState({ ...restored, postMeetingAsrEnabled: true });
+    assert.equal(enabled.postMeetingAsrEnabled, true);
+    assert.equal(enabled.postMeetingAsrModel, restored.postMeetingAsrModel);
+    assert.equal(mini.floatingPrefs.mini, true);
+    assert.equal(mini.floatingPrefs.width, 720);
+    assert.equal(mini.floatingPrefs.height, 600);
     assert.equal(cleaned.floatingPrefs.opacity, 100);
     assert.equal(cleaned.floatingPrefs.minimizeMain, true);
     assert.equal(cleaned.floatingPrefs.fontSize, "large");
@@ -276,6 +307,26 @@ const {
     });
     assert.equal(clampedFloating.floatingPrefs.width, 380);
     assert.equal(clampedFloating.floatingPrefs.height, 960);
+    assert.equal(clampedFloating.floatingPrefs.defaultMode, "mini");
+
+    // Floating defaultMode validation & legacy collapsed=true migration to mini=true
+    assert.equal(
+      sanitizePersistedState({ floatingPrefs: { defaultMode: "standard" } }).floatingPrefs.defaultMode,
+      "standard",
+    );
+    assert.equal(
+      sanitizePersistedState({ floatingPrefs: { defaultMode: "last" } }).floatingPrefs.defaultMode,
+      "last",
+    );
+    assert.equal(
+      sanitizePersistedState({ floatingPrefs: { defaultMode: "invalid" } }).floatingPrefs.defaultMode,
+      "mini",
+    );
+    const legacyCollapsed = sanitizePersistedState({
+      floatingPrefs: { collapsed: true },
+    });
+    assert.equal(legacyCollapsed.floatingPrefs.mini, true);
+    assert.equal(legacyCollapsed.floatingPrefs.collapsed, false);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

@@ -29,7 +29,7 @@ contextBridge.exposeInMainWorld("meetingCopilot", {
     ipcRenderer.invoke("meeting:set-controls", controls),
   stopMeeting: () => ipcRenderer.invoke("meeting:stop"),
   ask: (question) => ipcRenderer.invoke("meeting:ask", question),
-  suggestNow: () => ipcRenderer.invoke("meeting:suggest-now"),
+  suggestNow: (mode) => ipcRenderer.invoke("meeting:suggest-now", mode),
   setMeetingTone: (tone, customTonePrompt) =>
     ipcRenderer.invoke("meeting:set-tone", tone, customTonePrompt),
   adoptSuggestion: (payload) =>
@@ -78,6 +78,12 @@ contextBridge.exposeInMainWorld("meetingCopilot", {
   clearMissingDocuments: () => ipcRenderer.invoke("documents:clear-missing"),
   renameDocument: (id, name) => ipcRenderer.invoke("documents:rename", id, name),
   loadMeetingAudio: (id) => ipcRenderer.invoke("records:audio", id),
+  onPostProgress: (listener) => {
+    const receive = (_event, task) => listener(task);
+    ipcRenderer.on("records:post-progress", receive);
+    ipcRenderer.send("records:post-snapshot");
+    return () => ipcRenderer.removeListener("records:post-progress", receive);
+  },
   diarizeMeeting: (id, opts) => ipcRenderer.invoke("records:diarize", id, opts || {}),
   generateMeetingMinutes: (id, opts) =>
     ipcRenderer.invoke("records:minutes:generate", id, opts || {}),

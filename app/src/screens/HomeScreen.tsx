@@ -29,7 +29,7 @@ import type {
   ServiceStatus,
 } from "../types";
 
-export type SettingsTabId = "asr" | "llm" | "tips" | "data";
+export type SettingsTabId = "asr" | "post" | "audio" | "llm" | "tips" | "data";
 
 const ArchiveEmptyIcon = ({ size }: { size?: number }) => (
   <Archive size={size} />
@@ -170,7 +170,7 @@ export function HomeScreen({
               checkingStatus ? "" : asrReady ? "ok" : "pending"
             }`}
             onClick={() => onOpenSettings("asr")}
-            title="点击前往「设置 → 语音与转写」"
+            title="点击前往「设置 → 实时转写」"
           >
             {asrReady ? <Check size={13} /> : <Clock3 size={13} />}
             <span>
@@ -201,8 +201,8 @@ export function HomeScreen({
           <button
             type="button"
             className={`status-pill ${micReady ? "ok" : "pending"}`}
-            onClick={() => onOpenSettings("asr")}
-            title="点击前往「设置 → 收音与声纹」检查麦克风"
+            onClick={() => onOpenSettings("audio")}
+            title="点击前往「设置 → 麦克风」检查麦克风"
           >
             {micReady ? <Check size={13} /> : <Clock3 size={13} />}
             <span>
@@ -270,7 +270,7 @@ export function HomeScreen({
             <button
               type="button"
               className="button sm secondary"
-              onClick={() => onOpenSettings("asr")}
+              onClick={() => onOpenSettings("audio")}
             >
               {micReady ? <Check size={13} /> : <Mic2 size={13} />}
               <span>
@@ -460,9 +460,9 @@ export function HomeScreen({
             <button
               type="button"
               className="text-button"
-              onClick={() => onOpenSettings("asr")}
+              onClick={() => onOpenSettings("tips")}
             >
-              <Settings size={14} /> 服务与声纹设置
+              <Settings size={14} /> 我的偏好
             </button>
           </div>
         </aside>

@@ -3,7 +3,7 @@
 维护者与 Agent：打包、同步或发布前请阅读 [发布流程](docs/RELEASING.md)。
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Release-v0.1.12-blue.svg" alt="Release v0.1.12">
+  <img src="https://img.shields.io/badge/Release-v0.1.13-blue.svg" alt="Release v0.1.13">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-green.svg" alt="Platform">
   <img src="https://img.shields.io/badge/Electron-43.2.0-indigo.svg" alt="Electron">
   <img src="https://img.shields.io/badge/Python-3.10%2B-yellow.svg" alt="Python">
@@ -20,7 +20,7 @@
 
 ### 1. 🪟 智能桌面悬浮窗（Hover-Freeze 交互与投屏防窥）
 * **投屏隐形防窥**：基于 Windows 原生 `WDA_EXCLUDEFROMCAPTURE` 防捕获机制，钉钉/腾讯会议全屏投屏或录屏时悬浮窗自动透明隐形，观众端完全看不到 AI 提示，仅本机可见。
-* **双模迷你胶囊**：支持一键折叠为 38px 迷你状态，自动收缩物理窗口，不阻碍背景点击操作。
+* **双态迷你窗与一键胶囊**：支持在默认轻巧的迷你模式与标准模式之间一键切换；两态均配备「查资料 / 怎么回 / 找遗漏」零打字一键胶囊与全局快捷键（`Ctrl+Alt+1~3`），沉默时不清空上条有效提示。
 * **防冲刷阅读**：鼠标移入时自动锁定当前策略建议，新建议在顶栏静默累积，移开后平滑刷新。
 * **信任链溯源**：每条建议均标注来源规则或知识库切片，点击可展开查看原文依据。
 * **多风格外观**：支持浅灰、半透明毛玻璃、暗黑沉浸风格无缝切换，并支持一键开启/关闭投屏防窥。
@@ -86,8 +86,8 @@
 ### 方式一：下载开箱即用的安装包 (Windows)
 
 访问 [Releases 页面](../../releases) 下载最新版本的安装程序：
-* `realtime-meeting-assistant-V0.1.12-x64.exe`
-* 本地构建产物位于 `release/V0.1.12/`，附 `SHA256SUMS.txt`，安装前可核对文件校验值。
+* `realtime-meeting-assistant-V0.1.13-x64.exe`
+* 本地构建产物位于 `release/V0.1.13/`，附 `SHA256SUMS.txt`，安装前可核对文件校验值。
 
 下载后直接双击安装，并在应用的【设置】页面填入你的大模型与 ASR API Key 即可使用。
 

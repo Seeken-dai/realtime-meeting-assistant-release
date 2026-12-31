@@ -61,12 +61,16 @@ const FLOATING_MAX_WIDTH = 1080;
 const FLOATING_MIN_HEIGHT = 260;
 const FLOATING_MAX_HEIGHT = 960;
 
+const VALID_FLOATING_DEFAULT_MODES = new Set(["mini", "standard", "last"]);
+
 const DEFAULT_FLOATING_PREFS = Object.freeze({
   opacity: 88,
   tint: "#f4f5f3",
   fontSize: "medium",
   alwaysOnTop: true,
   contentProtection: true,
+  defaultMode: "mini",
+  mini: false,
   collapsed: false,
   minimizeMain: true,
   width: FLOATING_DEFAULT_WIDTH,
@@ -83,6 +87,8 @@ const DEFAULT_PERSISTED_STATE = Object.freeze({
   silenceSeconds: 3,
   suggestionCount: 3,
   asrLang: "zh_en",
+  userRole: "general",
+  postMeetingAsrEnabled: true,
   voiceprintEnabled: true,
   responseTone: "direct",
   customTonePrompt: "",
@@ -92,6 +98,7 @@ const DEFAULT_PERSISTED_STATE = Object.freeze({
 
 const DEPRECATED_STATE_FIELDS = ["meetingTitle", "scene", "meThreshold"];
 
+const USER_ROLES = new Set(["product", "engineering", "qa", "design", "sales", "project", "operations"]);
 const VALID_RESPONSE_TONES = new Set([
   "direct",
   "business",
@@ -124,8 +131,14 @@ const REMOVED_LLM_TO_CUSTOM = {
   zhipu: {
     label: "智谱 GLM",
     baseUrl: "https://open.bigmodel.cn/api/paas/v4",
-    model: "glm-4.7-flash",
+    model: "glm-5.3-flash",
     keyEnv: "ZHIPU_LLM_KEY",
+  },
+  "xfyun-x2-flash": {
+    label: "讯飞星火 X2-Flash",
+    baseUrl: "https://spark-api-open.xf-yun.com/agent/v1",
+    model: "spark-x",
+    keyEnv: "XFYUN_X2_PASSWORD",
   },
 };
 
@@ -173,6 +186,21 @@ function normalizeFloatingPrefs(raw, base = DEFAULT_FLOATING_PREFS) {
     minimizeMain = fallback.minimizeMain !== false;
   }
 
+  const rawDefaultMode = trimString(input.defaultMode ?? fallback.defaultMode).toLowerCase();
+  const defaultMode = VALID_FLOATING_DEFAULT_MODES.has(rawDefaultMode)
+    ? rawDefaultMode
+    : DEFAULT_FLOATING_PREFS.defaultMode;
+
+  // 旧版「胶囊条(collapsed)」已收敛为迷你模式；读取遗留 collapsed=true 时平滑切到 mini=true。
+  const legacyCollapsedToMini =
+    input.collapsed === true && typeof input.mini !== "boolean";
+  const mini =
+    typeof input.mini === "boolean"
+      ? input.mini
+      : legacyCollapsedToMini
+        ? true
+        : Boolean(fallback.mini);
+
   return {
     opacity,
     tint,
@@ -185,10 +213,9 @@ function normalizeFloatingPrefs(raw, base = DEFAULT_FLOATING_PREFS) {
       typeof input.contentProtection === "boolean"
         ? input.contentProtection
         : fallback.contentProtection !== false,
-    collapsed:
-      typeof input.collapsed === "boolean"
-        ? input.collapsed
-        : Boolean(fallback.collapsed),
+    defaultMode,
+    mini,
+    collapsed: false,
     minimizeMain,
     width,
     height,
@@ -240,8 +267,10 @@ function sanitizePersistedState(raw) {
   const localAsrModel = sanitizeRuntimeConfigValue(source.localAsrModel);
   if (localAsrModel) next.localAsrModel = localAsrModel;
 
+  // Older versions represented an explicit opt-out with an empty model.
+  next.postMeetingAsrEnabled = source.postMeetingAsrEnabled !== false && source.postMeetingAsrModel !== "";
   const postMeetingAsrModel = sanitizeRuntimeConfigValue(source.postMeetingAsrModel);
-  if (postMeetingAsrModel) next.postMeetingAsrModel = postMeetingAsrModel;
+  if (postMeetingAsrModel || source.postMeetingAsrModel === "") next.postMeetingAsrModel = postMeetingAsrModel;
 
   next.asrLang =
     source.asrLang === "zh" || source.asrLang === "en" || source.asrLang === "zh_en"
@@ -266,6 +295,7 @@ function sanitizePersistedState(raw) {
   next.voiceprintEnabled =
     typeof source.voiceprintEnabled === "boolean" ? source.voiceprintEnabled : true;
 
+  next.userRole = USER_ROLES.has(source.userRole) ? source.userRole : "general";
   next.responseTone = VALID_RESPONSE_TONES.has(source.responseTone)
     ? source.responseTone
     : "direct";
@@ -400,11 +430,17 @@ function migrateSettingsV1ToV2({
       `对话模型供应商「${target.label}」已合并至自定义 OpenAI 兼容配置（${target.baseUrl}，模型 ${target.model}）。`,
     );
   } else if (REMOVED_XFYUN_LLM_PROVIDERS.has(llmProvider)) {
-    workingState.llmProvider = "xfyun-x2-flash";
+    workingState.llmProvider = "custom";
+    if (!trimString(workingState.customLlmBaseUrl)) {
+      workingState.customLlmBaseUrl = "https://spark-api-open.xf-yun.com/agent/v1";
+    }
+    if (!trimString(workingState.customLlmModel)) {
+      workingState.customLlmModel = "spark-x";
+    }
     workingState.llmModel = "";
     stateMutated = true;
     addNotice(
-      `原讯飞星火模型选项「${llmProvider}」已统一迁移为「讯飞星火 X2-Flash (xfyun-x2-flash)」，请确认已配置 XFYUN_X2_PASSWORD。`,
+      `原讯飞星火模型选项「${llmProvider}」已合并至自定义 OpenAI 兼容配置（模型 spark-x），请重新确认 API Key（X2 APIPassword）。`,
     );
   }
 
@@ -576,6 +612,7 @@ class SettingsStore {
 }
 
 module.exports = {
+  USER_ROLES,
   SettingsStore,
   atomicWriteJson,
   SETTINGS_SCHEMA_VERSION,

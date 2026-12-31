@@ -2,8 +2,10 @@ import {
   AlertTriangle,
   BookOpen,
   Check,
+  FilePlus2,
   FileText,
   FolderKanban,
+  FolderPlus,
   Headphones,
   Loader2,
   MessageSquareText,
@@ -15,11 +17,13 @@ import {
   ShieldAlert,
   SlidersHorizontal,
   Sparkles,
+  Upload,
   Volume2,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ASR_LANG_OPTIONS,
+  USER_ROLES,
   RESPONSE_TONE_LIST,
   RESPONSE_TONE_META,
   SCENE_LIST,
@@ -30,6 +34,7 @@ import type {
   KnowledgeDocument,
   LocalAsrModelStatus,
   MeetingScene,
+  UserRole,
   Project,
   ResponseTone,
   SceneRecommendation,
@@ -41,6 +46,7 @@ export interface PrepareMeetingDraft {
   title: string;
   meetingMode: "in_person" | "online";
   scene: MeetingScene;
+  roleOverride?: UserRole;
   asrLang: "zh" | "en" | "zh_en";
   responseTone: ResponseTone;
   customTonePrompt: string;
@@ -52,6 +58,7 @@ export interface PrepareScreenProps {
   onSelectScene: (scene: MeetingScene) => void;
   /** Global defaults used purely to indicate per-meeting overrides (never mutated here). */
   globalDefaults: {
+    userRole: UserRole;
     asrLang: "zh" | "en" | "zh_en";
     responseTone: ResponseTone;
     customTonePrompt: string;
@@ -80,6 +87,11 @@ export interface PrepareScreenProps {
   onToggleDoc: (id: string) => void;
   onSelectAllDocs: () => void;
   onClearDocs: () => void;
+  importingDocsLabel?: string | null;
+  onImportFiles?: () => void;
+  onImportFolder?: () => void;
+  onDropFiles?: (paths: string[]) => void;
+  getPathForFile?: (file: File) => string;
 
   /** Subtle background readiness indicator; surface warning banner ONLY when standbyError is non-empty. */
   standbyState: "idle" | "preparing" | "ready" | "error";
@@ -120,6 +132,11 @@ export function PrepareScreen({
   onToggleDoc,
   onSelectAllDocs,
   onClearDocs,
+  importingDocsLabel = null,
+  onImportFiles,
+  onImportFolder,
+  onDropFiles,
+  getPathForFile,
   standbyState,
   standbyError,
   standbyFatal = false,
@@ -130,6 +147,8 @@ export function PrepareScreen({
   onManageProjects,
 }: PrepareScreenProps) {
   const [docQuery, setDocQuery] = useState("");
+  const [isDraggingDocs, setIsDraggingDocs] = useState(false);
+  const docDragCounterRef = useRef(0);
 
   useEffect(() => {
     if (devices.length === 0) {
@@ -163,6 +182,101 @@ export function PrepareScreen({
     [documents],
   );
 
+  const selectedValidDocs = useMemo(
+    () => documents.filter((doc) => doc.exists && selectedDocIds.includes(doc.id)),
+    [documents, selectedDocIds],
+  );
+
+  // 估算已选文档体量与将采用的上下文策略：纯文本 UTF-8 中文约 2.3~2.8 字节/字，docx/pdf 仅展示文件体积估算
+  const docBudgetSummary = useMemo(() => {
+    if (selectedValidDocs.length === 0) return null;
+    let estChars = 0;
+    let totalBytes = 0;
+    let hasBinaryDoc = false;
+    for (const doc of selectedValidDocs) {
+      const size = Math.max(0, Number(doc.size) || 0);
+      totalBytes += size;
+      if (/\.(docx|pdf)$/i.test(doc.name || doc.path || "")) {
+        hasBinaryDoc = true;
+        // Word/PDF 压缩封装后文本体量差异较大，保守按 0.35 字/字节粗估
+        estChars += Math.round(size * 0.35);
+      } else {
+        estChars += Math.round(size / 2.4);
+      }
+    }
+    const sizeLabel =
+      totalBytes >= 1024 * 1024
+        ? `${(totalBytes / (1024 * 1024)).toFixed(1)} MB`
+        : `${Math.max(1, Math.round(totalBytes / 1024))} KB`;
+    const wanLabel =
+      estChars >= 10000
+        ? `约 ${(estChars / 10000).toFixed(1)} 万字`
+        : `约 ${Math.max(1, Math.round(estChars / 100) * 100)} 字`;
+    const likelyOutline = estChars > 35000;
+    return {
+      likelyOutline,
+      label: hasBinaryDoc
+        ? `${sizeLabel} · ${likelyOutline ? "较大，预计目录+检索" : "全文直通优先"}`
+        : `${wanLabel} · ${likelyOutline ? "超 3.5 万字，自动目录+检索" : "全文静态直通"}`,
+    };
+  }, [selectedValidDocs]);
+
+  const suggestedDocTitle = useMemo(() => {
+    if (selectedValidDocs.length === 0) return "";
+    const first = selectedValidDocs[0];
+    const stem = String(first.name || "")
+      .replace(/\.(md|txt|docx|pdf)$/i, "")
+      .trim()
+      .slice(0, 60);
+    if (!stem) return "";
+    if (draft.title.trim() === stem) return "";
+    return stem;
+  }, [selectedValidDocs, draft.title]);
+
+  function handleDocDragEnter(event: React.DragEvent) {
+    if (!onDropFiles) return;
+    event.preventDefault();
+    event.stopPropagation();
+    docDragCounterRef.current += 1;
+    if (!isDraggingDocs) setIsDraggingDocs(true);
+  }
+
+  function handleDocDragOver(event: React.DragEvent) {
+    if (!onDropFiles) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  function handleDocDragLeave(event: React.DragEvent) {
+    if (!onDropFiles) return;
+    event.preventDefault();
+    event.stopPropagation();
+    docDragCounterRef.current = Math.max(0, docDragCounterRef.current - 1);
+    if (docDragCounterRef.current === 0) setIsDraggingDocs(false);
+  }
+
+  function handleDocDrop(event: React.DragEvent) {
+    if (!onDropFiles) return;
+    event.preventDefault();
+    event.stopPropagation();
+    docDragCounterRef.current = 0;
+    setIsDraggingDocs(false);
+    const files = Array.from(event.dataTransfer.files || []);
+    if (!files.length) return;
+    const paths = files
+      .map((file) => {
+        if (getPathForFile) {
+          const p = getPathForFile(file);
+          if (p) return p;
+        }
+        return (file as unknown as { path?: string }).path || "";
+      })
+      .filter(Boolean);
+    if (paths.length) {
+      onDropFiles(paths);
+    }
+  }
+
   const localModelInstalled = Boolean(
     localAsrModels?.some((model) => model.installed),
   );
@@ -176,6 +290,7 @@ export function PrepareScreen({
     serviceStatus?.asr.provider !== "local";
 
   const hasPerMeetingOverride =
+    draft.roleOverride !== undefined ||
     (supportsLang && draft.asrLang !== globalDefaults.asrLang) ||
     draft.responseTone !== globalDefaults.responseTone ||
     (draft.responseTone === "custom" &&
@@ -249,7 +364,28 @@ export function PrepareScreen({
             </div>
 
             <label className="field">
-              <span>会议标题</span>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  flexWrap: "wrap",
+                }}
+              >
+                <span>会议标题</span>
+                {suggestedDocTitle && (
+                  <button
+                    type="button"
+                    className="text-button"
+                    style={{ fontSize: "var(--text-xs)" }}
+                    onClick={() => onDraftChange({ title: suggestedDocTitle })}
+                    title={`填入「${suggestedDocTitle}」作为本场会议标题`}
+                  >
+                    用文档名作标题
+                  </button>
+                )}
+              </div>
               <input
                 className="field-input"
                 value={draft.title}
@@ -340,13 +476,52 @@ export function PrepareScreen({
             </div>
           </section>
 
-          <section className="prepare-card">
+          <section
+            className={`prepare-card ${isDraggingDocs ? "drag-active" : ""}`}
+            onDragEnter={handleDocDragEnter}
+            onDragOver={handleDocDragOver}
+            onDragLeave={handleDocDragLeave}
+            onDrop={handleDocDrop}
+          >
+            {isDraggingDocs && (
+              <div className="prepare-drop-overlay" aria-live="polite">
+                <Upload size={22} style={{ color: "var(--accent)" }} />
+                <strong>松开即可添加为本场参考文档</strong>
+                <small>
+                  {meetingProjectId
+                    ? "自动入库、关联当前项目并勾选本场使用（支持 .md / .txt / .docx / .pdf）"
+                    : "自动入库并勾选本场使用（支持 .md / .txt / .docx / .pdf 或文件夹）"}
+                </small>
+              </div>
+            )}
             <div className="prepare-card-title">
               <div>
                 <FolderKanban size={16} />
                 <strong>所属项目与参考文档</strong>
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                {onImportFiles && (
+                  <button
+                    type="button"
+                    className="button secondary xs"
+                    onClick={onImportFiles}
+                    disabled={Boolean(importingDocsLabel)}
+                    title="直接选择本地文档，入库并自动勾选为本场参考资料"
+                  >
+                    <FilePlus2 size={13} /> 添加文档
+                  </button>
+                )}
+                {onImportFolder && (
+                  <button
+                    type="button"
+                    className="button ghost xs"
+                    onClick={onImportFolder}
+                    disabled={Boolean(importingDocsLabel)}
+                    title="导入文件夹内所有支持的文档并自动勾选"
+                  >
+                    <FolderPlus size={13} /> 文件夹
+                  </button>
+                )}
                 <button
                   type="button"
                   className="text-button"
@@ -397,6 +572,14 @@ export function PrepareScreen({
                   <span className="count-pill">
                     {selectedDocIds.length}/{availableValidDocsCount}
                   </span>
+                  {docBudgetSummary && (
+                    <span
+                      className={`prepare-doc-budget ${docBudgetSummary.likelyOutline ? "outline-mode" : ""}`}
+                      title="≤3.5 万字优先采用紧凑全文直通（零词面漏检），超出则自动切为目录树+关键词检索"
+                    >
+                      · {docBudgetSummary.label}
+                    </span>
+                  )}
                 </span>
                 <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                   <button
@@ -433,18 +616,24 @@ export function PrepareScreen({
                 </label>
               )}
 
+              {importingDocsLabel && (
+                <div className="inline-notice info">
+                  <Loader2 size={14} className="spin" />
+                  <span>{importingDocsLabel}</span>
+                </div>
+              )}
+
               {projectDocumentsLoading ? (
                 <div className="inline-notice info">
                   <Loader2 size={14} className="spin" />
                   <span>正在加载该项目的可用文档…</span>
                 </div>
               ) : documents.length === 0 ? (
-                <div className="inline-notice info">
-                  <BookOpen size={14} />
+                <div className="prepare-doc-dropbar">
                   <span>
                     {meetingProjectId
-                      ? "该项目暂未关联文档。可直接开会，或前往项目页添加参考资料。"
-                      : "知识库为空。不选文档时 AI 仍会结合对话上下文提供经验建议。"}
+                      ? "该项目暂未关联文档，可直接拖入文件或点右上角「添加文档」就地导入。"
+                      : "可将本次会议的 PRD / 方案文档直接拖到这里（.md / .txt / .docx / .pdf），自动入库并勾选。"}
                   </span>
                 </div>
               ) : filteredDocuments.length === 0 ? (
@@ -452,53 +641,60 @@ export function PrepareScreen({
                   没有匹配「{docQuery.trim()}」的文档。
                 </p>
               ) : (
-                <div className="doc-checklist">
-                  {filteredDocuments.map((doc) => {
-                    const checked = doc.exists && selectedDocIds.includes(doc.id);
-                    return (
-                      <label
-                        className={`document-check ${doc.exists ? "" : "missing"}`}
-                        key={doc.id}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          disabled={!doc.exists}
-                          onChange={() => onToggleDoc(doc.id)}
-                        />
-                        <span className="custom-check" aria-hidden="true">
-                          <Check size={12} />
-                        </span>
-                        <FileText
-                          size={15}
-                          style={{ color: "var(--text-muted)" }}
-                        />
-                        <span style={{ minWidth: 0 }}>
-                          <span
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              gap: 6,
-                              minWidth: 0,
-                            }}
-                          >
-                            <strong>{doc.name}</strong>
-                            {!doc.exists && (
-                              <Badge variant="warning">原文件已失效</Badge>
-                            )}
+                <>
+                  <div className="doc-checklist">
+                    {filteredDocuments.map((doc) => {
+                      const checked = doc.exists && selectedDocIds.includes(doc.id);
+                      return (
+                        <label
+                          className={`document-check ${doc.exists ? "" : "missing"}`}
+                          key={doc.id}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={!doc.exists}
+                            onChange={() => onToggleDoc(doc.id)}
+                          />
+                          <span className="custom-check" aria-hidden="true">
+                            <Check size={12} />
                           </span>
-                          <small>
-                            {doc.exists
-                              ? meetingProjectId
-                                ? "项目文档 · 本地关键词检索"
-                                : "知识库 · 本地关键词检索"
-                              : "源文件已被移动或删除，无法参与本场检索"}
-                          </small>
-                        </span>
-                      </label>
-                    );
-                  })}
-                </div>
+                          <FileText
+                            size={15}
+                            style={{ color: "var(--text-muted)" }}
+                          />
+                          <span style={{ minWidth: 0 }}>
+                            <span
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 6,
+                                minWidth: 0,
+                              }}
+                            >
+                              <strong>{doc.name}</strong>
+                              {!doc.exists && (
+                                <Badge variant="warning">原文件已失效</Badge>
+                              )}
+                            </span>
+                            <small>
+                              {doc.exists
+                                ? meetingProjectId
+                                  ? "项目文档 · 支持全文直通/本地检索"
+                                  : "知识库 · 支持全文直通/本地检索"
+                                : "源文件已被移动或删除，无法参与本场检索"}
+                            </small>
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  {onDropFiles && (
+                    <div className="prepare-doc-dropbar">
+                      <span>临时拿到新文档？直接拖拽文件或文件夹到卡片内，无需切去资料库。</span>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           </section>
@@ -655,7 +851,7 @@ export function PrepareScreen({
               <summary>
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
                   <SlidersHorizontal size={14} />
-                  <span>本场覆盖设置</span>
+                  <span>本场设置 · {USER_ROLES[draft.roleOverride ?? globalDefaults.userRole]}</span>
                   {hasPerMeetingOverride && (
                     <Badge variant="accent">已覆盖</Badge>
                   )}
@@ -665,6 +861,19 @@ export function PrepareScreen({
                 <p className="field-hint">
                   仅对本场生效，不修改全局默认设置。
                 </p>
+
+                <label className="field">
+                  <span>本场角色</span>
+                  <select className="field-select" value={draft.roleOverride ?? ""}
+                    onChange={(event) => onDraftChange({
+                      roleOverride: (event.target.value || undefined) as UserRole | undefined,
+                    })}>
+                    <option value="">沿用我的偏好（{USER_ROLES[globalDefaults.userRole]}）</option>
+                    {Object.entries(USER_ROLES).map(([id, label]) => (
+                      <option key={id} value={id}>{label}</option>
+                    ))}
+                  </select>
+                </label>
 
                 {supportsLang && (
                   <label className="field">

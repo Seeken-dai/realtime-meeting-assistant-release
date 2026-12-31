@@ -52,22 +52,21 @@ def test_pruned_providers_and_defaults():
     assert list(providers.ALIYUN_REALTIME_ASR_MODELS) == [
         "paraformer-realtime-v2",
         "fun-asr-realtime",
+        "qwen3-asr-flash-realtime",
         "qwen-audio-3.1-asr-flash-streaming",
     ]
     assert list(suggest.PROVIDERS.keys()) == [
         "aliyun",
         "gemini",
-        "xfyun-x2-flash",
         "deepseek",
         "custom",
     ]
     assert suggest.PROVIDERS["aliyun"]["model"] == "qwen-flash"
-    assert suggest.PROVIDERS["gemini"]["model"] == "gemini-3.5-flash-lite"
-    assert suggest.PROVIDERS["xfyun-x2-flash"]["model"] == "spark-x"
+    assert suggest.PROVIDERS["gemini"]["model"] == "gemini-3.1-flash-lite"
     assert suggest.PROVIDERS["deepseek"]["model"] == "deepseek-flash"
     assert set(FALLBACK_MODEL_CANDIDATES.keys()) == set(suggest.PROVIDERS.keys())
     assert FALLBACK_MODEL_CANDIDATES["aliyun"] == [
-        "qwen-flash", "qwen-turbo", "qwen-plus", "qwen-max"
+        "qwen3.5-flash", "qwen-flash", "qwen-plus", "qwen-max"
     ]
     assert FALLBACK_MODEL_CANDIDATES["deepseek"] == ["deepseek-flash", "deepseek-v4-pro"]
 
@@ -85,7 +84,7 @@ def test_pruned_providers_and_defaults():
         else:
             raise AssertionError(f"removed ASR {removed_asr} should fail")
 
-    for removed_llm in ("xfyun", "xfyun-x1.5", "xfyun-x2", "mimo", "zhipu", "moonshot", "grok"):
+    for removed_llm in ("xfyun", "xfyun-x1.5", "xfyun-x2", "xfyun-x2-flash", "mimo", "zhipu", "moonshot", "grok"):
         try:
             providers.build_llm(kb=None, provider=removed_llm)
         except SystemExit as exc:
@@ -139,8 +138,14 @@ def test_status_honors_aliyun_asr_model_and_capabilities():
         assert p1["asr"]["options"] == ["aliyun", "xfyun-llm", "local"]
         assert p1["retrieval"]["backend"] == "local"
         assert [row["id"] for row in p1["providers"]] == [
-            "aliyun", "gemini", "xfyun-x2-flash", "deepseek", "custom"
+            "aliyun", "gemini", "deepseek", "custom"
         ]
+
+        service_check.status(asr_provider="aliyun", asr_model="qwen3-asr-flash-realtime")
+        p2a = payloads[-1]
+        assert p2a["asr"]["model"] == "qwen3-asr-flash-realtime"
+        assert p2a["asr"]["supportsHotwords"] is False
+        assert p2a["asr"]["supportsLang"] is False
 
         service_check.status(asr_provider="aliyun", asr_model="qwen-audio-3.1-asr-flash-streaming")
         p2 = payloads[-1]

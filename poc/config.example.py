@@ -49,20 +49,17 @@ XFYUN_LLM_ASR_KEY_SECRET = ""
 # ╔══════════════════════════════════════════════════════╗
 # ║  ② 建议模型服务（LLM）—— 与上面的 ASR 完全独立         ║
 # ╚══════════════════════════════════════════════════════╝
-# 可选：aliyun（默认）/ gemini / xfyun-x2-flash / deepseek / custom
+# 可选：aliyun（默认）/ deepseek / gemini / custom（OpenAI 兼容，含豆包/智谱/Kimi/Ollama等）
 LLM_PROVIDER = "aliyun"
 
 # 阿里云通义千问（默认模型 qwen-flash；建议与 ALIYUN_ASR_KEY 分开建 Key）
 # 控制台 https://bailian.console.aliyun.com/ → API-KEY
 ALIYUN_LLM_KEY = ""
 
-# Google Gemini（默认模型 gemini-3.5-flash-lite）
+# Google Gemini（默认模型 gemini-3.1-flash-lite）
 # https://aistudio.google.com/apikey
 GEMINI_LLM_KEY = ""
 
-# 讯飞星火 X2-Flash（端点 /agent/v1，模型 spark-x）
-# 控制台 https://console.xfyun.cn/ → 星火 X2-Flash → APIPassword
-XFYUN_X2_PASSWORD = ""
 
 # DeepSeek（默认模型 deepseek-flash）
 # https://platform.deepseek.com/api_keys
@@ -71,7 +68,7 @@ DEEPSEEK_LLM_KEY = ""
 # 自定义 OpenAI 兼容服务 —— 可指向本地模型或任意兼容网关（Ollama / vLLM / LM Studio / 其它云厂商）
 # 例：
 #   CUSTOM_LLM_BASE_URL = "http://localhost:11434/v1"
-#   CUSTOM_LLM_MODEL    = "qwen2.5:14b"
+#   CUSTOM_LLM_MODEL    = "qwen3:8b"
 #   CUSTOM_LLM_KEY      = "ollama"
 CUSTOM_LLM_BASE_URL = ""
 CUSTOM_LLM_MODEL = ""

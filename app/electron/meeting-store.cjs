@@ -783,6 +783,8 @@ function addDocuments(databasePath, projectId, paths) {
   );
 
   let added = 0;
+  const touchedIds = [];
+  const touchedSet = new Set();
   for (const raw of paths || []) {
     const filePath = String(raw);
     if (!/\.(md|txt|docx|pdf)$/i.test(filePath)) continue;
@@ -793,10 +795,15 @@ function addDocuments(databasePath, projectId, paths) {
       byPath.set(filePath.toLowerCase(), docId);
       added += 1;
     }
+    if (!touchedSet.has(docId)) {
+      touchedSet.add(docId);
+      touchedIds.push(docId);
+    }
     if (projectId) link.run(String(projectId), docId);
   }
   return {
     added,
+    touchedIds,
     documents:
       projectId === undefined
         ? listLibraryDocuments(databasePath)

@@ -5,7 +5,7 @@ import { meetingModels } from "../src/meetingModels.ts";
 const geminiRows = [
   "gemini-2.0-flash",
   "gemini-3.1-pro",
-  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
   "gemini-3.6-flash",
   "gemini-4-preview",
   "gemini-embedding",
@@ -16,7 +16,7 @@ const geminiRows = [
 
 assert.deepEqual(
   meetingModels(geminiRows, "gemini", "").map((m) => m.model),
-  ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.1-pro"],
+  ["gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.1-pro"],
   "Gemini must rank flash-lite ahead of flash and pro",
 );
 assert.equal(
@@ -32,7 +32,7 @@ const aliyunRows = [
   "qwen-coder-plus",
   "qwq-32b",
   "qwen-plus",
-  "qwen-turbo",
+  "qwen3.5-flash",
   "qwen-flash",
   "paraformer-realtime-v2",
   "wanx-v1",
@@ -41,8 +41,8 @@ const aliyunRows = [
 
 assert.deepEqual(
   meetingModels(aliyunRows, "aliyun", "").map((m) => m.model),
-  ["qwen-flash", "qwen-turbo", "qwen-plus", "qwen-max"],
-  "Aliyun must prioritize qwen-flash/turbo/plus/max and exclude multimodal/coder/reasoning models",
+  ["qwen3.5-flash", "qwen-flash", "qwen-plus", "qwen-max"],
+  "Aliyun must prioritize qwen3.5-flash/qwen-flash/plus/max and exclude multimodal/coder/reasoning models",
 );
 
 // 3. DeepSeek: prioritize fast flash/chat and exclude slow reasoner/r1 models.
@@ -61,20 +61,14 @@ assert.deepEqual(
   "DeepSeek must exclude reasoner/r1/coder and rank flash first",
 );
 
-// 4. xfyun-x2-flash: keep spark models only.
-const xfyunRows = ["spark-x", "random-embedding"].map((model) => ({ model, ok: true }));
-assert.deepEqual(
-  meetingModels(xfyunRows, "xfyun-x2-flash", "").map((m) => m.model),
-  ["spark-x"],
-);
-
-// 5. Custom: allow arbitrary user-hosted / OpenAI-compatible models while dropping failed rows.
+// 4. Custom: allow arbitrary user-hosted / OpenAI-compatible models while dropping failed rows.
 assert.equal(meetingModels([{ model: "old", ok: false }], "custom", "").length, 0);
 const customRows = [
+  { model: "doubao-seed-2.0-lite", ok: true },
   { model: "kimi-k3.2-flash", ok: true },
-  { model: "glm-4.7-flash", ok: true },
+  { model: "glm-5.3-flash", ok: true },
   { model: "grok-4.5", ok: true },
 ];
-assert.equal(meetingModels(customRows, "custom", "").length, 3);
+assert.equal(meetingModels(customRows, "custom", "").length, 4);
 
-console.log("ok: model shortlist ranking for all 5 retained LLM providers");
+console.log("ok: model shortlist ranking for all 4 retained LLM providers");

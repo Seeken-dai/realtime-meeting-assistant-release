@@ -14,10 +14,9 @@ import {
   MessageSquareText,
   Minimize2,
   Pause,
-  Pin,
-  PinOff,
   Play,
   RefreshCw,
+  Search,
   Send,
   ShieldAlert,
   SlidersHorizontal,
@@ -35,6 +34,8 @@ import {
 import { createDemoData } from "../demo";
 import {
   RESPONSE_TONE_META,
+  type AssistMode,
+  type FloatingDefaultMode,
   type FloatingPreferences,
   type ReferenceHit,
   type ResponseTone,
@@ -42,6 +43,49 @@ import {
   type Suggestion,
   type SuggestionBatch,
 } from "../types";
+
+const ASSIST_MODE_META: Record<
+  AssistMode,
+  {
+    badge: string;
+    actionLabel: string;
+    loadingLabel: string;
+    shortcut: string;
+    title: string;
+  }
+> = {
+  spec: {
+    badge: "核对",
+    actionLabel: "查资料",
+    loadingLabel: "查资料…",
+    shortcut: "Ctrl+Alt+1",
+    title: "查资料：亮出当前话题在文档中的精确原值与规则（全局快捷键 Ctrl+Alt+1）",
+  },
+  reply: {
+    badge: "回应",
+    actionLabel: "怎么回",
+    loadingLabel: "想回应…",
+    shortcut: "Ctrl+Alt+2",
+    title: "怎么回：针对当前讨论给一句直接可用的回应（全局快捷键 Ctrl+Alt+2）",
+  },
+  gap: {
+    badge: "提醒",
+    actionLabel: "找遗漏",
+    loadingLabel: "找遗漏…",
+    shortcut: "Ctrl+Alt+3",
+    title: "找遗漏：指出当前方案的隐含风险、偏差或未对齐边界（全局快捷键 Ctrl+Alt+3）",
+  },
+};
+
+const QUICK_ASSIST_MODES: AssistMode[] = ["spec", "reply", "gap"];
+
+function normalizeAssistMode(raw: unknown): AssistMode | null {
+  const value = String(raw || "").trim().toLowerCase();
+  if (value === "spec" || value === "gap" || value === "reply") {
+    return value;
+  }
+  return null;
+}
 
 export interface FloatingStrategyWindowProps {
   /** Initial silence threshold fallback; on desktop hydrated from loadState(). */
@@ -64,6 +108,11 @@ function normalizeFloatingPrefs(
           : tint === "#e9eef0"
             ? "#e9eef2"
             : tint;
+  const rawDefaultMode = String(raw?.defaultMode || DEFAULT_FLOATING_PREFS.defaultMode || "mini");
+  const defaultMode: FloatingDefaultMode =
+    rawDefaultMode === "standard" || rawDefaultMode === "last" ? rawDefaultMode : "mini";
+  const legacyCollapsedToMini =
+    raw?.collapsed === true && typeof raw?.mini !== "boolean";
   return {
     opacity: Math.min(
       100,
@@ -76,7 +125,9 @@ function normalizeFloatingPrefs(
         : "medium",
     alwaysOnTop: raw?.alwaysOnTop !== false,
     contentProtection: raw?.contentProtection !== false,
-    collapsed: Boolean(raw?.collapsed),
+    defaultMode,
+    mini: typeof raw?.mini === "boolean" ? raw.mini : legacyCollapsedToMini,
+    collapsed: false,
     minimizeMain: raw?.minimizeMain !== false,
     width:
       typeof raw?.width === "number" && Number.isFinite(raw.width)
@@ -116,6 +167,8 @@ export function FloatingStrategyWindow({
   );
   const [selectedBatchIndex, setSelectedBatchIndex] = useState(0);
   const [generating, setGenerating] = useState(false);
+  const [activeAssistMode, setActiveAssistMode] = useState<AssistMode | null>(null);
+  const [quiet, setQuiet] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
@@ -232,10 +285,10 @@ export function FloatingStrategyWindow({
   }, []);
 
   useEffect(() => {
-    if (askOpen && !preferences.collapsed) {
+    if (askOpen && !preferences.mini) {
       window.setTimeout(() => askInputRef.current?.focus(), 20);
     }
-  }, [askOpen, preferences.collapsed]);
+  }, [askOpen, preferences.mini]);
 
   // Outside click / Escape closes appearance popover & stop confirmation.
   useEffect(() => {
@@ -306,8 +359,10 @@ export function FloatingStrategyWindow({
     return bridge.onMeetingEvent((event) => {
       if (event.type === "strategy_reset") {
         setBatches([]);
+        setQuiet(false);
         setSelectedBatchIndex(0);
         setGenerating(false);
+        setActiveAssistMode(null);
         setHasNewPending(false);
         setAsrConnection(null);
         asrChannelErrorsRef.current = {};
@@ -426,11 +481,20 @@ export function FloatingStrategyWindow({
       }
 
       if (event.type === "suggestion_status") {
-        setGenerating(event.status === "generating");
+        const isGen = event.status === "generating";
+        setGenerating(isGen);
+        if (isGen) {
+          setActiveAssistMode(normalizeAssistMode(event.assistMode));
+          setQuiet(false);
+        } else {
+          setActiveAssistMode(null);
+          if (event.status === "quiet") setQuiet(true);
+        }
         return;
       }
 
       if (event.type === "answer_status" && event.status === "generating") {
+        setQuiet(false);
         const id = `answer-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         floatingAnswerStreamIdRef.current = id;
         setGenerating(true);
@@ -555,6 +619,7 @@ export function FloatingStrategyWindow({
         const streamId = String(event.streamId || "");
         const incoming = event.suggestion as Suggestion | undefined;
         if (!streamId || !incoming) return;
+        setQuiet(false);
         const itemIndex = Math.max(0, Number(event.index ?? 0));
         const rawAt = Number(event.at || Date.now());
         const normalizedAt = rawAt < 10_000_000_000 ? rawAt * 1000 : rawAt;
@@ -618,7 +683,9 @@ export function FloatingStrategyWindow({
       }
 
       if (event.type === "suggestions") {
+        setQuiet(false);
         setGenerating(false);
+        setActiveAssistMode(null);
         const streamId = String(event.streamId || "");
         const incoming = (event.suggestions || []) as Suggestion[];
         const rawAt = Number(event.at || Date.now());
@@ -703,15 +770,21 @@ export function FloatingStrategyWindow({
     });
   }, []);
 
-  const handleSuggestNow = useCallback(async () => {
-    if (generating || !window.meetingCopilot?.suggestNow) return;
-    setGenerating(true);
-    try {
-      await window.meetingCopilot.suggestNow();
-    } catch {
-      setGenerating(false);
-    }
-  }, [generating]);
+  const handleSuggestNow = useCallback(
+    async (mode?: AssistMode) => {
+      if (generating || !window.meetingCopilot?.suggestNow) return;
+      setGenerating(true);
+      setActiveAssistMode(mode || null);
+      setQuiet(false);
+      try {
+        await window.meetingCopilot.suggestNow(mode);
+      } catch {
+        setGenerating(false);
+        setActiveAssistMode(null);
+      }
+    },
+    [generating],
+  );
 
   // Fixed pause/resume: preserve manualSuggestionsPausedRef separately from recording pause!
   const handleToggleRecordingPause = useCallback(async () => {
@@ -867,12 +940,153 @@ export function FloatingStrategyWindow({
         ? 1.15
         : 1;
 
+  if (preferences.mini) {
+    // 沉默(quiet)时不清空上一条有效卡片，仅弱化提示，方便随时回看并通过底部胶囊按需拉取。
+    const miniBatch = batches[selectedBatchIndex] || batches[0] || null;
+    const latest = miniBatch?.suggestions[0];
+    const latestMode = normalizeAssistMode(latest?.assistMode);
+    const latestModeMeta = latestMode ? ASSIST_MODE_META[latestMode] : null;
+    const miniCopyKey = `mini-${miniBatch?.id || "cur"}`;
+    const isMiniCopied = copiedKey === miniCopyKey;
+    const status = recordingPaused
+      ? "录音已暂停"
+      : asrConnection
+        ? asrConnection.state === "failed"
+          ? "转写失败"
+          : "转写重连中"
+        : generating
+          ? activeAssistMode
+            ? ASSIST_MODE_META[activeAssistMode].loadingLabel
+            : "生成中…"
+          : suggestionsPaused
+            ? "自动停推"
+            : isHovered
+              ? "已锁定"
+              : quiet && latest
+                ? "静默 · 早先"
+                : "现场提词";
+    const script =
+      latest?.script ||
+      latest?.intent ||
+      (generating
+        ? activeAssistMode
+          ? `正在${ASSIST_MODE_META[activeAssistMode].actionLabel}…`
+          : "正在生成提词…"
+        : "保持静默，有需要点下方胶囊一键拉取");
+    return (
+      <div className="floating-shell">
+        <section
+          className={`floating-strategy-window floating-mini ${isDarkTint ? "dark-tint" : ""} ${
+            quiet && latest && !generating ? "is-quiet" : ""
+          }`.trim()}
+          style={
+            {
+              "--floating-tint": preferences.tint,
+              "--floating-opacity": `${preferences.opacity}%`,
+            } as CSSProperties
+          }
+          onMouseEnter={handleMouseEnter}
+          onMouseLeave={handleMouseLeave}
+        >
+          <header>
+            <span className="channel-dot brass" />
+            {latestModeMeta && (
+              <span className={`floating-mode-badge ${latestMode}`}>
+                {latestModeMeta.badge}
+              </span>
+            )}
+            <strong title={asrConnection?.message}>{status}</strong>
+            {hasNewPending && (
+              <button
+                type="button"
+                className="floating-mini-new-dot"
+                title="有新提醒，点击立即查看"
+                onClick={() => {
+                  setSelectedBatchIndex(0);
+                  setHasNewPending(false);
+                }}
+              >
+                新
+              </button>
+            )}
+            {latest?.script && (
+              <button
+                type="button"
+                className="icon-btn"
+                title={isMiniCopied ? "已复制" : "复制当前提词"}
+                aria-label="复制当前提词"
+                onClick={() => copyScript(latest.script, miniCopyKey)}
+              >
+                {isMiniCopied ? <Check size={13} /> : <Copy size={13} />}
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-btn"
+              title="展开完整悬浮窗"
+              aria-label="展开完整悬浮窗"
+              onClick={() => updatePreferences({ mini: false, collapsed: false })}
+            >
+              <Maximize2 size={14} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              title="关闭悬浮窗"
+              aria-label="关闭悬浮窗"
+              onClick={() => void window.meetingCopilot?.closeFloatingStrategy()}
+            >
+              <X size={14} />
+            </button>
+          </header>
+          <div className="floating-mini-body" key={miniBatch?.id || "empty"}>
+            {latest?.intent && latest.intent !== latest.script && (
+              <div className="floating-mini-intent" title={latest.intent}>
+                {latest.intent}
+              </div>
+            )}
+            <div
+              className="floating-mini-script"
+              title={script}
+              style={{ fontSize: 13.5 * fontSizeScale }}
+            >
+              {script}
+            </div>
+          </div>
+          <footer className="floating-mini-actions" aria-label="一键意图胶囊">
+            {QUICK_ASSIST_MODES.map((mode) => {
+              const meta = ASSIST_MODE_META[mode];
+              const isBusy = generating && activeAssistMode === mode;
+              const Icon =
+                mode === "spec"
+                  ? Search
+                  : mode === "gap"
+                    ? ShieldAlert
+                    : MessageSquareText;
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  className={`floating-intent-pill ${mode} ${isBusy ? "busy" : ""}`.trim()}
+                  disabled={generating || !isDesktop}
+                  title={meta.title}
+                  onClick={() => void handleSuggestNow(mode)}
+                >
+                  {isBusy ? <Loader2 size={11} className="spin" /> : <Icon size={11} />}
+                  <span>{isBusy ? meta.loadingLabel : meta.actionLabel}</span>
+                </button>
+              );
+            })}
+          </footer>
+        </section>
+      </div>
+    );
+  }
+
   return (
     <div className="floating-shell">
       <div
-        className={`floating-strategy-window ${isDarkTint ? "dark-tint" : ""} ${
-          preferences.collapsed ? "is-collapsed" : ""
-        }`.trim()}
+        className={`floating-strategy-window ${isDarkTint ? "dark-tint" : ""}`.trim()}
         style={
           {
             "--floating-tint": preferences.tint,
@@ -888,7 +1102,7 @@ export function FloatingStrategyWindow({
             <span className="channel-dot brass" />
             <strong className="floating-header-title">现场提词</strong>
 
-            {!preferences.collapsed && batches.length > 1 && (
+            {batches.length > 1 && (
               <div className="floating-batch-nav">
                 <button
                   type="button"
@@ -924,247 +1138,155 @@ export function FloatingStrategyWindow({
               </div>
             )}
 
-            {generating && (
+            {generating ? (
               <span
                 className="floating-status-pill generating"
                 title="正在生成最新建议…"
               >
                 <Loader2 size={11} className="spin" />
-                {!preferences.collapsed && <span>生成中</span>}
+                <span>生成中</span>
               </span>
-            )}
-
-            {recordingPaused ? (
+            ) : recordingPaused ? (
               <span
                 className="floating-status-pill paused"
                 title="录音已暂停"
               >
                 <Pause size={10} /> 录停
               </span>
+            ) : suggestionsPaused ? (
+              <span
+                className="floating-status-pill paused"
+                title="自动建议已暂停（仍可按需点上方胶囊拉取）"
+              >
+                <MessageSquareOff size={10} /> 停推
+              </span>
             ) : (
-              suggestionsPaused && (
+              isHovered && (
                 <span
-                  className="floating-status-pill paused"
-                  title="自动建议已暂停"
+                  className="floating-status-pill frozen"
+                  title="鼠标悬停时锁定当前阅读内容，移开后自动刷新"
                 >
-                  <MessageSquareOff size={10} /> 停推
+                  <Lock size={10} /> 锁定
                 </span>
               )
-            )}
-
-            {!preferences.collapsed && isHovered && !confirmingStop && (
-              <span
-                className="floating-status-pill frozen"
-                title="鼠标悬停时锁定当前阅读内容，移开后自动刷新"
-              >
-                <Lock size={10} /> 锁定
-              </span>
-            )}
-
-            {preferences.collapsed && activeSuggestions.length > 0 && (
-              <span className="floating-collapsed-summary">
-                {activeSuggestions[0]?.intent || activeSuggestions[0]?.script}
-              </span>
             )}
           </div>
 
           <div className="floating-window-controls">
-            {confirmingStop ? (
-              <>
-                <button
-                  type="button"
-                  className="button danger-solid xs"
-                  style={{ height: 22, padding: "0 7px" }}
-                  onClick={() => void handleConfirmedStopMeeting()}
-                >
-                  确认结束?
-                </button>
-                <button
-                  type="button"
-                  className="icon-btn"
-                  aria-label="取消结束会议"
-                  title="取消"
-                  onClick={() => setConfirmingStop(false)}
-                >
-                  <X size={13} />
-                </button>
-              </>
-            ) : (
-              <>
-                {!preferences.collapsed && (
-                  <select
-                    className="floating-tone-select"
-                    value={responseTone}
-                    aria-label="悬浮窗切换应答风格"
-                    title="快速切换下一轮建议的应答风格"
-                    onChange={(event) =>
-                      void handleChangeTone(event.target.value as ResponseTone)
-                    }
-                  >
-                    {(
-                      ["direct", "business", "challenger", "collaborative"] as Array<ResponseTone>
-                    ).map((toneKey) => (
-                      <option key={toneKey} value={toneKey}>
-                        {RESPONSE_TONE_META[toneKey].short}
-                      </option>
-                    ))}
-                  </select>
-                )}
+            <button
+              type="button"
+              className={`icon-btn ${askOpen ? "active" : ""}`}
+              aria-label="向助手快速提问"
+              title="快速提问（Ctrl+K，免切主窗口查资料）"
+              disabled={generating || !isDesktop}
+              onClick={() => setAskOpen((open) => !open)}
+            >
+              <MessageSquarePlus size={13} />
+            </button>
 
-                {!preferences.collapsed && (
-                  <button
-                    type="button"
-                    className={`icon-btn ${askOpen ? "active" : ""}`}
-                    aria-label="向助手快速提问"
-                    title="快速提问（Ctrl+K，免切主窗口查资料）"
-                    disabled={generating || !isDesktop}
-                    onClick={() => setAskOpen((open) => !open)}
-                  >
-                    <MessageSquarePlus size={13} />
-                  </button>
-                )}
+            <button
+              type="button"
+              className={`icon-btn ${recordingPaused ? "active" : ""}`}
+              aria-label={recordingPaused ? "恢复会议录制" : "暂停会议录制"}
+              title={recordingPaused ? "恢复会议录制" : "暂停会议录制"}
+              onClick={() => void handleToggleRecordingPause()}
+            >
+              {recordingPaused ? <Play size={13} /> : <Pause size={13} />}
+            </button>
 
-                <button
-                  type="button"
-                  className="icon-btn"
-                  aria-label="立即生成建议"
-                  title={generating ? "正在生成中…" : "立即刷新一轮建议"}
-                  disabled={generating}
-                  onClick={() => void handleSuggestNow()}
-                >
-                  {generating ? (
-                    <Loader2 size={13} className="spin" />
-                  ) : (
-                    <RefreshCw size={13} />
-                  )}
-                </button>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="返回主窗口"
+              title="返回主窗口"
+              onClick={handleRestoreMainWindow}
+            >
+              <AppWindow size={13} />
+            </button>
 
-                <button
-                  type="button"
-                  className={`icon-btn ${recordingPaused ? "active" : ""}`}
-                  aria-label={recordingPaused ? "恢复会议录制" : "暂停会议录制"}
-                  title={recordingPaused ? "恢复会议录制" : "暂停会议录制"}
-                  onClick={() => void handleToggleRecordingPause()}
-                >
-                  {recordingPaused ? <Play size={13} /> : <Pause size={13} />}
-                </button>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="切换为迷你悬浮窗"
+              title="切为迷你模式（保留最新提词与一键胶囊）"
+              onClick={() => {
+                setAppearanceOpen(false);
+                setConfirmingStop(false);
+                handleMouseLeave();
+                updatePreferences({ mini: true, collapsed: false });
+              }}
+            >
+              <Minimize2 size={13} />
+            </button>
 
-                <button
-                  type="button"
-                  className={`icon-btn ${suggestionsPaused ? "active" : ""}`}
-                  aria-label={
-                    suggestionsPaused ? "恢复自动建议" : "暂停自动建议"
-                  }
-                  title={
-                    suggestionsPaused
-                      ? "自动建议已暂停，点击恢复"
-                      : "暂停自动建议（保持录音）"
-                  }
-                  disabled={recordingPaused}
-                  onClick={() => void handleToggleSuggestionsPause()}
-                >
-                  {suggestionsPaused ? (
-                    <MessageSquareOff size={13} />
-                  ) : (
-                    <MessageSquareText size={13} />
-                  )}
-                </button>
+            <button
+              ref={appearanceButtonRef}
+              type="button"
+              className={`icon-btn ${appearanceOpen ? "active" : ""}`}
+              aria-label="悬浮窗设置与会议控制"
+              title="风格、外观、默认形态与会议控制"
+              onClick={() => {
+                setConfirmingStop(false);
+                setAppearanceOpen((value) => !value);
+              }}
+            >
+              <SlidersHorizontal size={13} />
+            </button>
 
-                <span
-                  className="floating-controls-divider"
-                  aria-hidden="true"
-                />
-
-                <button
-                  type="button"
-                  className="icon-btn floating-stop-btn"
-                  aria-label="结束会议"
-                  title="结束当前会议（需二次确认）"
-                  onClick={() => setConfirmingStop(true)}
-                >
-                  <CircleStop size={13} />
-                </button>
-
-                <span
-                  className="floating-controls-divider"
-                  aria-hidden="true"
-                />
-
-                <button
-                  type="button"
-                  className="icon-btn"
-                  aria-label="返回主窗口"
-                  title="返回主窗口"
-                  onClick={handleRestoreMainWindow}
-                >
-                  <AppWindow size={13} />
-                </button>
-
-                <button
-                  type="button"
-                  className="icon-btn"
-                  aria-label={
-                    preferences.collapsed ? "展开悬浮窗" : "收起为胶囊条"
-                  }
-                  title={preferences.collapsed ? "展开悬浮窗" : "收起为胶囊条"}
-                  onClick={() =>
-                    updatePreferences({ collapsed: !preferences.collapsed })
-                  }
-                >
-                  {preferences.collapsed ? (
-                    <Maximize2 size={13} />
-                  ) : (
-                    <Minimize2 size={13} />
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  className={`icon-btn ${preferences.alwaysOnTop ? "active" : ""}`}
-                  aria-label={preferences.alwaysOnTop ? "取消置顶" : "保持置顶"}
-                  title={preferences.alwaysOnTop ? "已置顶，点击取消" : "置顶显示"}
-                  onClick={() =>
-                    updatePreferences({
-                      alwaysOnTop: !preferences.alwaysOnTop,
-                    })
-                  }
-                >
-                  {preferences.alwaysOnTop ? (
-                    <Pin size={13} />
-                  ) : (
-                    <PinOff size={13} />
-                  )}
-                </button>
-
-                <button
-                  ref={appearanceButtonRef}
-                  type="button"
-                  className={`icon-btn ${appearanceOpen ? "active" : ""}`}
-                  aria-label="悬浮窗外观与行为"
-                  title="背景、字号、透明度与防投屏设置"
-                  onClick={() => setAppearanceOpen((value) => !value)}
-                >
-                  <SlidersHorizontal size={13} />
-                </button>
-
-                <button
-                  type="button"
-                  className="icon-btn"
-                  aria-label="关闭悬浮窗"
-                  title="关闭悬浮窗"
-                  onClick={() =>
-                    void window.meetingCopilot?.closeFloatingStrategy()
-                  }
-                >
-                  <X size={14} />
-                </button>
-              </>
-            )}
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="关闭悬浮窗"
+              title="关闭悬浮窗"
+              onClick={() =>
+                void window.meetingCopilot?.closeFloatingStrategy()
+              }
+            >
+              <X size={14} />
+            </button>
           </div>
         </header>
 
-        {appearanceOpen && !preferences.collapsed && (
+        {appearanceOpen && (
           <div ref={appearancePanelRef} className="floating-appearance-panel">
+            <div className="floating-appearance-row">
+              <span>应答风格</span>
+              <select
+                className="floating-appearance-select"
+                value={responseTone}
+                aria-label="悬浮窗切换应答风格"
+                onChange={(event) =>
+                  void handleChangeTone(event.target.value as ResponseTone)
+                }
+              >
+                {(
+                  ["direct", "business", "challenger", "collaborative"] as Array<ResponseTone>
+                ).map((toneKey) => (
+                  <option key={toneKey} value={toneKey}>
+                    {RESPONSE_TONE_META[toneKey].short}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="floating-appearance-row">
+              <span>默认形态</span>
+              <select
+                className="floating-appearance-select"
+                value={preferences.defaultMode || "mini"}
+                aria-label="悬浮窗默认打开形态"
+                onChange={(event) =>
+                  updatePreferences({
+                    defaultMode: event.target.value as FloatingDefaultMode,
+                  })
+                }
+              >
+                <option value="mini">迷你模式（推荐）</option>
+                <option value="standard">标准模式</option>
+                <option value="last">记住上次形态</option>
+              </select>
+            </div>
+
             <div className="floating-appearance-row">
               <span>背景</span>
               <div className="floating-tints">
@@ -1225,6 +1347,16 @@ export function FloatingStrategyWindow({
               <label className="floating-toggle-label">
                 <input
                   type="checkbox"
+                  checked={suggestionsPaused}
+                  disabled={recordingPaused}
+                  onChange={() => void handleToggleSuggestionsPause()}
+                />
+                <span>暂停自动推送（仅按需胶囊拉取）</span>
+              </label>
+
+              <label className="floating-toggle-label">
+                <input
+                  type="checkbox"
                   checked={preferences.alwaysOnTop}
                   onChange={(event) =>
                     updatePreferences({ alwaysOnTop: event.target.checked })
@@ -1260,10 +1392,40 @@ export function FloatingStrategyWindow({
                 <span>打开悬浮窗时收起主窗口（关闭时还原）</span>
               </label>
             </div>
+
+            <div className="floating-appearance-footer">
+              {confirmingStop ? (
+                <div className="floating-stop-confirm-row">
+                  <button
+                    type="button"
+                    className="floating-danger-btn solid"
+                    onClick={() => void handleConfirmedStopMeeting()}
+                  >
+                    确认结束本次会议
+                  </button>
+                  <button
+                    type="button"
+                    className="floating-cancel-btn"
+                    onClick={() => setConfirmingStop(false)}
+                  >
+                    取消
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="floating-danger-btn"
+                  onClick={() => setConfirmingStop(true)}
+                >
+                  <CircleStop size={12} />
+                  <span>结束本次会议</span>
+                </button>
+              )}
+            </div>
           </div>
         )}
 
-        {asrConnection && !preferences.collapsed && (
+        {asrConnection && (
           <div
             className={`floating-asr-banner ${
               asrConnection.state === "failed" ? "failed" : ""
@@ -1282,7 +1444,7 @@ export function FloatingStrategyWindow({
           </div>
         )}
 
-        {hasNewPending && !preferences.collapsed && (
+        {hasNewPending && (
           <div
             className="floating-new-badge-bar"
             role="button"
@@ -1305,7 +1467,7 @@ export function FloatingStrategyWindow({
           </div>
         )}
 
-        {askOpen && !preferences.collapsed && (
+        {askOpen && (
           <div className="floating-mini-ask">
             <input
               ref={askInputRef}
@@ -1337,8 +1499,36 @@ export function FloatingStrategyWindow({
           </div>
         )}
 
-        {!preferences.collapsed && (
-          <main className="floating-strategy-body">
+        <div className="floating-quick-pills" aria-label="一键按需提词">
+          {QUICK_ASSIST_MODES.map((mode) => {
+            const meta = ASSIST_MODE_META[mode];
+            const isBusy = generating && activeAssistMode === mode;
+            const Icon =
+              mode === "spec"
+                ? Search
+                : mode === "gap"
+                  ? ShieldAlert
+                  : MessageSquareText;
+            return (
+              <button
+                key={mode}
+                type="button"
+                className={`floating-intent-pill ${mode} ${isBusy ? "busy" : ""}`.trim()}
+                disabled={generating || !isDesktop}
+                title={meta.title}
+                onClick={() => void handleSuggestNow(mode)}
+              >
+                {isBusy ? <Loader2 size={11} className="spin" /> : <Icon size={11} />}
+                <span>{isBusy ? meta.loadingLabel : meta.actionLabel}</span>
+              </button>
+            );
+          })}
+          <span className="floating-quick-hint" title="全局快捷键，无需切换焦点即可触发">
+            Ctrl+Alt+1~3
+          </span>
+        </div>
+
+        <main className="floating-strategy-body">
             {activeBatch?.triggerExcerpt && !isAskAnswerBatch(activeBatch) && (
               <div
                 className="floating-trigger-anchor"
@@ -1407,15 +1597,17 @@ export function FloatingStrategyWindow({
               ) : (
                 <div className="floating-empty">
                   <MessageSquareText size={18} />
-                  <strong>等待对方说完</strong>
+                  <strong>等待高价值提示</strong>
                   <span>
-                    对方停顿约 {silenceSeconds} 秒后自动给出提词，也可点右上角刷新按钮立刻生成。
+                    对方停顿约 {silenceSeconds} 秒后自动给出提词，也可点上方「查资料 / 怎么回 / 找遗漏」或按 Ctrl+Alt+1~3 立刻拉取。
                   </span>
                 </div>
               )
             ) : (
               activeSuggestions.map((suggestion, index) => {
                 const level = suggestionLevelOf(suggestion);
+                const cardMode = normalizeAssistMode(suggestion.assistMode);
+                const cardModeMeta = cardMode ? ASSIST_MODE_META[cardMode] : null;
                 const batchId = activeBatch?.id || "cur";
                 const cardKey = `${batchId}-${suggestion.intent}-${index}`;
                 const rewriteKey = `${batchId}:${index}`;
@@ -1443,6 +1635,11 @@ export function FloatingStrategyWindow({
                         <span className={`floating-order-tag ${index === 0 ? "primary" : ""}`}>
                           {isQaCard ? "问答" : String(index + 1).padStart(2, "0")}
                         </span>
+                        {cardModeMeta && !isQaCard && (
+                          <span className={`floating-mode-badge ${cardMode}`}>
+                            {cardModeMeta.badge}
+                          </span>
+                        )}
                         {suggestion.intent && (
                           <span className="floating-intent-inline">
                             {suggestion.intent}
@@ -1608,7 +1805,6 @@ export function FloatingStrategyWindow({
               })
             )}
           </main>
-        )}
       </div>
     </div>
   );

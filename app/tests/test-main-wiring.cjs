@@ -76,6 +76,9 @@ assert.match(mainSource, /"tone_changed"/);
 assert.match(mainSource, /"suggestion_adopted"/);
 assert.match(mainSource, /"suggestion_rewritten"/);
 assert.match(mainSource, /command:\s*"update_notes"/);
+assert.match(mainSource, /registerFloatingShortcuts/);
+assert.match(mainSource, /unregisterFloatingShortcuts/);
+assert.match(mainSource, /CommandOrControl\+Alt\+1/);
 assert.doesNotMatch(
   mainSource,
   /spawn\(pythonPath,[\s\S]{0,220}env:\s*\{\s*\.\.\.process\.env/,

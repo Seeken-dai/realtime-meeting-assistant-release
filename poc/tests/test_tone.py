@@ -39,11 +39,29 @@ def test_suggestion_system_prompt_direct():
         count=3,
     )
     assert "直率务实（产研内推）" in prompt
-    assert "严禁一切公关辞令" in prompt
-    assert "禁止输出“您方便详细说说”" in prompt
+    assert "短句" in prompt and "不客套" in prompt
+    assert "【我的角色】" not in prompt
     assert "【本场会议场景：需求评审】" in prompt
     assert "铁律一：区分【事实】与【策略】，前者绝不编造" in prompt
     print("[PASS] test_suggestion_system_prompt_direct")
+
+
+def test_personal_role_scope():
+    from suggest import USER_ROLES
+    for scene in ("general", "sales", "requirements"):
+        default = build_suggestion_system_prompt(scene=scene)
+        assert "【我的角色】" not in default
+        for missing in ("general", "", "invalid"):
+            assert build_suggestion_system_prompt(scene=scene, user_role=missing) == default
+        for role, description in USER_ROLES.items():
+            for tone in TONE_CONFIGS:
+                prompt = build_suggestion_system_prompt(
+                    scene=scene, user_role=role, tone=tone, stream_jsonl=True
+                )
+                assert "【我的角色】" + description in prompt
+                assert "request_id" not in prompt
+            assert description in build_answer_system_prompt(user_role=role)
+    assert "【我的角色】" not in build_answer_system_prompt()
 
 
 def test_suggestion_system_prompt_business():
@@ -55,7 +73,7 @@ def test_suggestion_system_prompt_business():
         count=3,
     )
     assert "商务稳健（对外客户）" in prompt
-    assert "得体专业、温和客气、严谨稳健" in prompt
+    assert "礼貌自然" in prompt and "不随便答应工期或免费" in prompt
     assert "【本场会议场景：售前沟通】" in prompt
     print("[PASS] test_suggestion_system_prompt_business")
 

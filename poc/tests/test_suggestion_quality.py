@@ -1,7 +1,14 @@
 """话术长度控制与质量评分的无网络回归测试。"""
 
 from types import SimpleNamespace
-from knowledge_base import LocalRetriever, _extract_domain_terms_from_chunks
+from knowledge_base import (
+    KnowledgeBase,
+    LocalRetriever,
+    _extract_domain_terms_from_chunks,
+    _split_markdown,
+    expand_synonym_terms,
+    parse_glossary_aliases,
+)
 from suggest import (
     SUGGESTION_SCRIPT_MAX_CHARS,
     SuggestionEngine,
@@ -10,14 +17,84 @@ from suggest import (
     _build_retrieval_query,
     _compact_script,
     _format_memory_sections,
+    _focus_window,
+    _suggestion_priority,
     _norm_ref,
     _postprocess_suggestions,
     SAFE_CLARIFY_SCRIPT,
     _validate,
+    resolve_full_doc_char_limit,
     safe_clarify_script,
     validate_answer,
 )
 from suggestion_benchmark import CASES, evaluate_result, summarize
+
+
+def test_focus_prefers_new_speech_and_keeps_short_followup_context():
+    old = {"speaker": "对方", "text": "之前的问题是导入时要不要忽略已经存在的数据。", "at": 10}
+    new = {"speaker": "我", "text": "咱们换个话题，下一步要把这个月的版本发布范围和验收时间跟项目经理重新对齐一下。", "at": 20}
+    history = [{"lastAt": 10}]
+    assert _focus_window([old, new], history) == [new]
+    fragment = {"speaker": "我", "text": "这个呢？"}
+    assert _focus_window([old, fragment], history) == [old, fragment]
+    assert _focus_window([], []) == []
+    assert len(_focus_window([dict(new, text="长" * 400)], [])[0]["text"]) == 180
+    assert "发布范围" in _build_retrieval_query([old, new], latest=True)[0]
+
+
+def test_stream_defers_repeated_and_off_topic_cards():
+    import json
+    engine = SuggestionEngine(kb=None, api_key="dummy", user_role="product")
+    old = "我们先核对一下导入数据时是否忽略空值，再来确定是否允许覆盖。"
+    current = "发布计划得先对齐验收范围，咱们要把哪些需求放到下一期？"
+    history = [{"scripts": [old]}]
+    dialog = [{"speaker": "对方", "text": "咱们现在该怎么确定发布计划和验收范围？"}]
+    cards = [dict(intent="沟通建议", script=s, type="advisory", references=[], evidence=[])
+             for s in (old, "请先找负责人确认预算，讨论客户报价。", current)]
+    def stream(system, user, send):
+        for card in cards:
+            send(json.dumps(card, ensure_ascii=False) + "\n")
+        return ""
+    engine._call_suggestion_stream = stream
+    seen = []
+    result = engine.suggest(dialog, recent_feedback=history,
+                            on_suggestion=lambda i, item, *_: seen.append(item["script"]))
+    assert seen[0] == current
+    assert seen == [item["script"] for item in result["suggestions"]]
+    assert seen[-1] == old
+    followup = [{"text": "请再说一下刚才说的导入数据时是否忽略空值。"}]
+    assert _suggestion_priority(followup, history)(cards[0]) == 0
+
+
+def test_automatic_gate_handles_split_decisions_without_empty_cards():
+    engine = SuggestionEngine(kb=None, api_key="dummy", user_role="product")
+    ctx = [{"speaker": "我", "text": "这个问题已经说清楚了。"}]
+    card = '{"intent":"核对时间","script":"咱们先确认验收时间，再定发布计划。","type":"advisory"}'
+    def simulate(action):
+        def stream(system, user, send):
+            assert "无需接话就 skip" in user
+            header = '{"topic":"验收","act":"陈述","action":"' + action + '"}'
+            send(header[:-3])
+            send(header[-3:] + "\n" + card)
+            return header + "\n" + card
+        engine._call_suggestion_stream = stream
+    seen = []
+    simulate("skip")
+    result = engine.suggest(ctx, automatic=True, on_suggestion=lambda *args: seen.append(args))
+    assert result["skipped"] and not result["suggestions"] and not seen
+    simulate("reply")
+    result = engine.suggest(ctx, automatic=True, on_suggestion=lambda *args: seen.append(args))
+    assert len(result["suggestions"]) == len(seen) == 1
+    assert seen[0][0] == 0 and result["decision"]["topic"] == "验收"
+    engine._call_suggestion = lambda *_: '{"action":"skip","act":"已解决","topic":"验收"}'
+    assert engine.suggest(ctx, automatic=True)["skipped"]
+    engine._call_suggestion = lambda *_: "invalid"
+    assert engine.suggest(ctx, automatic=True).get("error")
+    def manual(system, user):
+        assert "skip" not in system and "skip" not in user
+        return card
+    engine._call_suggestion = manual
+    assert len(engine.suggest(ctx)["suggestions"]) == 1
 
 
 def test_compact_script():
@@ -684,7 +761,379 @@ def test_memory_sections_and_rewrite_guardrails():
     assert "区块链" not in blocked["script"]
 
 
+def test_synonym_aliases_and_compact_full_context():
+    """测试空壳切片过滤、同义词与词库别名扩展、紧凑全文前缀与目录树。"""
+    md = (
+        "# 产品方案\n\n"
+        "## 1. 空章节\n\n---\n\n"
+        "### 1.1 部署形态\n支持标准私有化部署，可安装到客户自有内网服务器。\n\n"
+        "### 1.2 异常规则\n文件内重复键属于预览警告，用户确认后可继续导入。\n"
+    )
+    chunks = _split_markdown(md, "产品方案.md")
+    # 空章节 + 分割线应被过滤
+    assert len(chunks) == 2
+    assert all("空章节" not in c["text"] for c in chunks)
+
+    # 内置同义词 + 词库别名扩展
+    flat, groups = parse_glossary_aliases(["角色线", "私有化部署=本地机房,内网独立装"])
+    assert "本地机房" in flat and "内网独立装" in flat
+    assert any("私有化部署" in g and "本地机房" in g for g in groups)
+    expanded = expand_synonym_terms("客户想装到自己机房", glossary_terms=["私有化部署=本地机房"])
+    assert "私有化部署" in expanded
+
+    retriever = LocalRetriever(chunks)
+    hits = retriever.search("客户问能不能装到自己机房", top_k=2)
+    assert hits and "私有化部署" in hits[0]["text"]
+
+    # 紧凑全文与目录树
+    kb = KnowledgeBase(doc_paths=[], verbose=False)
+    kb.chunks = [dict(c, chunkId=f"S{i}") for i, c in enumerate(chunks, 1)]
+    kb.total_content_chars = sum(len(c["text"]) for c in kb.chunks)
+    kb._local = retriever
+    full_txt = kb.format_full_context()
+    assert "=== 文档：《产品方案.md》 ===" in full_txt
+    assert "[S1]" in full_txt and "[S2]" in full_txt
+    outline = kb.format_outline(max_chars=500)
+    assert "《产品方案.md》" in outline and "[S1]" in outline
+
+
+def test_adaptive_full_prefix_and_outline_fallback():
+    """测试按文档规模自动切 full_prefix / outline_bm25，并验证静态前缀缓存与证据校验。"""
+    assert resolve_full_doc_char_limit("aliyun", "qwen-flash") == 35000
+    assert resolve_full_doc_char_limit("xfyun", "spark-x") == 12000
+
+    chunks = [
+        {
+            "chunkId": "S1",
+            "source": "导入PRD.md",
+            "heading": "导入PRD > 1. 概述",
+            "text": "本模块支持通用 Excel 数据导入前检查。",
+        },
+        {
+            "chunkId": "S2",
+            "source": "导入PRD.md",
+            "heading": "导入PRD > 7.3 预览警告",
+            "text": "文件内重复键属于预览警告，不属于失败行，用户明确确认后可继续导入。",
+        },
+    ]
+    kb = KnowledgeBase(doc_paths=[], verbose=False)
+    kb.chunks = chunks
+    kb.total_content_chars = sum(len(c["text"]) for c in chunks)
+    kb._local = LocalRetriever(chunks)
+    kb.domain_terms = _extract_domain_terms_from_chunks(chunks)
+
+    eng = SuggestionEngine(
+        kb=kb, provider="aliyun", model="qwen-flash", api_key="dummy", tone="direct"
+    )
+    captured = []
+
+    def _fake_call(system, user):
+        captured.append((system, user))
+        return (
+            '{"suggestions":[{"intent":"说明重复键规则","script":"文件内重复键算预览警告，用户确认后能继续导。",'
+            '"category":"方案","type":"grounded","references":["导入PRD.md"],'
+            '"evidence":[{"source":"导入PRD.md","quote":"文件内重复键属于预览警告，不属于失败行，用户明确确认后可继续导入。"}]}]}'
+        )
+
+    eng._call_suggestion = _fake_call
+    res1 = eng.suggest([{"speaker": "对方", "text": "Excel里两条主键撞车会直接拦死吗？"}], count=1)
+    assert res1["contextMode"] == "full_prefix"
+    assert res1["suggestions"][0]["type"] == "grounded"
+    assert res1["suggestions"][0]["references"] == ["导入PRD.md"]
+    assert captured[0][0].startswith("【本场完整参考文档")
+
+    # 切应答风格后，system 最前面的完整文档前缀仍必须字节级一致（保护 Prompt Cache）
+    eng.set_tone("gentle")
+    eng.suggest([{"speaker": "对方", "text": "再确认下重复键能继续导吗？"}], count=1)
+    doc_prefix_1 = captured[0][0].split("\n\n---\n\n", 1)[0]
+    doc_prefix_2 = captured[1][0].split("\n\n---\n\n", 1)[0]
+    assert doc_prefix_1 == doc_prefix_2
+
+    # 超出阈值时自动切回 outline_bm25 模式
+    kb.total_content_chars = 60000
+    eng._kb_prefix_cache = None
+    res_big = eng.suggest([{"speaker": "对方", "text": "主键撞车怎么处理？"}], count=1)
+    assert res_big["contextMode"] == "outline_bm25"
+    assert captured[-1][0].startswith("【本场参考文档章节目录")
+
+    # 手动提问也走 full_prefix + 真实依据校验
+    kb.total_content_chars = sum(len(c["text"]) for c in chunks)
+    eng._kb_prefix_cache = None
+    eng._call = lambda _s, _u: "文件内重复键属于预览警告，确认后可继续导入。依据：导入PRD.md"
+    ans = eng.answer("主键撞车能继续吗？", [])
+    assert ans["contextMode"] == "full_prefix"
+    assert ans["grounded"] is True
+    assert ans["references"] == ["导入PRD.md"]
+
+    # 流式解析应容忍摘录多行原文时的未转义换行/制表符控制字符
+    p = SuggestionStreamParser(max_items=2)
+    raw_with_ctrl = (
+        '{"intent":"说明未分类","script":"没挂目录就显示未分类。",'
+        '"type":"grounded","references":["交接.md"],'
+        '"evidence":[{"source":"交接.md","quote":"未关联分类时\n统一展示为未分类"}]}\n'
+    )
+    emitted = p.feed(raw_with_ctrl)
+    assert len(emitted) == 1
+    assert emitted[0]["intent"] == "说明未分类"
+
+    # Markdown 表格竖线与多行块最佳句恢复测试（防真实 PRD 表格/要点被误降级）
+    table_chunk = {
+        "source": "密级方案.docx",
+        "text": (
+            "1. 展示：附件控件正确展示密级；\n"
+            "2. 安全：下载 / 预览 / 打印等一切可获取附件内容的入口，均须通过人员密级校验，防直链转发越权；\n"
+            "| 文件内重复键 | 按已选条件字段识别，提示可能重复写入或覆盖 |"
+        ),
+    }
+    validated = _validate(
+        [
+            {
+                "intent": "说明直链防护",
+                "script": "所有下载预览打印入口都会做人员密级校验，能防直链转发越权。",
+                "type": "grounded",
+                "references": ["密级方案.docx"],
+                "evidence": [],
+            },
+            {
+                "intent": "说明表格条目",
+                "script": "文件内重复键按已选条件字段识别，提示可能重复写入或覆盖。",
+                "type": "grounded",
+                "references": ["密级方案.docx"],
+                "evidence": [
+                    {
+                        "source": "密级方案.docx",
+                        "quote": "文件内重复键按已选条件字段识别，提示可能重复写入或覆盖",
+                    }
+                ],
+            },
+        ],
+        [table_chunk],
+    )
+    assert validated[0]["type"] == "grounded"
+    assert "防直链转发越权" in validated[0]["evidence"][0]["quote"]
+    assert validated[1]["type"] == "grounded"
+    assert not validated[1].get("_downgraded")
+
+    # 实时关闭思考参数适配与 400 自动回退测试
+    assert eng._realtime_extra_body() == {"enable_thinking": False}
+    volc_eng = SuggestionEngine(
+        kb=None,
+        provider="custom",
+        base_url="https://ark.cn-beijing.volces.com/api/v3",
+        model="doubao-seed-2.0-lite",
+        api_key="dummy",
+    )
+    assert volc_eng._realtime_extra_body() == {"thinking": {"type": "disabled"}}
+    zhipu_eng = SuggestionEngine(
+        kb=None,
+        provider="custom",
+        base_url="https://open.bigmodel.cn/api/paas/v4",
+        model="glm-5.3-flash",
+        api_key="dummy",
+    )
+    assert zhipu_eng._realtime_extra_body() == {"thinking": {"type": "disabled"}}
+
+    # 模拟网关报 400 不认 extra_body → 自动去掉 extra_body 重试并记住禁用
+    calls = []
+
+    class _Fake400(Exception):
+        status_code = 400
+
+    class _FakeCompletions:
+        def create(self, **kw):
+            calls.append(dict(kw))
+            if "extra_body" in kw:
+                raise _Fake400("unknown parameter: enable_thinking")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))]
+            )
+
+    eng._client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    assert eng._call_once("sys", "usr") == "ok"
+    assert len(calls) == 2 and "extra_body" in calls[0] and "extra_body" not in calls[1]
+    assert eng._disable_thinking_extra is True
+    assert eng._realtime_extra_body() is None
+
+
+def test_decoupled_gate_modes_topic_shift_and_requirements_guardrail():
+    """验证两段式无文档前置门控（skip/spec/gap/reply）、话题切换屏蔽旧摘要、无文档模式与内部评审护栏。"""
+    import json
+
+    kb = KnowledgeBase(doc_paths=[], verbose=False)
+    kb.chunks = [
+        {
+            "chunkId": "S1",
+            "source": "业务多语言导出.md",
+            "heading": "业务多语言导出 > 权限配置",
+            "text": "权限名称为「多语言服务_业务多语言导出」，仅在租户侧提供入口，不单独校验下级业务模块权限。",
+        }
+    ]
+    kb.total_content_chars = sum(len(c["text"]) for c in kb.chunks)
+    kb._local = LocalRetriever(kb.chunks)
+
+    eng = SuggestionEngine(
+        kb=kb,
+        provider="gemini",
+        model="gemini-3.5-flash-lite",
+        api_key="dummy",
+        scene="requirements",
+        tone="direct",
+        user_role="product",
+    )
+
+    dialog = [
+        {"speaker": "我", "text": "权限名好像叫业务数据多语言导出吧。"},
+        {"speaker": "对方", "text": "对，你帮我核对一下准确名字。"},
+    ]
+
+    # 1) Gate returns skip -> Stage 2 MUST NOT be invoked
+    stage2_called = []
+    eng._call_once = lambda s, u, **kw: (
+        '{"topic":"操作指令","act":"收尾","mode":"skip","need_doc":false,"topic_shifted":false,"focus":""}'
+    )
+    eng._call_suggestion_stream = lambda s, u, cb: stage2_called.append((s, u)) or ""
+    skipped = eng.suggest(
+        dialog,
+        automatic=True,
+        on_suggestion=lambda *a: None,
+        running_brief="旧摘要：多语言导出权限",
+    )
+    assert skipped["skipped"] is True
+    assert skipped["contextMode"] == "gate_skip"
+    assert not stage2_called, "gate skip must not invoke Stage 2"
+
+    # 2) Gate returns gap + topic_shifted + need_doc=False -> drops stale brief AND omits static PRD dump
+    captured = {}
+
+    def _mock_stream(system, user, send):
+        captured["system"] = system
+        captured["user"] = user
+        card = {
+            "intent": "提醒·确认发版窗口",
+            "script": "两周刚好撞上29号年会，咱们先敲定提测和封版截止日。",
+            "category": "责任人与待确认项",
+            "type": "advisory",
+            "references": [],
+            "evidence": [],
+        }
+        send(json.dumps(card, ensure_ascii=False) + "\n")
+        return ""
+
+    eng._call_once = lambda s, u, **kw: (
+        '{"topic":"发版窗口","act":"风险","mode":"gap","need_doc":false,"topic_shifted":true,"focus":"核对两周排期与年会封版冲突"}'
+    )
+    eng._call_suggestion_stream = _mock_stream
+    res = eng.suggest(
+        [{"speaker": "对方", "text": "那这样，两周。"}, {"speaker": "我", "text": "29号还有年会呢。"}],
+        automatic=True,
+        on_suggestion=lambda *a: None,
+        running_brief="旧摘要：业务多语言导出菜单采取超管权限",
+    )
+    assert res["contextMode"] == "gate_nodoc"
+    assert res["decision"]["mode"] == "gap"
+    assert res["decision"]["topicShifted"] is True
+    assert res["suggestions"][0]["assistMode"] == "gap"
+    assert "业务多语言导出" not in captured["system"], "need_doc=False must omit full_prefix PRD dump"
+    assert "旧摘要：业务多语言导出" not in captured["user"], "topic_shifted must suppress stale running_brief"
+    assert "缺口/风险提醒" in captured["system"]
+
+    # 3) _validate scene-aware guardrail: requirements keeps non-capability rule reminder, sales still replaces
+    req_out = _validate(
+        [
+            {
+                "intent": "明确权限边界",
+                "script": "只要有这个统一权限就能导，不用单独校验下级业务模块权限。",
+                "type": "grounded",
+                "references": ["业务多语言导出.md"],
+                "evidence": [{"source": "业务多语言导出.md", "quote": "不存在的改写句子"}],
+            }
+        ],
+        [{"source": "其他.md", "text": "完全不同的章节内容。"}],
+        tone="direct",
+        scene="requirements",
+    )[0]
+    assert req_out["type"] == "advisory"
+    assert "统一权限" in req_out["script"], "requirements scene should preserve non-capability reminder"
+    assert req_out.get("_reclassified")
+
+    sales_out = _validate(
+        [
+            {
+                "intent": "明确权限边界",
+                "script": "只要有这个统一权限就能导，不用单独校验下级业务模块权限。",
+                "type": "grounded",
+                "references": ["业务多语言导出.md"],
+                "evidence": [{"source": "业务多语言导出.md", "quote": "不存在的改写句子"}],
+            }
+        ],
+        [{"source": "其他.md", "text": "完全不同的章节内容。"}],
+        tone="direct",
+        scene="sales",
+    )[0]
+    assert sales_out["type"] == "clarify"
+    assert "统一权限" not in sales_out["script"], "sales scene must still replace unverified grounded"
+    assert sales_out.get("_downgraded")
+
+    # Even in requirements scene, fabricated product capability assertions MUST still be blocked!
+    req_cap_bad = _validate(
+        [
+            {
+                "intent": "编造能力",
+                "script": "我们系统支持区块链存证功能。",
+                "type": "grounded",
+                "references": ["业务多语言导出.md"],
+                "evidence": [],
+            }
+        ],
+        [],
+        tone="direct",
+        scene="requirements",
+    )[0]
+    assert req_cap_bad["type"] == "clarify"
+    assert "区块链" not in req_cap_bad["script"]
+
+    # 4) Explicit on-demand assist_mode ('spec'/'gap'/'reply') bypasses gate and injects mode directive
+    gate_called = []
+    captured_manual = {}
+    eng._call_once = lambda *a, **kw: gate_called.append(True) or ""
+
+    def _mock_manual_stream(system, user, send):
+        captured_manual["system"] = system
+        captured_manual["user"] = user
+        card = {
+            "intent": "核对·导出权限名",
+            "script": "PRD 写的权限名是「多语言服务_业务多语言导出」，仅租户侧可见。",
+            "category": "业务规则",
+            "type": "grounded",
+            "references": ["业务多语言导出.md"],
+            "evidence": [
+                {
+                    "source": "业务多语言导出.md",
+                    "quote": "权限名称为「多语言服务_业务多语言导出」，仅在租户侧提供入口，不单独校验下级业务模块权限。",
+                }
+            ],
+        }
+        send(json.dumps(card, ensure_ascii=False) + "\n")
+        return ""
+
+    eng._call_suggestion_stream = _mock_manual_stream
+    spec_res = eng.suggest(
+        dialog,
+        automatic=False,
+        assist_mode="spec",
+        on_suggestion=lambda *a: None,
+    )
+    assert not gate_called, "explicit on-demand assist_mode must bypass automatic gate"
+    assert "用户主动触发「查资料」" in captured_manual["user"]
+    assert "规格/事实速查（spec）" in captured_manual["system"]
+    assert spec_res["suggestions"][0]["assistMode"] == "spec"
+    assert spec_res["suggestions"][0]["type"] == "grounded"
+
+
 if __name__ == "__main__":
+    test_focus_prefers_new_speech_and_keeps_short_followup_context()
+    test_stream_defers_repeated_and_off_topic_cards()
+    test_automatic_gate_handles_split_decisions_without_empty_cards()
     test_compact_script()
     test_quality_evaluator()
     test_summary()
@@ -703,4 +1152,7 @@ if __name__ == "__main__":
     test_tone_matched_clarify_fallback()
     test_answer_validation_honesty_and_sensitive()
     test_memory_sections_and_rewrite_guardrails()
-    print("ok: suggestion quality + streaming parser + dynamic domain + answer honesty + P1 memory/rewrite")
+    test_synonym_aliases_and_compact_full_context()
+    test_adaptive_full_prefix_and_outline_fallback()
+    test_decoupled_gate_modes_topic_shift_and_requirements_guardrail()
+    print("ok: suggestion quality + streaming parser + dynamic domain + answer honesty + P1 memory/rewrite + adaptive full-prefix + decoupled gate")

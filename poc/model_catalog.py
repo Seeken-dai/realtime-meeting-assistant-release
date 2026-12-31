@@ -7,9 +7,8 @@
 
 # 各供应商的候选模型名（仅用于动态目录不可用时的连通性回退）。
 FALLBACK_MODEL_CANDIDATES = {
-    "aliyun": ["qwen-flash", "qwen-turbo", "qwen-plus", "qwen-max"],
-    "gemini": ["gemini-3.5-flash-lite", "gemini-3.6-flash"],
-    "xfyun-x2-flash": ["spark-x"],
+    "aliyun": ["qwen3.5-flash", "qwen-flash", "qwen-plus", "qwen-max"],
+    "gemini": ["gemini-3.1-flash-lite", "gemini-3.6-flash"],
     "deepseek": ["deepseek-flash", "deepseek-v4-pro"],
     "custom": [],
 }

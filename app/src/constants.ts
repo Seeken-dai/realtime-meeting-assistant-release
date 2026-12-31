@@ -6,12 +6,24 @@ import type {
   MeetingRecord,
   MeetingScene,
   PersistedState,
+  UserRole,
   ResponseTone,
   ResponseToneMeta,
   Suggestion,
   SuggestionBatch,
   TranscriptItem,
 } from "./types";
+
+export const USER_ROLES: Record<UserRole, string> = {
+  general: "不指定角色",
+  product: "产品经理",
+  engineering: "研发",
+  qa: "测试",
+  design: "设计",
+  sales: "销售 / 售前",
+  project: "项目经理",
+  operations: "运营",
+};
 
 export const RESPONSE_TONE_META: Record<ResponseTone, ResponseToneMeta> = {
   direct: {
@@ -236,9 +248,17 @@ export const ALIYUN_ASR_MODELS: AliyunAsrModelMeta[] = [
     supportsLang: true,
   },
   {
+    id: "qwen3-asr-flash-realtime",
+    label: "Qwen3-ASR 流式（新）",
+    badge: "新一代端到端",
+    description: "新一代 Qwen3 实时语音大模型，抗噪与口音泛化更强；暂不支持语种锁定与云端热词。",
+    supportsHotwords: false,
+    supportsLang: false,
+  },
+  {
     id: "qwen-audio-3.1-asr-flash-streaming",
     label: "Qwen-Audio 3.1 流式",
-    badge: "新模型",
+    badge: "端到端",
     description: "端到端语音大模型流式转写，当前不支持语种锁定与云端热词。",
     supportsHotwords: false,
     supportsLang: false,
@@ -320,7 +340,7 @@ export function getHotwordReasonLabel(reason?: string | null): string {
 }
 
 /* ==========================================================================
-   3. LLM Providers (5 Core + Custom OpenAI-Compatible Presets)
+   3. LLM Providers (3 Core Direct + Extensible OpenAI-Compatible Preset Pool)
    ========================================================================== */
 
 export interface LlmProviderMeta {
@@ -341,9 +361,9 @@ export const LLM_PROVIDERS: Record<LlmProviderId, LlmProviderMeta> = {
     id: "aliyun",
     label: "阿里云百炼 · 通义千问（推荐）",
     shortLabel: "阿里云百炼",
-    description: "响应快、中文会议理解稳定，与阿里云语音转写无缝搭配。",
+    description: "响应极快、支持前缀缓存与自动关思考提速，与阿里云语音转写无缝搭配。",
     defaultModel: "qwen-flash",
-    curatedModels: ["qwen-flash", "qwen-turbo", "qwen-plus", "qwen-max"],
+    curatedModels: ["qwen3.5-flash", "qwen-flash", "qwen-plus", "qwen-max"],
     recommendedTimeoutSeconds: 12,
     consoleUrl: "https://bailian.console.aliyun.com/",
     consoleLabel: "阿里云百炼控制台",
@@ -356,48 +376,11 @@ export const LLM_PROVIDERS: Record<LlmProviderId, LlmProviderMeta> = {
       },
     ],
   },
-  gemini: {
-    id: "gemini",
-    label: "Google Gemini",
-    shortLabel: "Gemini",
-    description: "长上下文与多轮推理能力强，实时会中建议优先选用 flash-lite。",
-    defaultModel: "gemini-3.5-flash-lite",
-    curatedModels: ["gemini-3.5-flash-lite", "gemini-3.6-flash"],
-    recommendedTimeoutSeconds: 22,
-    consoleUrl: "https://aistudio.google.com/apikey",
-    consoleLabel: "Google AI Studio",
-    credentialFields: [
-      {
-        key: "GEMINI_LLM_KEY",
-        label: "API Key",
-        sensitive: true,
-      },
-    ],
-  },
-  "xfyun-x2-flash": {
-    id: "xfyun-x2-flash",
-    label: "讯飞星火 X2-Flash",
-    shortLabel: "星火 X2-Flash",
-    description: "讯飞低延迟对话接口，适合国内直连。",
-    defaultModel: "spark-x",
-    curatedModels: ["spark-x"],
-    recommendedTimeoutSeconds: 12,
-    consoleUrl: "https://console.xfyun.cn/",
-    consoleLabel: "讯飞控制台 · 星火 X2",
-    credentialFields: [
-      {
-        key: "XFYUN_X2_PASSWORD",
-        label: "X2 / X2-Flash APIPassword",
-        hint: "讯飞开放平台星火 X2 控制台里的 APIPassword",
-        sensitive: true,
-      },
-    ],
-  },
   deepseek: {
     id: "deepseek",
     label: "DeepSeek",
     shortLabel: "DeepSeek",
-    description: "高性价比中文理解与结构化总结能力。",
+    description: "高性价比中文理解、百万上下文与结构化总结能力。",
     defaultModel: "deepseek-flash",
     curatedModels: ["deepseek-flash", "deepseek-v4-pro"],
     recommendedTimeoutSeconds: 12,
@@ -411,11 +394,29 @@ export const LLM_PROVIDERS: Record<LlmProviderId, LlmProviderMeta> = {
       },
     ],
   },
+  gemini: {
+    id: "gemini",
+    label: "Google Gemini",
+    shortLabel: "Gemini",
+    description: "百万长上下文与多轮推理能力强，实时会中建议优先选用 flash-lite。",
+    defaultModel: "gemini-3.1-flash-lite",
+    curatedModels: ["gemini-3.1-flash-lite", "gemini-3.6-flash"],
+    recommendedTimeoutSeconds: 22,
+    consoleUrl: "https://aistudio.google.com/apikey",
+    consoleLabel: "Google AI Studio",
+    credentialFields: [
+      {
+        key: "GEMINI_LLM_KEY",
+        label: "API Key",
+        sensitive: true,
+      },
+    ],
+  },
   custom: {
     id: "custom",
-    label: "自定义（OpenAI 兼容接口）",
-    shortLabel: "自定义接口",
-    description: "支持任意 OpenAI Chat Completions 兼容端点（云端或本地 Ollama / vLLM）。",
+    label: "自定义 / 更多厂商（OpenAI 兼容）",
+    shortLabel: "更多厂商",
+    description: "一键接入火山豆包、智谱 GLM、Kimi、OpenRouter 或本地 Ollama / vLLM，支持动态拉取新模型。",
     defaultModel: "",
     curatedModels: [],
     recommendedTimeoutSeconds: 12,
@@ -432,9 +433,8 @@ export const LLM_PROVIDERS: Record<LlmProviderId, LlmProviderMeta> = {
 
 export const LLM_PROVIDER_LIST: LlmProviderMeta[] = [
   LLM_PROVIDERS.aliyun,
-  LLM_PROVIDERS.gemini,
-  LLM_PROVIDERS["xfyun-x2-flash"],
   LLM_PROVIDERS.deepseek,
+  LLM_PROVIDERS.gemini,
   LLM_PROVIDERS.custom,
 ];
 
@@ -455,47 +455,48 @@ export interface CustomLlmPreset {
 
 export const CUSTOM_LLM_PRESETS: CustomLlmPreset[] = [
   {
+    id: "volcengine",
+    label: "火山方舟 · 豆包",
+    baseUrl: "https://ark.cn-beijing.volces.com/api/v3",
+    model: "doubao-seed-2.0-lite",
+    keyHint: "火山方舟 API Key；模型名可填官方 ID 或控制台创建的推理接入点 ID",
+  },
+  {
+    id: "zhipu",
+    label: "智谱 GLM",
+    baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+    model: "glm-5.3-flash",
+  },
+  {
+    id: "moonshot",
+    label: "Moonshot Kimi",
+    baseUrl: "https://api.moonshot.cn/v1",
+    model: "kimi-k3.2-flash",
+  },
+  {
     id: "openai",
     label: "OpenAI",
     baseUrl: "https://api.openai.com/v1",
     model: "gpt-4.1-mini",
   },
   {
-    id: "deepseek",
-    label: "DeepSeek",
-    baseUrl: "https://api.deepseek.com/v1",
-    model: "deepseek-chat",
-  },
-  {
-    id: "moonshot",
-    label: "Moonshot Kimi",
-    baseUrl: "https://api.moonshot.cn/v1",
-    model: "kimi-k2-0905-preview",
-  },
-  {
-    id: "zhipu",
-    label: "智谱 GLM",
-    baseUrl: "https://open.bigmodel.cn/api/paas/v4",
-    model: "glm-4.5-air",
+    id: "openrouter",
+    label: "OpenRouter",
+    baseUrl: "https://openrouter.ai/api/v1",
+    model: "google/gemini-3.1-flash-lite",
   },
   {
     id: "mimo",
     label: "小米 MiMo",
     baseUrl: "https://api.xiaomimimo.com/v1",
-    model: "mimo-v2-flash",
+    model: "mimo-v2.6-flash",
   },
   {
     id: "ollama",
     label: "Ollama（本机）",
     baseUrl: "http://127.0.0.1:11434/v1",
-    model: "qwen2.5:7b",
+    model: "qwen3:8b",
     keyHint: "本地 Ollama 无需真实 Key，可填 not-needed",
-  },
-  {
-    id: "openrouter",
-    label: "OpenRouter",
-    baseUrl: "https://openrouter.ai/api/v1",
-    model: "google/gemini-2.5-flash",
   },
 ];
 
@@ -522,6 +523,8 @@ export const DEFAULT_FLOATING_PREFS: FloatingPreferences = {
   fontSize: "medium",
   alwaysOnTop: true,
   contentProtection: true,
+  defaultMode: "mini",
+  mini: false,
   collapsed: false,
   minimizeMain: true,
   width: 560,
@@ -540,6 +543,8 @@ export const DEFAULT_PERSISTED_STATE: PersistedState = {
   asrProvider: "aliyun",
   asrModel: "paraformer-realtime-v2",
   localAsrModel: LOCAL_ASR_DEFAULT_MODEL,
+  userRole: "general",
+  postMeetingAsrEnabled: true,
   postMeetingAsrModel: "paraformer-v2",
   asrLang: "zh_en",
   aliyunAsrFileHost: "",

@@ -1,5 +1,7 @@
 import {
   AlertTriangle,
+  AudioLines,
+  FileText,
   Bot,
   Check,
   ChevronDown,
@@ -17,7 +19,7 @@ import {
   Search,
   ShieldAlert,
   SlidersHorizontal,
-  Sparkles,
+  UserRound,
   Trash2,
   Volume2,
   X,
@@ -35,9 +37,12 @@ import {
   ASR_PROVIDERS,
   ASR_PROVIDER_LIST,
   CUSTOM_LLM_PRESETS,
+  DEFAULT_FLOATING_PREFS,
   LLM_PROVIDER_LIST,
   LOCAL_ASR_DEFAULT_MODEL,
+  DEFAULT_PERSISTED_STATE,
   POST_MEETING_ASR_MODELS,
+  USER_ROLES,
   RESPONSE_TONE_LIST,
   formatBytes,
   getAsrHotwordSupport,
@@ -64,7 +69,7 @@ import type {
   ServiceStatus,
 } from "../types";
 
-export type SettingsTab = "asr" | "llm" | "tips" | "data";
+export type SettingsTab = import("./HomeScreen").SettingsTabId;
 
 export interface VoiceprintEnrollState {
   active: boolean;
@@ -133,7 +138,7 @@ function mirrorHostLabel(mirrorUrl?: string | null): string | null {
 }
 
 export function SettingsScreen({
-  initialTab = "asr",
+  initialTab = "tips",
   persisted,
   devices,
   deviceError,
@@ -235,11 +240,11 @@ export function SettingsScreen({
       ? selectedAliyunModelMeta.supportsLang
       : asrMeta.supportsLang;
   const hotwordSupport = getAsrHotwordSupport(asrProvider, effectiveAsrModel);
-  const cloudPostAsr = persisted.postMeetingAsrModel === "paraformer-v2";
+  const autoPostAsr = Boolean(persisted.postMeetingAsrEnabled);
+  const cloudPostAsr = autoPostAsr && persisted.postMeetingAsrModel === "paraformer-v2";
 
   const llmProvider: LlmProviderId =
     persisted.llmProvider === "gemini" ||
-    persisted.llmProvider === "xfyun-x2-flash" ||
     persisted.llmProvider === "deepseek" ||
     persisted.llmProvider === "custom"
       ? persisted.llmProvider
@@ -321,10 +326,10 @@ export function SettingsScreen({
   }, [llmProvider, llmCred.allOk, llmCredFields.length, userToggledLlmCred]);
 
   useEffect(() => {
-    if (cloudPostAsr && asrProvider !== "aliyun" && !aliyunPostCred.allOk) {
+    if (cloudPostAsr && !aliyunPostCred.allOk) {
       setPostAsrCredOpen(true);
     }
-  }, [cloudPostAsr, asrProvider, aliyunPostCred.allOk]);
+  }, [cloudPostAsr, aliyunPostCred.allOk]);
 
   // ── Service, Secrets, Data, Version, Voiceprint Loaders ───────────────────
   const refreshServiceStatus = useCallback(
@@ -1375,7 +1380,6 @@ export function SettingsScreen({
         </div>
       </header>
 
-      {/* 4 Clean ARIA Tabs */}
       <div
         className="tab-strip settings-tabs-bar"
         role="tablist"
@@ -1383,9 +1387,11 @@ export function SettingsScreen({
       >
         {(
           [
-            { id: "asr" as const, label: "语音与转写", icon: Mic2 },
+            { id: "tips" as const, label: "我的偏好", icon: UserRound },
+            { id: "asr" as const, label: "实时转写", icon: AudioLines },
+            { id: "post" as const, label: "会后转写", icon: FileText },
+            { id: "audio" as const, label: "麦克风", icon: Mic2 },
             { id: "llm" as const, label: "对话模型", icon: Bot },
-            { id: "tips" as const, label: "应答偏好", icon: Sparkles },
             { id: "data" as const, label: "数据与关于", icon: Database },
           ] as const
         ).map(({ id, label, icon: Icon }) => (
@@ -1397,16 +1403,24 @@ export function SettingsScreen({
             aria-selected={activeTab === id}
             aria-controls={`settings-panel-${id}`}
             className={activeTab === id ? "active" : ""}
-            onClick={() => setActiveTab(id)}
+            onClick={(event) => {
+              setActiveTab(id);
+              event.currentTarget.closest(".workspace")?.scrollTo(0, 0);
+            }}
           >
             <Icon size={14} />
             <span>{label}</span>
+            {id === "post" && (
+              <span className={autoPostAsr ? "post-state enabled" : "post-state"}>
+                {autoPostAsr ? "自动开启" : "自动关闭"}
+              </span>
+            )}
           </button>
         ))}
       </div>
 
       {/* ═══════════════════════════════════════════════════════════════════
-          TAB 1: 语音与转写 (ASR + Mic + 20s Guided Voiceprint + DSP)
+          实时转写
          ═══════════════════════════════════════════════════════════════════ */}
       {activeTab === "asr" && (
         <div
@@ -1419,7 +1433,7 @@ export function SettingsScreen({
           <section className="settings-card">
             <div className="settings-card-header">
               <div>
-                <h2>语音转写服务</h2>
+                <h2>实时转写服务</h2>
                 <p>选择实时语音识别供应商并验证连通性</p>
               </div>
               <Badge variant={asrReady ? "success" : "warning"} dot>
@@ -1565,82 +1579,145 @@ export function SettingsScreen({
               </div>
             )}
 
-            {/* Folded Advanced Drawer: 高级转写选项 */}
-            <details className="advanced-drawer">
-              <summary>高级转写选项（实时模型、会后自动重转写与专属域名）</summary>
-              <div className="advanced-drawer-body">
-                {asrProvider === "aliyun" && (
-                  <label className="field">
-                    <span>阿里云实时转写模型</span>
-                    <select
-                      className="field-select"
-                      value={aliyunAsrModel}
-                      onChange={(e) => {
-                        setAsrTest(null);
-                        onChange((cur) => ({
-                          ...cur,
-                          asrModel: e.target.value,
-                        }));
-                      }}
-                    >
-                      {ALIYUN_ASR_MODELS.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </select>
-                    <small className="field-hint">
-                      {selectedAliyunModelMeta.description}
-                    </small>
-                  </label>
-                )}
+            {asrProvider === "aliyun" && (
+              <label className="field">
+                <span>阿里云实时转写模型</span>
+                <select
+                  className="field-select"
+                  value={aliyunAsrModel}
+                  onChange={(e) => {
+                    setAsrTest(null);
+                    onChange((cur) => ({
+                      ...cur,
+                      asrModel: e.target.value,
+                    }));
+                  }}
+                >
+                  {ALIYUN_ASR_MODELS.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+                <small className="field-hint">
+                  {selectedAliyunModelMeta.description}
+                </small>
+              </label>
+            )}
+            {!localMode && (
+              <details className="advanced-drawer">
+                <summary>管理本地离线模型</summary>
+                <div className="advanced-drawer-body">{renderLocalModelsManager()}</div>
+              </details>
+            )}
+          </section>
+        </div>
+      )}
 
-                <label className="field">
-                  <span>会后自动重新转写模型</span>
-                  <select
-                    className="field-select"
-                    value={persisted.postMeetingAsrModel || ""}
-                    onChange={(e) =>
-                      onChange((cur) => ({
+      {activeTab === "post" && (
+        <div
+          id="settings-panel-post"
+          role="tabpanel"
+          aria-labelledby="settings-tab-post"
+          className="settings-stack"
+        >
+          <section className="settings-card">
+            <div className="settings-row">
+              <div className="settings-row-info settings-post-title">
+                <h2>会后自动转写</h2>
+                <span>{autoPostAsr
+                  ? cloudPostAsr
+                    ? "录音保存后自动上传至阿里云重新转写。"
+                    : "录音保存后自动在本地重新转写。"
+                  : "仅保留实时转写，仍可在会议历史中手动执行「会后整理」。"}</span>
+              </div>
+              <div className="settings-row-actions">
+                <div className="segmented-control" role="radiogroup" aria-label="会后自动转写">
+                  {[true, false].map((enabled) => (
+                    <button
+                      key={String(enabled)}
+                      type="button"
+                      role="radio"
+                      aria-checked={autoPostAsr === enabled}
+                      className={autoPostAsr === enabled ? "active" : ""}
+                      onClick={() => onChange((cur) => ({
                         ...cur,
-                        postMeetingAsrModel: e.target.value,
-                      }))
-                    }
-                  >
-                    <option value="">关闭（仅保留实时转写，需时手动整理）</option>
-                    <optgroup label="云端文件转写">
-                      {POST_MEETING_ASR_MODELS.filter((m) => m.kind === "cloud").map(
-                        (m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.label}
-                          </option>
-                        ),
-                      )}
-                    </optgroup>
-                    <optgroup label="本地离线模型">
-                      {(localModels.length > 0
-                        ? localModels.map((m) => ({
-                            id: m.id,
-                            label: `${m.label}${m.installed ? "" : "（待安装）"}`,
-                          }))
-                        : POST_MEETING_ASR_MODELS.filter(
-                            (m) => m.kind === "local",
-                          ).map((m) => ({ id: m.id, label: m.label }))
-                      ).map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </optgroup>
-                  </select>
-                  <small className="field-hint">
-                    {cloudPostAsr
-                      ? "会议结束后自动使用阿里云文件转写生成高精度会后版，可在历史详情中与实时版对比切换。"
-                      : "会后自动重转写将在后台运行，完成后自动生成「会后版」转写记录。"}
-                  </small>
-                </label>
+                        postMeetingAsrEnabled: enabled,
+                        postMeetingAsrModel: enabled
+                          ? cur.postMeetingAsrModel || DEFAULT_PERSISTED_STATE.postMeetingAsrModel
+                          : cur.postMeetingAsrModel,
+                      }))}
+                    >
+                      {enabled ? "开启" : "关闭"}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
 
-                {(asrProvider === "aliyun" || cloudPostAsr) && (
+            <label className="field">
+              <span>会后转写模型</span>
+              <select
+                className="field-select"
+                disabled={!autoPostAsr}
+                value={persisted.postMeetingAsrModel || DEFAULT_PERSISTED_STATE.postMeetingAsrModel}
+                onChange={(e) =>
+                  onChange((cur) => ({
+                    ...cur,
+                    postMeetingAsrModel: e.target.value,
+                  }))
+                }
+              >
+                <optgroup label="云端文件转写">
+                  {POST_MEETING_ASR_MODELS.filter((m) => m.kind === "cloud").map(
+                    (m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ),
+                  )}
+                </optgroup>
+                <optgroup label="本地离线模型">
+                  {(localModels.length > 0
+                    ? localModels.map((m) => ({
+                        id: m.id,
+                        label: `${m.label}${m.installed ? "" : "（待安装）"}`,
+                      }))
+                    : POST_MEETING_ASR_MODELS.filter(
+                        (m) => m.kind === "local",
+                      ).map((m) => ({ id: m.id, label: m.label }))
+                  ).map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </optgroup>
+              </select>
+              <small className="field-hint">
+                {!autoPostAsr
+                  ? "重新开启后将使用上方模型。"
+                  : cloudPostAsr
+                    ? "云端模型需要阿里云凭证。可在会议历史查看进度和会后版。"
+                    : "请先安装所选模型。可在会议历史查看进度和会后版。"}
+              </small>
+            </label>
+
+            {autoPostAsr && !cloudPostAsr && renderLocalModelsManager()}
+            {cloudPostAsr &&
+              renderCredentialAccordion(
+                ASR_PROVIDERS.aliyun.credentialFields,
+                postAsrCredOpen,
+                setPostAsrCredOpen,
+                () => {},
+                aliyunPostCred,
+                ASR_PROVIDERS.aliyun.consoleUrl,
+                ASR_PROVIDERS.aliyun.consoleLabel,
+                "阿里云会后转写凭证",
+              )}
+            {cloudPostAsr && (
+              <details className="advanced-drawer">
+                <summary>高级选项 · 阿里云专属域名</summary>
+                <div className="advanced-drawer-body">
                   <label className="field">
                     <span>阿里云会后转写 API Host（可选，明文配置）</span>
                     <input
@@ -1660,44 +1737,27 @@ export function SettingsScreen({
                       如使用百炼专属工作空间域名可在此填写，留空则使用公共入口。
                     </small>
                   </label>
-                )}
-
-                {cloudPostAsr &&
-                  asrProvider !== "aliyun" &&
-                  renderCredentialAccordion(
-                    ASR_PROVIDERS.aliyun.credentialFields,
-                    postAsrCredOpen,
-                    setPostAsrCredOpen,
-                    () => {},
-                    aliyunPostCred,
-                    ASR_PROVIDERS.aliyun.consoleUrl,
-                    ASR_PROVIDERS.aliyun.consoleLabel,
-                    "阿里云会后转写凭证",
-                  )}
-
-                {!localMode && renderLocalModelsManager()}
-              </div>
-            </details>
+                </div>
+              </details>
+            )}
           </section>
+        </div>
+      )}
 
-          {/* Card 2: 收音与本地声纹 */}
+      {activeTab === "audio" && (
+        <div
+          id="settings-panel-audio"
+          role="tabpanel"
+          aria-labelledby="settings-tab-audio"
+          className="settings-stack"
+        >
           <section className="settings-card">
             <div className="settings-card-header">
               <div>
-                <h2>收音与本地声纹</h2>
-                <p>
-                  选择默认麦克风；线下多人共用麦克风时，录制声纹可自动区分「我」与参会人
-                </p>
+                <h2>麦克风与收音</h2>
+                <p>选择输入设备，检查音量和降噪设置。</p>
               </div>
-              <Badge variant={vpStatus?.ok ? "success" : "neutral"}>
-                {vpStatus?.ok
-                  ? `已注册 ${vpStatus.sampleCount ?? 1} 段 · ${Math.round(
-                      vpStatus.totalSeconds ?? vpStatus.seconds ?? 0,
-                    )}s`
-                  : "未注册声纹"}
-              </Badge>
             </div>
-
             {/* Microphone Selector (PRD SET-2) */}
             <div className="field">
               <span>默认麦克风设备</span>
@@ -1765,238 +1825,6 @@ export function SettingsScreen({
                   )}
                 </span>
               </div>
-            </div>
-
-            {/* voiceprintEnabled Toggle (PRD SPK-6) */}
-            <div className="settings-row">
-              <div className="settings-row-info">
-                <strong>线下会议启用本地声纹认「我」</strong>
-                <span>
-                  线上会议直接按麦克风与系统声音分轨，无需声纹；线下共用麦克风时启用此项可自动识别你的发言。
-                </span>
-              </div>
-              <div className="settings-row-actions">
-                <div className="segmented-control" role="radiogroup" aria-label="声纹开关">
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={persisted.voiceprintEnabled !== false}
-                    className={
-                      persisted.voiceprintEnabled !== false ? "active" : ""
-                    }
-                    onClick={() =>
-                      onChange((cur) => ({ ...cur, voiceprintEnabled: true }))
-                    }
-                  >
-                    已开启
-                  </button>
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={persisted.voiceprintEnabled === false}
-                    className={
-                      persisted.voiceprintEnabled === false ? "active" : ""
-                    }
-                    onClick={() =>
-                      onChange((cur) => ({ ...cur, voiceprintEnabled: false }))
-                    }
-                  >
-                    已关闭
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* 20s Guided Voiceprint Recording */}
-            <div
-              className="card elevated"
-              style={{
-                padding: "14px 16px",
-                display: "flex",
-                flexDirection: "column",
-                gap: 12,
-              }}
-            >
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 12,
-                  flexWrap: "wrap",
-                }}
-              >
-                <div>
-                  <strong style={{ display: "block", fontSize: "var(--text-base)" }}>
-                    {vpStatus?.ok ? "声纹样本管理与补录" : "20 秒引导式声纹录制"}
-                  </strong>
-                  <span className="muted-text">
-                    {vpStatus?.ok
-                      ? "更换麦克风或环境差异较大时，可追加录制一段以提升识别稳定度。"
-                      : "使用当前所选麦克风自然朗读 20 秒，声纹仅保存在本机。"}
-                  </span>
-                </div>
-                {!isEnrolling ? (
-                  <button
-                    type="button"
-                    className="button primary sm"
-                    disabled={!bridge}
-                    onClick={() => void startGuidedEnroll()}
-                  >
-                    <Mic2 size={14} />
-                    {vpStatus?.ok ? "补录 20 秒声纹" : "开始 20 秒录制"}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="button secondary sm"
-                    onClick={() => void onCancelVoiceprintEnroll()}
-                  >
-                    <X size={14} /> 取消录制
-                  </button>
-                )}
-              </div>
-
-              {/* Active Guided Enrollment UI */}
-              {isEnrolling && (
-                <div
-                  style={{
-                    padding: "12px 14px",
-                    borderRadius: "var(--r-sm)",
-                    background: "var(--bg-surface)",
-                    border: "1px solid var(--accent-border)",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 10,
-                  }}
-                >
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 10,
-                    }}
-                  >
-                    <span
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 8,
-                        fontWeight: 600,
-                      }}
-                    >
-                      <span className="pulse-dot" />
-                      {voiceprintEnrollState.status === "starting"
-                        ? "正在打开麦克风…"
-                        : "正在录制声纹，请保持正常语速朗读"}
-                    </span>
-                    <span className="mono" style={{ fontWeight: 620, color: "var(--accent)" }}>
-                      剩余 {enrollRemaining}s / {enrollTotal}s
-                    </span>
-                  </div>
-
-                  <div className="progress-track">
-                    <div
-                      className="progress-fill"
-                      style={{ width: `${Math.max(3, enrollPct)}%` }}
-                    />
-                  </div>
-
-                  <p
-                    style={{
-                      margin: 0,
-                      padding: "10px 12px",
-                      borderRadius: "var(--r-sm)",
-                      background: "var(--bg-inset)",
-                      color: "var(--text-primary)",
-                      fontSize: "var(--text-md)",
-                      lineHeight: 1.65,
-                    }}
-                  >
-                    {voiceprintEnrollState.prompt || DEFAULT_ENROLL_PROMPT}
-                  </p>
-
-                  {/* Live Voiceprint Enroll Volume Meter */}
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 10,
-                    }}
-                  >
-                    <span className="muted-text" style={{ fontSize: "var(--text-xs)" }}>
-                      实时音量
-                    </span>
-                    <div className="level-bars" aria-label="声纹录制实时音量">
-                      {Array.from({ length: 20 }).map((_, index) => (
-                        <i
-                          key={index}
-                          className={
-                            index / 20 < voiceprintEnrollState.level ? "on" : ""
-                          }
-                        />
-                      ))}
-                    </div>
-                  </div>
-                  {voiceprintEnrollState.warning && (
-                    <span className="warn-text">{voiceprintEnrollState.warning}</span>
-                  )}
-                </div>
-              )}
-
-              {/* Enrolled Samples & Destructive Actions (via ConfirmModal) */}
-              {vpStatus?.ok && (
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 10,
-                    flexWrap: "wrap",
-                    paddingTop: 8,
-                    borderTop: "1px solid var(--border-subtle)",
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                    {vpStatus.samples?.length ? (
-                      vpStatus.samples.map((sample) => (
-                        <Badge key={sample.path} variant="neutral">
-                          第 {sample.index} 段 · {sample.seconds}s
-                        </Badge>
-                      ))
-                    ) : (
-                      <Badge variant="neutral">
-                        已保存 {vpStatus.sampleCount ?? 1} 段声纹
-                      </Badge>
-                    )}
-                  </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <button
-                      type="button"
-                      className="button ghost danger xs"
-                      disabled={isEnrolling || !bridge}
-                      onClick={requestRemoveLastVoiceprint}
-                    >
-                      删除最后一段
-                    </button>
-                    <button
-                      type="button"
-                      className="button ghost danger xs"
-                      disabled={isEnrolling || !bridge}
-                      onClick={requestClearAllVoiceprints}
-                    >
-                      <Trash2 size={12} /> 全部清除
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {vpNote && (
-                <p className="muted-text" style={{ margin: 0 }}>
-                  {vpNote}
-                </p>
-              )}
             </div>
 
             {/* Folded Advanced Drawer: 高级音频处理 (HPF & AGC) */}
@@ -2075,6 +1903,7 @@ export function SettingsScreen({
               </div>
             </details>
           </section>
+
         </div>
       )}
 
@@ -2571,7 +2400,7 @@ export function SettingsScreen({
       )}
 
       {/* ═══════════════════════════════════════════════════════════════════
-          TAB 3: 应答偏好 (5-Way Tone Pills + Custom Textarea + Folded Trigger Rhythm)
+          我的偏好
          ═══════════════════════════════════════════════════════════════════ */}
       {activeTab === "tips" && (
         <div
@@ -2580,6 +2409,279 @@ export function SettingsScreen({
           aria-labelledby="settings-tab-tips"
           className="settings-stack"
         >
+          <section className="settings-card">
+            <div className="settings-card-header">
+              <div>
+                <h2>我的角色</h2>
+                <p>所有会议默认使用这个角色。会前可在「本场设置」临时更换。</p>
+              </div>
+            </div>
+            <select className="field-select" aria-label="我的角色" style={{ maxWidth: 360 }}
+              value={persisted.userRole ?? "general"}
+              onChange={(event) => {
+                const userRole = event.target.value as keyof typeof USER_ROLES;
+                onChange((cur) => ({ ...cur, userRole }));
+              }}>
+              {Object.entries(USER_ROLES).map(([id, label]) => (
+                <option key={id} value={id}>{label}</option>
+              ))}
+            </select>
+            <small className="field-hint">
+              {!persisted.userRole || persisted.userRole === "general"
+                ? "按会议场景和应答风格提供建议，不预设你的岗位。"
+                : `话术建议将从${USER_ROLES[persisted.userRole]}的角度出发。选择「不指定角色」可恢复默认策略。`}
+            </small>
+          </section>
+
+          <section className="settings-card">
+            <div className="settings-card-header">
+              <div>
+                <h2>我的声纹</h2>
+                <p>仅用于识别谁在说话，不决定话术建议的立场。</p>
+              </div>
+              <Badge variant={vpStatus?.ok ? "success" : "neutral"}>
+                {vpStatus?.ok
+                  ? `已注册 ${vpStatus.sampleCount ?? 1} 段 · ${Math.round(
+                      vpStatus.totalSeconds ?? vpStatus.seconds ?? 0,
+                    )}s`
+                  : "未注册声纹"}
+              </Badge>
+            </div>
+
+            {/* voiceprintEnabled Toggle (PRD SPK-6) */}
+            <div className="settings-row">
+              <div className="settings-row-info">
+                <strong>线下会议启用本地声纹认「我」</strong>
+                <span>
+                  线上会议直接按麦克风与系统声音分轨，无需声纹；线下共用麦克风时启用此项可自动识别你的发言。
+                </span>
+              </div>
+              <div className="settings-row-actions">
+                <div className="segmented-control" role="radiogroup" aria-label="声纹开关">
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={persisted.voiceprintEnabled !== false}
+                    className={
+                      persisted.voiceprintEnabled !== false ? "active" : ""
+                    }
+                    onClick={() =>
+                      onChange((cur) => ({ ...cur, voiceprintEnabled: true }))
+                    }
+                  >
+                    已开启
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={persisted.voiceprintEnabled === false}
+                    className={
+                      persisted.voiceprintEnabled === false ? "active" : ""
+                    }
+                    onClick={() =>
+                      onChange((cur) => ({ ...cur, voiceprintEnabled: false }))
+                    }
+                  >
+                    已关闭
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* 20s Guided Voiceprint Recording */}
+            <div
+              className="card elevated"
+              style={{
+                padding: "14px 16px",
+                display: "flex",
+                flexDirection: "column",
+                gap: 12,
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  flexWrap: "wrap",
+                }}
+              >
+                <div>
+                  <strong style={{ display: "block", fontSize: "var(--text-base)" }}>
+                    {vpStatus?.ok ? "声纹样本管理与补录" : "20 秒引导式声纹录制"}
+                  </strong>
+                  <span className="muted-text">
+                    {vpStatus?.ok
+                      ? "更换麦克风或环境差异较大时，可追加录制一段以提升识别稳定度。"
+                      : "使用当前所选麦克风自然朗读 20 秒，声纹仅保存在本机。"}
+                  </span>
+                </div>
+                {!isEnrolling ? (
+                  <button
+                    type="button"
+                    className="button primary sm"
+                    disabled={!bridge}
+                    onClick={() => void startGuidedEnroll()}
+                  >
+                    <Mic2 size={14} />
+                    {vpStatus?.ok ? "补录 20 秒声纹" : "开始 20 秒录制"}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="button secondary sm"
+                    onClick={() => void onCancelVoiceprintEnroll()}
+                  >
+                    <X size={14} /> 取消录制
+                  </button>
+                )}
+              </div>
+
+              {/* Active Guided Enrollment UI */}
+              {isEnrolling && (
+                <div
+                  style={{
+                    padding: "12px 14px",
+                    borderRadius: "var(--r-sm)",
+                    background: "var(--bg-surface)",
+                    border: "1px solid var(--accent-border)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                    }}
+                  >
+                    <span
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 8,
+                        fontWeight: 600,
+                      }}
+                    >
+                      <span className="pulse-dot" />
+                      {voiceprintEnrollState.status === "starting"
+                        ? "正在打开麦克风…"
+                        : "正在录制声纹，请保持正常语速朗读"}
+                    </span>
+                    <span className="mono" style={{ fontWeight: 620, color: "var(--accent)" }}>
+                      剩余 {enrollRemaining}s / {enrollTotal}s
+                    </span>
+                  </div>
+
+                  <div className="progress-track">
+                    <div
+                      className="progress-fill"
+                      style={{ width: `${Math.max(3, enrollPct)}%` }}
+                    />
+                  </div>
+
+                  <p
+                    style={{
+                      margin: 0,
+                      padding: "10px 12px",
+                      borderRadius: "var(--r-sm)",
+                      background: "var(--bg-inset)",
+                      color: "var(--text-primary)",
+                      fontSize: "var(--text-md)",
+                      lineHeight: 1.65,
+                    }}
+                  >
+                    {voiceprintEnrollState.prompt || DEFAULT_ENROLL_PROMPT}
+                  </p>
+
+                  {/* Live Voiceprint Enroll Volume Meter */}
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 10,
+                    }}
+                  >
+                    <span className="muted-text" style={{ fontSize: "var(--text-xs)" }}>
+                      实时音量
+                    </span>
+                    <div className="level-bars" aria-label="声纹录制实时音量">
+                      {Array.from({ length: 20 }).map((_, index) => (
+                        <i
+                          key={index}
+                          className={
+                            index / 20 < voiceprintEnrollState.level ? "on" : ""
+                          }
+                        />
+                      ))}
+                    </div>
+                  </div>
+                  {voiceprintEnrollState.warning && (
+                    <span className="warn-text">{voiceprintEnrollState.warning}</span>
+                  )}
+                </div>
+              )}
+
+              {/* Enrolled Samples & Destructive Actions (via ConfirmModal) */}
+              {vpStatus?.ok && (
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    flexWrap: "wrap",
+                    paddingTop: 8,
+                    borderTop: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    {vpStatus.samples?.length ? (
+                      vpStatus.samples.map((sample) => (
+                        <Badge key={sample.path} variant="neutral">
+                          第 {sample.index} 段 · {sample.seconds}s
+                        </Badge>
+                      ))
+                    ) : (
+                      <Badge variant="neutral">
+                        已保存 {vpStatus.sampleCount ?? 1} 段声纹
+                      </Badge>
+                    )}
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <button
+                      type="button"
+                      className="button ghost danger xs"
+                      disabled={isEnrolling || !bridge}
+                      onClick={requestRemoveLastVoiceprint}
+                    >
+                      删除最后一段
+                    </button>
+                    <button
+                      type="button"
+                      className="button ghost danger xs"
+                      disabled={isEnrolling || !bridge}
+                      onClick={requestClearAllVoiceprints}
+                    >
+                      <Trash2 size={12} /> 全部清除
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {vpNote && (
+                <p className="muted-text" style={{ margin: 0 }}>
+                  {vpNote}
+                </p>
+              )}
+            </div>
+
+          </section>
+
           <section className="settings-card">
             <div className="settings-card-header">
               <div>
@@ -2656,6 +2758,34 @@ export function SettingsScreen({
             </div>
 
             {/* Folded Advanced Drawer: 高级触发节奏 */}
+            <label className="field">
+              <span>悬浮窗默认打开形态</span>
+              <select
+                className="field-select"
+                value={persisted.floatingPrefs?.defaultMode || "mini"}
+                onChange={(e) => {
+                  const defaultMode = e.target.value as "mini" | "standard" | "last";
+                  onChange((cur) => ({
+                    ...cur,
+                    floatingPrefs: {
+                      ...(cur.floatingPrefs || DEFAULT_FLOATING_PREFS),
+                      defaultMode,
+                    },
+                  }));
+                  void window.meetingCopilot
+                    ?.setFloatingStrategyPreferences({ defaultMode })
+                    .catch(() => undefined);
+                }}
+              >
+                <option value="mini">迷你模式（推荐 · 省空间 + 一键胶囊）</option>
+                <option value="standard">标准模式（多轮历史 + 依据展开）</option>
+                <option value="last">记住上次关闭时的形态</option>
+              </select>
+              <small className="field-hint">
+                决定每次打开悬浮窗时的初始形态；开会过程中仍可一键在迷你与标准模式之间切换。
+              </small>
+            </label>
+
             <details className="advanced-drawer">
               <summary>高级触发节奏（停顿等待与每批条数）</summary>
               <div className="advanced-drawer-body">
@@ -2682,7 +2812,7 @@ export function SettingsScreen({
                   </label>
 
                   <label className="field">
-                    <span>每批生成建议条数</span>
+                    <span>每批建议条数上限</span>
                     <select
                       className="field-select"
                       value={persisted.suggestionCount}
@@ -2697,7 +2827,7 @@ export function SettingsScreen({
                       <option value={3}>3 条（推荐）</option>
                     </select>
                     <small className="field-hint">
-                      条数越少越适合会中快速余光浏览。
+                      自动建议只在需要接话时出现，通常给一条。也可手动获取建议。
                     </small>
                   </label>
                 </div>
