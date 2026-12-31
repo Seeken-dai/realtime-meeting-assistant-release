@@ -90,7 +90,7 @@ try {
 
 每步都检查退出码，失败时不要继续打包或发布。DSP 测试在 `poc` 下作为模块直接执行，保证 Python 模块导入路径正确；不要改成 `unittest` 加载，它是函数式自检脚本，会导致零项测试的假通过。
 
-`package.ps1` 会构建前端、按白名单复制运行时 Python 文件（含 `audio_constants.py`、`audio_dsp.py`）与 `local_asr_models.json`、检查运行时导入与无凭据状态输出并生成 NSIS。安装包不再附带 `config.py`（桌面端通过加密存储注入环境变量）；不得将本机开发 `poc/config.py` 打包进入安装包。
+`package.ps1` 会构建前端、按白名单复制运行时 Python 文件（含 `audio_constants.py`、`audio_dsp.py`）与 `local_asr_models.json`、检查运行时导入与无凭据状态输出并生成 NSIS。正式打包（未传 `-DirOnly` / `-KeepUnpacked`）完成后会自动清理 `release/V<版本>/win-unpacked/`、`builder-debug.yml` 与 `release/staging/`，不保留解包目录。安装包不再附带 `config.py`（桌面端通过加密存储注入环境变量）；不得将本机开发 `poc/config.py` 打包进入安装包。
 
 必要的笔记验证在 `app/` 下运行 `npm run test:notes`、`npm run test:store`。交互测试需安装 Playwright，并用 `PLAYWRIGHT_MODULE` 指定实际模块路径：
 
@@ -114,7 +114,7 @@ Remove-Item Env:NOTES_APP_ASAR
 1. 检查安装程序和主程序的 FileVersion/ProductVersion、ASAR 中 package.json 版本。
 2. 解开 ASAR，扫描应用资源；扫描 Python 运行时。复核告警，不能把整个依赖目录一概豁免。
 3. 确认包内**不存在** `config.py`、`.env*`、用户数据库、录音、真实知识库、私钥和应用测试数据，并核对 `audio_constants.py` 及无凭据启动自检正常。
-4. 用构建工具附带的 7-Zip 解开**最终 exe**到独立临时目录，核对主程序与资源和已审查的 unpacked 内容一致。不要为了检查而静默安装到用户目录。
+4. 用构建工具附带的 7-Zip 解开**最终 exe**到独立临时目录完成上述版本、ASAR 与运行时审查，检查完删除临时目录（无需保留本地 `win-unpacked/`；若需与构建期 `win-unpacked/` 逐文件核对，可临时使用 `.\package.ps1 -KeepUnpacked`，核对结束后删除 `win-unpacked/` 与 `release/staging/`）。不要为了检查而静默安装到用户目录。
 5. 为 exe 和 blockmap 生成 `SHA256SUMS.txt`，格式为“小写 SHA-256、两个空格、文件名”。将这三份文件及发布文档同步到两个本地 `release/V<版本>/`，逐一比对哈希。
 
 V0.1.8 的 Python 依赖扫描曾出现 13 个误报：类型名、NumPy 测试哈希、WebSocket 测试值。已经人工复核；后续版本仍须检查实际命中，不能无条件套用该结论。

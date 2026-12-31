@@ -1,6 +1,7 @@
 ﻿[CmdletBinding()]
 param(
-    [switch]$DirOnly
+    [switch]$DirOnly,
+    [switch]$KeepUnpacked
 )
 
 $ErrorActionPreference = "Stop"
@@ -245,6 +246,28 @@ try {
 }
 finally {
     Pop-Location
+}
+
+if (-not $DirOnly -and -not $KeepUnpacked) {
+    $unpackedDir = Join-Path $outputRoot "win-unpacked"
+    $allowedOutputRoot = [System.IO.Path]::GetFullPath($outputRoot).TrimEnd('\') + '\'
+    if (Test-Path -LiteralPath $unpackedDir) {
+        $resolvedUnpacked = (Resolve-Path -LiteralPath $unpackedDir).Path
+        if ($resolvedUnpacked.StartsWith($allowedOutputRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            Remove-Item -LiteralPath $resolvedUnpacked -Recurse -Force
+        }
+    }
+    $debugYml = Join-Path $outputRoot "builder-debug.yml"
+    if (Test-Path -LiteralPath $debugYml) {
+        Remove-Item -LiteralPath $debugYml -Force
+    }
+    if (Test-Path -LiteralPath $stagingRoot) {
+        $resolvedStaging = (Resolve-Path -LiteralPath $stagingRoot).Path
+        $resolvedRelease = (Resolve-Path -LiteralPath (Join-Path $projectRoot "release")).Path
+        if ($resolvedStaging.StartsWith($resolvedRelease.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            Remove-Item -LiteralPath $resolvedStaging -Recurse -Force
+        }
+    }
 }
 
 Write-Host ""
